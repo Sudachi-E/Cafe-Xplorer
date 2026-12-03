@@ -94,10 +94,11 @@ namespace {
     };
     const Hint kHints[] = {
         { "\xee\x80\x80", "Select" },
-        { "\xee\x80\x81", "Delete" },
+        { "\xee\x80\x82", "Delete" },
         { "\xee\x80\x83", "Space" },
         { "\xee\x82\x83\xee\x82\x84", "Move Cursor" },
         { "\xee\x81\x85\xee\x81\x86", "Shift" },
+        { "\xee\x80\x81", "Close" },
     };
     constexpr int kHintCount = static_cast<int>(sizeof(kHints) / sizeof(kHints[0]));
 
@@ -240,12 +241,51 @@ namespace {
         if (sSelCol < 0) sSelCol = 0;
     }
 
+    void SelectConfirmKey() {
+        if (sRows.empty()) return;
+        sSelRow = static_cast<int>(sRows.size()) - 1;
+        sSelCol = static_cast<int>(sRows[sSelRow].size()) - 1;
+        for (size_t c = 0; c < sRows[sSelRow].size(); c++) {
+            if (sRows[sSelRow][c].type == KeyType::Confirm) {
+                sSelCol = static_cast<int>(c);
+                break;
+            }
+        }
+    }
+
+    int PickColumnForCenter(int row, int centerX) {
+        const KeyRow& target = sRows[row];
+        int best     = 0;
+        int bestDist = 0;
+        for (size_t c = 0; c < target.size(); c++) {
+            const int center = target[c].x + target[c].w / 2;
+            const int dist   = (center > centerX) ? (center - centerX) : (centerX - center);
+            if (c == 0 || dist < bestDist) {
+                best     = static_cast<int>(c);
+                bestDist = dist;
+            }
+        }
+        return best;
+    }
+
     void MoveSelection(int rowStep, int colStep) {
         if (sRows.empty()) return;
+        ClampSelection();
 
-        for (int i = 0; i < (rowStep > 0 ? rowStep : -rowStep); i++) {
-            sSelRow += (rowStep > 0) ? 1 : -1;
+        const int lastRow = static_cast<int>(sRows.size()) - 1;
+
+        if (rowStep > 0 && sSelRow + rowStep > lastRow) {
+            SelectConfirmKey();
+        } else if (rowStep != 0) {
+            const Key& cur  = sRows[sSelRow][sSelCol];
+            const int   cx   = cur.x + cur.w / 2;
+            int         targ = sSelRow + rowStep;
+            if (targ < 0)       targ = 0;
+            if (targ > lastRow) targ = lastRow;
+            sSelRow = targ;
+            sSelCol = PickColumnForCenter(targ, cx);
         }
+
         for (int i = 0; i < (colStep > 0 ? colStep : -colStep); i++) {
             sSelCol += (colStep > 0) ? 1 : -1;
         }
@@ -421,7 +461,7 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed) {
         sShift = !sShift;
     }
 
-    if (buttonsPressed & Input::BUTTON_B) {
+    if (buttonsPressed & Input::BUTTON_X) {
         DeleteBackward();
     }
 
@@ -436,6 +476,10 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed) {
             PressKey(key);
         }
         if (!sOpen) return;
+    }
+
+    if (buttonsPressed & Input::BUTTON_B) {
+        Finish(false);
     }
 }
 
@@ -457,14 +501,24 @@ void CustomKeyboard::Draw() {
         Gfx::Print(textX, fieldY + FIELD_H / 2, HINT_SIZE + 2, Gfx::COLOR_ALT_TEXT,
                    sHint, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
     } else {
-        std::string visible = sText.substr(0, sCursor);
-        while (!visible.empty() && Gfx::GetTextWidth(FIELD_FONT, visible) > maxTextW) {
-            visible.erase(visible.begin());
+        size_t winStart = 0;
+        size_t winEnd   = sText.size();
+        while (winEnd > winStart &&
+               Gfx::GetTextWidth(FIELD_FONT, sText.substr(winStart, winEnd - winStart)) > maxTextW) {
+            if (winStart < sCursor) {
+                winStart++;
+            } else {
+                winEnd--;
+            }
         }
+
+        const std::string visible = sText.substr(winStart, winEnd - winStart);
         Gfx::Print(textX, fieldY + FIELD_H / 2, FIELD_FONT, Gfx::COLOR_TEXT,
                    visible, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
         if ((SDL_GetTicks() / 500) % 2 == 0) {
-            const int caretX = textX + Gfx::GetTextWidth(FIELD_FONT, visible) + 4;
+            const int prefixW = Gfx::GetTextWidth(FIELD_FONT,
+                                                  sText.substr(winStart, sCursor - winStart));
+            const int caretX  = textX + prefixW + 4;
             Gfx::DrawRectFilled(caretX, fieldY + 18, 4, FIELD_H - 36, Gfx::COLOR_TEXT);
         }
     }
