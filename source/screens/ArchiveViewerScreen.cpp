@@ -1,0 +1,478 @@
+#include "ArchiveViewerScreen.hpp"
+#include "../Gfx.hpp"
+#include "../utils/DateTimeUtils.hpp"
+
+#include <whb/log.h>
+
+#include <algorithm>
+#include <cctype>
+#include <iomanip>
+#include <sstream>
+
+static constexpr int ITEM_NAME_FONT_SIZE = 28;
+static constexpr int ITEM_DATE_FONT_SIZE = 22;
+static constexpr int ITEM_SIZE_FONT_SIZE = 26;
+static constexpr int ITEM_HEIGHT = 60;
+
+static std::string BaseName(const std::string& path) {
+    size_t lastSlash = path.find_last_of('/');
+    return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
+}
+
+ArchiveViewerScreen::ArchiveViewerScreen(const std::string& archivePath)
+    : mArchivePath(archivePath), mArchiveName(BaseName(archivePath)),
+      mSelectedIndex(0), mScrollOffset(0), mShouldClose(false),
+      mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f),
+      mExtracting(false), mExtractBytes(0), mExtractTotal(0),
+      mShowMessageModal(false) {
+    if (!ArchiveExtractor::List(mArchivePath, mEntries, mError)) {
+        mEntries.clear();
+        return;
+    }
+
+    RebuildItems();
+}
+
+ArchiveViewerScreen::~ArchiveViewerScreen() = default;
+
+void ArchiveViewerScreen::RebuildItems() {
+    mItems.clear();
+
+    std::vector<std::string> seenNames;
+    for (const auto& entry : mEntries) {
+        if (entry.path.size() <= mCurrentDir.size()) {
+            continue;
+        }
+        if (entry.path.compare(0, mCurrentDir.size(), mCurrentDir) != 0) {
+            continue;
+        }
+
+        std::string rest = entry.path.substr(mCurrentDir.size());
+        size_t slash = rest.find('/');
+
+        Item item;
+        if (slash == std::string::npos) {
+            item.name = rest;
+            item.path = entry.path;
+            item.size = entry.size;
+            item.dosDateTime = entry.dosDateTime;
+            item.isDirectory = entry.isDirectory;
+        } else {
+            item.name = rest.substr(0, slash);
+            item.path = mCurrentDir + item.name;
+            item.isDirectory = true;
+        }
+
+        if (item.name.empty()) {
+            continue;
+        }
+        if (std::find(seenNames.begin(), seenNames.end(), item.name) != seenNames.end()) {
+            continue;
+        }
+
+        seenNames.push_back(item.name);
+        mItems.push_back(item);
+    }
+
+    std::sort(mItems.begin(), mItems.end(),
+              [](const Item& left, const Item& right) {
+                  if (left.isDirectory != right.isDirectory) {
+                      return left.isDirectory;
+                  }
+                  return std::lexicographical_compare(
+                      left.name.begin(), left.name.end(),
+                      right.name.begin(), right.name.end(),
+                      [](unsigned char a, unsigned char b) {
+                          return std::tolower(a) < std::tolower(b);
+                      });
+              });
+
+    if (mSelectedIndex >= mItems.size()) {
+        mSelectedIndex = mItems.empty() ? 0 : mItems.size() - 1;
+    }
+}
+
+void ArchiveViewerScreen::OpenSelected() {
+    if (mSelectedIndex >= mItems.size()) {
+        return;
+    }
+
+    const Item& item = mItems[mSelectedIndex];
+    if (!item.isDirectory) {
+        return;
+    }
+
+    mDirectoryStack.push_back(mCurrentDir);
+    mCurrentDir = item.path;
+    if (!mCurrentDir.empty() && mCurrentDir.back() != '/') {
+        mCurrentDir += "/";
+    }
+
+    mSelectedIndex = 0;
+    mScrollOffset = 0;
+    RebuildItems();
+}
+
+void ArchiveViewerScreen::GoUp() {
+    std::string current = mCurrentDir;
+    while (!current.empty() && current.back() == '/') {
+        current.pop_back();
+    }
+    size_t lastSlash = current.find_last_of('/');
+    const std::string folderName = (lastSlash == std::string::npos)
+        ? current : current.substr(lastSlash + 1);
+
+    if (!mDirectoryStack.empty()) {
+        mCurrentDir = mDirectoryStack.back();
+        mDirectoryStack.pop_back();
+    } else {
+        mCurrentDir.clear();
+    }
+
+    mSelectedIndex = 0;
+    mScrollOffset = 0;
+    RebuildItems();
+
+    for (size_t i = 0; i < mItems.size(); i++) {
+        if (mItems[i].isDirectory && mItems[i].name == folderName) {
+            mSelectedIndex = i;
+            break;
+        }
+    }
+}
+
+std::string ArchiveViewerScreen::Breadcrumb() const {
+    std::string title = mArchiveName;
+    if (!mCurrentDir.empty()) {
+        std::string folder = mCurrentDir;
+        while (!folder.empty() && folder.back() == '/') {
+            folder.pop_back();
+        }
+        title += " / " + folder;
+    }
+    return title;
+}
+
+std::string ArchiveViewerScreen::ExtractDestination() const {
+    size_t lastSlash = mArchivePath.find_last_of('/');
+    if (lastSlash == std::string::npos) {
+        return "/";
+    }
+    return mArchivePath.substr(0, lastSlash + 1);
+}
+
+std::string ArchiveViewerScreen::FormatSize(uint64_t bytes) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    int unitIndex = 0;
+    double size = static_cast<double>(bytes);
+
+    while (size >= 1024.0 && unitIndex < 4) {
+        size /= 1024.0;
+        unitIndex++;
+    }
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2) << size << " " << units[unitIndex];
+    return oss.str();
+}
+
+std::string ArchiveViewerScreen::FormatDate(uint32_t dosDateTime) {
+    if (dosDateTime == 0) {
+        return std::string();
+    }
+
+    const uint16_t date = static_cast<uint16_t>(dosDateTime >> 16);
+    const uint16_t time = static_cast<uint16_t>(dosDateTime & 0xFFFF);
+
+    struct tm stamp = {};
+    stamp.tm_mday = date & 0x1F;
+    stamp.tm_mon  = ((date >> 5) & 0x0F) - 1;
+    stamp.tm_year = ((date >> 9) & 0x7F) + 80;
+    stamp.tm_hour = (time >> 11) & 0x1F;
+    stamp.tm_min  = (time >> 5) & 0x3F;
+
+    if (stamp.tm_mday == 0 || stamp.tm_mon < 0) {
+        return std::string();
+    }
+
+    return FormatCalendarTime(stamp);
+}
+
+void ArchiveViewerScreen::Draw() {
+    Gfx::Clear(Gfx::COLOR_BACKGROUND);
+
+    DrawTopBar(Breadcrumb().c_str());
+
+    if (!mError.empty()) {
+        Gfx::DrawRectFilled(Gfx::SCREEN_WIDTH / 2 - 750, Gfx::SCREEN_HEIGHT / 2 - 60,
+                            1500, 120, Gfx::COLOR_ALT_BACKGROUND);
+        Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
+                   Gfx::COLOR_WHITE, Gfx::TruncateToWidth(mError, 28, 1420), Gfx::ALIGN_CENTER);
+        DrawBottomBar("", "", "B: Close");
+        return;
+    }
+
+    if (mItems.empty()) {
+        Gfx::DrawRectFilled(Gfx::SCREEN_WIDTH / 2 - 300, Gfx::SCREEN_HEIGHT / 2 - 50,
+                            600, 100, Gfx::COLOR_ALT_BACKGROUND);
+        Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
+                   Gfx::COLOR_ALT_TEXT,
+                   mEntries.empty() ? "Empty archive" : "This folder is empty",
+                   Gfx::ALIGN_CENTER);
+        DrawBottomBar("", "", "B: Close");
+        return;
+    }
+
+    int y = 80;
+    int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / ITEM_HEIGHT;
+
+    if (mSelectedIndex < mScrollOffset) {
+        mScrollOffset = mSelectedIndex;
+    } else if (mSelectedIndex >= mScrollOffset + visibleItems) {
+        mScrollOffset = mSelectedIndex - visibleItems + 1;
+    }
+
+    for (size_t i = mScrollOffset; i < mItems.size() && i < mScrollOffset + visibleItems; i++) {
+        bool isSelected = (i == mSelectedIndex);
+        const auto& item = mItems[i];
+
+        Gfx::DrawRectFilled(0, y - 5, Gfx::SCREEN_WIDTH, ITEM_HEIGHT,
+                            isSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
+
+        SDL_Color color = isSelected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT;
+
+        const Gfx::AlignFlags iconAlign = Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL;
+        if (item.isDirectory) {
+            Gfx::DrawFolderIcon(20, y + ITEM_HEIGHT / 2, 40, color, iconAlign);
+        } else {
+            Gfx::DrawFileIcon(20, y + ITEM_HEIGHT / 2, 40, color, iconAlign);
+        }
+
+        int textX = 73;
+        int dateRightX = Gfx::SCREEN_WIDTH - 300;
+        int sizeRightX = Gfx::SCREEN_WIDTH - 60;
+        int nameMaxWidth = dateRightX - 250 - textX;
+
+        Gfx::Print(textX, y + 20, ITEM_NAME_FONT_SIZE, color,
+                   Gfx::TruncateToWidth(item.name, ITEM_NAME_FONT_SIZE, nameMaxWidth),
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+
+        std::string date = FormatDate(item.dosDateTime);
+        if (!date.empty()) {
+            Gfx::Print(dateRightX, y + 22, ITEM_DATE_FONT_SIZE, color, date,
+                       Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        }
+
+        if (!item.isDirectory) {
+            Gfx::Print(sizeRightX, y + 20, ITEM_SIZE_FONT_SIZE, color,
+                       FormatSize(item.size), Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        }
+
+        y += ITEM_HEIGHT;
+    }
+
+    std::string status = std::to_string(mSelectedIndex + 1) + " / "
+                       + std::to_string(mItems.size()) + " items";
+    DrawBottomBar("A: Open  Y: Extract", status.c_str(),
+                  mCurrentDir.empty() ? "B: Close" : "B: Back");
+
+    if (mExtracting) {
+        DrawExtractProgress();
+    } else if (mShowMessageModal) {
+        DrawMessageModal();
+    }
+}
+
+void ArchiveViewerScreen::DrawExtractProgress() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+
+    int modalWidth  = 900;
+    int modalHeight = 280;
+    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
+    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+
+    Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 40, 30,
+               Gfx::COLOR_WHITE, "Extracting", Gfx::ALIGN_CENTER);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 95, 34,
+               Gfx::COLOR_ALT_TEXT,
+               Gfx::TruncateToWidth(mExtractName, 34, modalWidth - 80), Gfx::ALIGN_CENTER);
+
+    int barMargin = 50;
+    int barY      = modalY + 150;
+    int barHeight = 36;
+    int barWidth  = modalWidth - barMargin * 2;
+    int barX      = modalX + barMargin;
+
+    Gfx::DrawRectFilled(barX, barY, barWidth, barHeight, Gfx::COLOR_BARS);
+
+    float progress = (mExtractTotal > 0)
+        ? static_cast<float>(mExtractBytes) / static_cast<float>(mExtractTotal)
+        : 0.0f;
+    if (progress > 1.0f) {
+        progress = 1.0f;
+    }
+
+    int filledWidth = static_cast<int>(barWidth * progress);
+    if (filledWidth > 0) {
+        Gfx::DrawRectFilled(barX, barY, filledWidth, barHeight, Gfx::COLOR_HIGHLIGHTED);
+    }
+
+    Gfx::DrawRectFilled(barX,                 barY,                  barWidth, 2,        Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(barX,                 barY + barHeight - 2,  barWidth, 2,        Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(barX,                 barY,                  2,        barHeight, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(barX + barWidth - 2,  barY,                  2,        barHeight, Gfx::COLOR_WHITE);
+
+    std::string percentStr = std::to_string(static_cast<int>(progress * 100.0f)) + "%";
+    Gfx::Print(modalX + modalWidth / 2, barY + barHeight + 28, 26,
+               Gfx::COLOR_ALT_TEXT, percentStr, Gfx::ALIGN_CENTER);
+}
+
+void ArchiveViewerScreen::DrawMessageModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+
+    int modalWidth  = 900;
+    int modalHeight = 260;
+    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
+    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+
+    Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 55, 30,
+               Gfx::COLOR_WHITE, mMessageTitle, Gfx::ALIGN_CENTER);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 125, 26,
+               Gfx::COLOR_TEXT,
+               Gfx::TruncateToWidth(mMessageText, 26, modalWidth - 80),
+               Gfx::ALIGN_CENTER);
+
+    DrawCenteredHints("A: OK  B: Back", modalX + modalWidth / 2,
+                      modalY + modalHeight - 30, 30, 22);
+}
+
+void ArchiveViewerScreen::ExtractSelected() {
+    if (mExtracting || mSelectedIndex >= mItems.size()) {
+        return;
+    }
+
+    const Item item = mItems[mSelectedIndex];
+    const std::string destination = ExtractDestination();
+
+    mExtracting = true;
+    mExtractName = item.name;
+    mExtractBytes = 0;
+    mExtractTotal = 0;
+    Draw();
+    Gfx::Render();
+
+    std::string error;
+    bool extracted = ArchiveExtractor::ExtractEntry(mArchivePath, item.path, destination,
+        [this](const std::string& currentFile, uint64_t bytesDone, uint64_t bytesTotal) {
+            mExtractName = currentFile;
+            mExtractBytes = bytesDone;
+            mExtractTotal = bytesTotal;
+            Draw();
+            Gfx::Render();
+        }, error);
+
+    mExtracting = false;
+
+    if (extracted) {
+        std::string folder = destination;
+        while (folder.size() > 1 && folder.back() == '/') {
+            folder.pop_back();
+        }
+        std::string folderName = BaseName(folder);
+        if (folderName.empty()) {
+            folderName = folder;
+        }
+        mMessageTitle = "Extracted";
+        mMessageText = item.name + " was extracted into " + folderName + ".";
+    } else {
+        if (error.empty()) {
+            error = "The archive item could not be extracted.";
+        }
+        mMessageTitle = "Extract Failed";
+        mMessageText = error;
+        WHBLogPrintf("Archive: extracting %s failed: %s", item.path.c_str(), error.c_str());
+    }
+
+    mShowMessageModal = true;
+}
+
+bool ArchiveViewerScreen::Update(Input &input) {
+    if (mShowMessageModal) {
+        if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
+            mShowMessageModal = false;
+        }
+        return true;
+    }
+
+    if (input.data.buttons_d & Input::BUTTON_B) {
+        if (mCurrentDir.empty()) {
+            mShouldClose = true;
+        } else {
+            GoUp();
+        }
+        return true;
+    }
+
+    if (mItems.empty()) {
+        return true;
+    }
+
+    uint32_t now = SDL_GetTicks();
+    float dt = (mLastUpdateTick > 0) ? (now - mLastUpdateTick) / 1000.0f : 0.016f;
+    mLastUpdateTick = now;
+
+    bool holdingDown = (input.data.buttons_h & Input::BUTTON_DOWN) != 0;
+    bool holdingUp   = (input.data.buttons_h & Input::BUTTON_UP)   != 0;
+    bool holding     = holdingDown || holdingUp;
+
+    int navDelta = 0;
+
+    if (input.data.buttons_d & Input::BUTTON_DOWN) {
+        navDelta     = 1;
+        mHoldTimer   = 0.0f;
+        mRepeatAccum = 0.0f;
+    } else if (input.data.buttons_d & Input::BUTTON_UP) {
+        navDelta     = -1;
+        mHoldTimer   = 0.0f;
+        mRepeatAccum = 0.0f;
+    } else if (holding) {
+        mHoldTimer += dt;
+        if (mHoldTimer >= 0.3f) {
+            float interval = (mHoldTimer < 1.5f) ? 0.12f : 0.04f;
+            mRepeatAccum += dt;
+            while (mRepeatAccum >= interval) {
+                mRepeatAccum -= interval;
+                navDelta += holdingDown ? 1 : -1;
+            }
+        }
+    } else {
+        mHoldTimer   = 0.0f;
+        mRepeatAccum = 0.0f;
+    }
+
+    if (navDelta != 0) {
+        int steps = std::min(std::abs(navDelta), static_cast<int>(mItems.size()));
+        int dir = (navDelta > 0) ? 1 : -1;
+        for (int s = 0; s < steps; s++) {
+            if (dir > 0) {
+                mSelectedIndex = (mSelectedIndex + 1) % mItems.size();
+            } else {
+                mSelectedIndex = (mSelectedIndex == 0) ? mItems.size() - 1 : mSelectedIndex - 1;
+            }
+        }
+    }
+
+    if (input.data.buttons_d & Input::BUTTON_A) {
+        OpenSelected();
+    } else if (input.data.buttons_d & Input::BUTTON_Y) {
+        ExtractSelected();
+    }
+
+    return true;
+}

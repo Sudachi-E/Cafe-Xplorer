@@ -13,6 +13,7 @@ class PdfViewerScreen;
 class VideoPlayerScreen;
 class AudioPlayerScreen;
 class SettingsScreen;
+class ArchiveViewerScreen;
 
 class FileManagerScreen : public Screen {
 public:
@@ -39,13 +40,14 @@ private:
     std::unique_ptr<PdfViewerScreen> mPdfViewer;
     std::unique_ptr<VideoPlayerScreen> mVideoPlayer;
     std::unique_ptr<AudioPlayerScreen> mAudioPlayer;
+    std::unique_ptr<ArchiveViewerScreen> mArchiveViewer;
     std::unique_ptr<SettingsScreen> mSettingsScreen;
     bool mShowContextMenu;
     int mContextMenuSelection;
     std::string mClipboardPath;
     bool mClipboardIsDirectory;
     bool mClipboardIsMove;
-    std::string mLastVisitedDir;
+    std::vector<std::string> mVisitedDirStack;
     bool mShowDeletionModal;
     std::string mDeletionFileName;
     bool mShowLoadingModal;
@@ -64,6 +66,7 @@ private:
     uint64_t mCopyProgressTotal;
     std::string mCopyProgressName;
     bool mCopyProgressIsMove;
+    bool mCopyProgressIsExtract;
     
     bool mShowDeleteConfirmModal;
     int mDeleteConfirmSelection;
@@ -90,6 +93,10 @@ private:
     std::vector<bool> mMultiClipboardIsDirectory;
     bool mMultiClipboardIsMove;
 
+    bool mShowMessageModal;
+    std::string mMessageTitle;
+    std::string mMessageText;
+
     bool mShowFtpModal;
     std::string mFtpIp;
 
@@ -101,12 +108,14 @@ private:
     static bool IsWUHBFile(const std::string& filename);
     static void DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color);
     void DrawContextMenu();
+    bool CanExtractSelectedEntry() const;
     void DrawDeletionModal();
     void DrawDeleteConfirmModal();
     void DrawOverwriteModal();
     void DrawLoadingModal();
     void DrawLaunchConfirmModal();
     void DrawCopyProgressModal();
+    void DrawMessageModal();
     void DrawFtpModal();
     void CreateNewFile(const std::string& filename);
     void CreateNewFolder(const std::string& foldername);
@@ -116,6 +125,8 @@ private:
     void StartPaste();
     void QueuePaste(const std::vector<std::string>& paths, const std::vector<bool>& isDirectories, bool isMove);
     bool PerformPaste();
+    void ExtractArchiveEntry(const FileEntry& entry);
+    void ShowMessage(const std::string& title, const std::string& message);
     void ClearPendingPaste();
     void ClearPendingOverwrite();
     bool ScanDirectoryWithModal(const std::string& path);

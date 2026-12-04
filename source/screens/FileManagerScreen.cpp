@@ -6,10 +6,12 @@
 #include "VideoPlayerScreen.hpp"
 #include "AudioPlayerScreen.hpp"
 #include "SettingsScreen.hpp"
+#include "ArchiveViewerScreen.hpp"
 #include "../Gfx.hpp"
 #include "../utils/Keyboard.hpp"
 #include "../utils/Settings.hpp"
 #include "../utils/FilesystemManager.hpp"
+#include "../utils/ArchiveExtractor.hpp"
 #include "../filemanager/PathConverter.hpp"
 #include <whb/log.h>
 #include <dirent.h>
@@ -43,7 +45,7 @@ static constexpr int DATE_COLUMN_X = 1480;
 static constexpr int NAME_FONT_SIZE = 28;
 static constexpr int DATE_FONT_SIZE = 26;
 
-FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false) {
+FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false) {
     Settings::Initialize();
     
     mFileManager.ScanDirectory("/");
@@ -84,6 +86,11 @@ void FileManagerScreen::Draw() {
     
     if (mAudioPlayer) {
         mAudioPlayer->Draw();
+        return;
+    }
+    
+    if (mArchiveViewer) {
+        mArchiveViewer->Draw();
         return;
     }
     
@@ -204,9 +211,20 @@ void FileManagerScreen::Draw() {
     if (mShowCopyProgressModal) {
         DrawCopyProgressModal();
     }
+    
+    if (mShowMessageModal) {
+        DrawMessageModal();
+    }
 }
 
 bool FileManagerScreen::Update(Input &input) {
+    if (mShowMessageModal) {
+        if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
+            mShowMessageModal = false;
+        }
+        return true;
+    }
+    
     if (mShowLaunchConfirmModal) {
         if (input.data.buttons_d & Input::BUTTON_LEFT || input.data.buttons_d & Input::BUTTON_RIGHT) {
             mLaunchModalSelection = 1 - mLaunchModalSelection;
@@ -331,6 +349,7 @@ bool FileManagerScreen::Update(Input &input) {
                     }
                     mFileManager.ScanDirectory("/");
                 }
+                mVisitedDirStack.clear();
                 mSelectedIndex = 0;
                 mScrollOffset = 0;
             }
@@ -382,6 +401,18 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
+    if (mArchiveViewer) {
+        if (!mArchiveViewer->Update(input) || mArchiveViewer->ShouldClose()) {
+            mArchiveViewer.reset();
+            mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            const auto& entries = mFileManager.GetEntries();
+            if (mSelectedIndex >= entries.size()) {
+                mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+            }
+        }
+        return true;
+    }
+    
     if (input.data.buttons_d & (Input::BUTTON_Y | Input::BUTTON_MINUS)) {
         mSettingsScreen = std::make_unique<SettingsScreen>();
         return true;
@@ -393,7 +424,7 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
-    int contextMenuOptionCount = mSelectionMode ? 5 : 8;
+    int contextMenuOptionCount = mSelectionMode ? 5 : (CanExtractSelectedEntry() ? 9 : 8);
     
     if (mShowContextMenu) {
         if (input.data.buttons_d & Input::BUTTON_DOWN) {
@@ -483,9 +514,13 @@ bool FileManagerScreen::Update(Input &input) {
                         }
                     });
                 } else if (mContextMenuSelection == 2) {
-                    // Select — enter selection mode
+                    // Select — enter selection mode and highlighted entry selected
                     mSelectionMode = true;
                     mSelectedIndices.clear();
+                    const auto& entries = mFileManager.GetEntries();
+                    if (!entries.empty() && mSelectedIndex < entries.size()) {
+                        mSelectedIndices.insert(mSelectedIndex);
+                    }
                 } else if (mContextMenuSelection == 3) {
                     const auto& entries = mFileManager.GetEntries();
                     if (!entries.empty() && mSelectedIndex < entries.size()) {
@@ -539,6 +574,11 @@ bool FileManagerScreen::Update(Input &input) {
                         mPendingDeleteFileNames = {entry.name};
                         mShowDeleteConfirmModal = true;
                         mDeleteConfirmSelection = 0;
+                    }
+                } else if (mContextMenuSelection == 8) {
+                    const auto& entries = mFileManager.GetEntries();
+                    if (!entries.empty() && mSelectedIndex < entries.size()) {
+                        ExtractArchiveEntry(entries[mSelectedIndex]);
                     }
                 }
             }
@@ -612,15 +652,18 @@ bool FileManagerScreen::Update(Input &input) {
             } else {
                 const auto& entry = entries[mSelectedIndex];
                 if (entry.isDirectory) {
-                    mLastVisitedDir = entry.name;
                     std::string dirPath = entry.path;
                     
                     if (ScanDirectoryWithModal(dirPath)) {
+                        mVisitedDirStack.push_back(entry.name);
                         mSelectedIndex = 0;
                         mScrollOffset = 0;
                     }
                 } else {
-                    if (IsTextFile(entry.name)) {
+                    if (ArchiveExtractor::IsArchive(entry.name)) {
+                        mArchiveViewer = std::make_unique<ArchiveViewerScreen>(entry.path);
+                    }
+                    else if (IsTextFile(entry.name)) {
                         mTextEditor = std::make_unique<TextEditorScreen>(entry.path);
                     }
                     else if (IsImageFile(entry.name)) {
@@ -682,22 +725,25 @@ bool FileManagerScreen::Update(Input &input) {
             });
             
             if (mFileManager.NavigateUp()) {
-                if (!mLastVisitedDir.empty()) {
-                    const auto& newEntries = mFileManager.GetEntries();
-                    for (size_t i = 0; i < newEntries.size(); i++) {
-                        if (newEntries[i].name == mLastVisitedDir && newEntries[i].isDirectory) {
-                            mSelectedIndex = i;
-                            mScrollOffset = 0;
-                            mLastVisitedDir.clear();
-                            mFileManager.SetProgressCallback(nullptr);
-                            mShowLoadingModal = false;
-                            return true;
-                        }
-                    }
-                    mLastVisitedDir.clear();
+                std::string lastVisitedDir;
+                if (!mVisitedDirStack.empty()) {
+                    lastVisitedDir = mVisitedDirStack.back();
+                    mVisitedDirStack.pop_back();
                 }
+                
                 mSelectedIndex = 0;
                 mScrollOffset = 0;
+                
+                if (!lastVisitedDir.empty()) {
+                    const auto& newEntries = mFileManager.GetEntries();
+                    for (size_t i = 0; i < newEntries.size(); i++) {
+                        if (newEntries[i].name == lastVisitedDir && newEntries[i].isDirectory) {
+                            mSelectedIndex = i;
+                            mScrollOffset = 0;
+                            break;
+                        }
+                    }
+                }
             }
             
             mFileManager.SetProgressCallback(nullptr);
@@ -783,9 +829,30 @@ void FileManagerScreen::DrawEntryIcon(const FileEntry& entry, int x, int y, int 
     }
 }
 
+static const char* ExtractMenuLabel(const std::string& fileName) {
+    return (ArchiveExtractor::DetectFormat(fileName) == ArchiveExtractor::Format::Rar)
+        ? "Extract RAR"
+        : "Extract ZIP";
+}
+
+bool FileManagerScreen::CanExtractSelectedEntry() const {
+    if (mSelectionMode) {
+        return false;
+    }
+    
+    const auto& entries = mFileManager.GetEntries();
+    if (entries.empty() || mSelectedIndex >= entries.size()) {
+        return false;
+    }
+    
+    const FileEntry& entry = entries[mSelectedIndex];
+    return !entry.isDirectory && ArchiveExtractor::IsArchive(entry.name);
+}
+
 void FileManagerScreen::DrawContextMenu() {
     int menuWidth = 400;
-    int optionCount = mSelectionMode ? 5 : 8;
+    bool canExtract = CanExtractSelectedEntry();
+    int optionCount = mSelectionMode ? 5 : (canExtract ? 9 : 8);
     int menuHeight = 80 + optionCount * 60;
     int menuX = Gfx::SCREEN_WIDTH - menuWidth - 50;
     int menuY = (Gfx::SCREEN_HEIGHT - menuHeight) / 2;
@@ -797,9 +864,16 @@ void FileManagerScreen::DrawContextMenu() {
     
     const char* selectionItems[] = {"Copy Selected", "Move Selected", "Delete Selected",
                                     "Select / Deselect All", "Exit Selection"};
-    const char* items[] = {"New File", "New Folder", "Select", "Copy", "Move", "Paste", "Rename", "Delete"};
+    const char* items[] = {"New File", "New Folder", "Select", "Copy", "Move", "Paste", "Rename",
+                           "Delete"};
     const int pasteItemIndex = 5;
+    const int extractItemIndex = 8;
     bool canPaste = !mClipboardPath.empty() || !mMultiClipboardPaths.empty();
+    
+    std::string extractLabel;
+    if (canExtract) {
+        extractLabel = ExtractMenuLabel(mFileManager.GetEntries()[mSelectedIndex].name);
+    }
     
     Gfx::Print(menuX + menuWidth / 2, menuY + 15, 26, Gfx::COLOR_WHITE,
                mSelectionMode ? "Selection" : "Menu", Gfx::ALIGN_CENTER);
@@ -808,9 +882,19 @@ void FileManagerScreen::DrawContextMenu() {
     int optionSpacing = 60;
     
     for (int i = 0; i < optionCount; i++) {
-        const char* label = mSelectionMode ? selectionItems[i] : items[i];
+        std::string label;
+        if (mSelectionMode) {
+            label = selectionItems[i];
+        } else if (i == extractItemIndex) {
+            label = extractLabel;
+        } else {
+            label = items[i];
+        }
         bool selected = (mContextMenuSelection == i);
-        bool enabled = mSelectionMode || i != pasteItemIndex || canPaste;
+        bool enabled = true;
+        if (!mSelectionMode && i == pasteItemIndex) {
+            enabled = canPaste;
+        }
         
         if (selected) {
             Gfx::DrawRectFilled(menuX + 10, optionY - 5, menuWidth - 20, 50, Gfx::COLOR_HIGHLIGHTED);
@@ -1185,6 +1269,9 @@ void FileManagerScreen::DrawCopyProgressModal() {
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
 
     std::string title = mCopyProgressIsMove ? "Moving" : "Copying";
+    if (mCopyProgressIsExtract) {
+        title = "Extracting";
+    }
     Gfx::Print(modalX + modalWidth / 2, modalY + 40, 30,
                Gfx::COLOR_WHITE, title, Gfx::ALIGN_CENTER);
 
@@ -1457,4 +1544,97 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         std::remove(tempFilePath.c_str());
         WHBLogPrintf("Temp file cleaned up");
     }
+}
+
+void FileManagerScreen::ExtractArchiveEntry(const FileEntry& entry) {
+    if (entry.isDirectory || !ArchiveExtractor::IsArchive(entry.name)) {
+        return;
+    }
+    
+    std::string folderName = ArchiveExtractor::DestinationName(entry.name);
+    if (folderName.empty()) {
+        ShowMessage("Extract Failed", "This archive name cannot be used for a folder.");
+        return;
+    }
+    
+    std::string destination = FileManager::JoinPath(mFileManager.GetCurrentPath(), folderName);
+    if (FileManager::PathExists(destination)) {
+        ShowMessage("Extract Failed", "The folder " + folderName + " already exists.");
+        return;
+    }
+    
+    WHBLogPrintf("Extracting archive %s into %s", entry.path.c_str(), destination.c_str());
+    
+    mCopyProgressName = entry.name;
+    mCopyProgressBytes = 0;
+    mCopyProgressTotal = 0;
+    mCopyProgressIsMove = false;
+    mCopyProgressIsExtract = true;
+    mShowCopyProgressModal = true;
+    Draw();
+    Gfx::Render();
+    
+    std::string error;
+    bool extracted = ArchiveExtractor::Extract(entry.path, destination,
+        [this](const std::string& currentFile, uint64_t bytesDone, uint64_t bytesTotal) {
+            mCopyProgressName = currentFile;
+            mCopyProgressBytes = bytesDone;
+            mCopyProgressTotal = bytesTotal;
+            Draw();
+            Gfx::Render();
+        }, error);
+    
+    mShowCopyProgressModal = false;
+    mCopyProgressIsExtract = false;
+    
+    if (!extracted) {
+        if (error.empty()) {
+            error = "The archive could not be extracted.";
+        }
+        mFileManager.DeleteEntry(destination, true);
+    }
+    
+    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+    
+    if (extracted) {
+        const auto& entries = mFileManager.GetEntries();
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (entries[i].isDirectory && entries[i].name == folderName) {
+                mSelectedIndex = i;
+                mScrollOffset = 0;
+                break;
+            }
+        }
+    } else {
+        WHBLogPrintf("Extraction failed: %s", error.c_str());
+        ShowMessage("Extract Failed", error);
+    }
+}
+
+void FileManagerScreen::ShowMessage(const std::string& title, const std::string& message) {
+    mMessageTitle = title;
+    mMessageText = message;
+    mShowMessageModal = true;
+}
+
+void FileManagerScreen::DrawMessageModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+    
+    int modalWidth = 900;
+    int modalHeight = 260;
+    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
+    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+    
+    Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
+    
+    Gfx::Print(modalX + modalWidth / 2, modalY + 55, 30,
+               Gfx::COLOR_WHITE, mMessageTitle, Gfx::ALIGN_CENTER);
+    
+    Gfx::Print(modalX + modalWidth / 2, modalY + 125, 26,
+               Gfx::COLOR_TEXT,
+               Gfx::TruncateToWidth(mMessageText, 26, modalWidth - 80),
+               Gfx::ALIGN_CENTER);
+    
+    DrawCenteredHints("A: OK  B: Back", modalX + modalWidth / 2,
+                      modalY + modalHeight - 30, 30, 22);
 }

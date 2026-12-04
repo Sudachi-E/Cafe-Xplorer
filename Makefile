@@ -28,7 +28,7 @@ include $(DEVKITPRO)/wut/share/wut_rules
 #-------------------------------------------------------------------------------
 TARGET		:=	Cafe-Xplorer
 BUILD		:=	build
-SOURCES		:=	source source/screens source/input source/utils source/utils/fatfs source/filemanager source/video source/audio
+SOURCES		:=	source source/screens source/input source/utils source/utils/fatfs source/utils/unrar source/filemanager source/video source/audio
 DATA		:=	data
 INCLUDES	:=	source include source/screens
 
@@ -39,6 +39,8 @@ CFLAGS	:=	-Wall -O2 -ffunction-sections \
 			$(MACHDEP)
 
 CFLAGS	+=	$(INCLUDE) -D__WIIU__ -D__WUT__
+
+CFLAGS	+=	-DRARDLL -DSILENT -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
 
 CXXFLAGS	:= $(CFLAGS) -std=gnu++20
 
@@ -90,6 +92,12 @@ endif
 
 export OFILES_BIN	:=	$(addsuffix .o,$(BINFILES))
 export OFILES_SRC	:=	$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
+
+UNRAR_EMBEDDED	:=	arccmt blake2s_sse blake2sp cmdfilter cmdmix log crypt1 crypt2 crypt3 \
+			crypt5 uowners ulinks hardlinks win32stm win32acl win32lnk recvol3 recvol5 \
+			threadmisc uiconsole uicommon uisilent unpack15 unpack20 unpack30 unpack50 \
+			unpack50frag coder suballoc model unpackinline unpack50mt
+export OFILES_SRC	:=	$(filter-out $(addsuffix .o,$(UNRAR_EMBEDDED)),$(OFILES_SRC))
 export OFILES 	:=	$(OFILES_BIN) $(OFILES_SRC)
 export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES)))
 

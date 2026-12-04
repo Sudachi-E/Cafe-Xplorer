@@ -14,6 +14,12 @@ A multi-purpose file manager for the Nintendo Wii U.
 - Select multiple files for file operations
 - Side panel menu for quick access to operations
 
+### Archive Support
+- Extract ZIP and RAR archives through the context menu
+- Open ZIP and RAR archives to browse their contents
+- Navigate folders inside an archive, with entry sizes and dates
+- Extract a single file or folder from the archive viewer
+
 ### Text Editor
 - View and edit text files (.txt, .json, .log, .ini, .cfg, .xml, .md)
 - Insert and delete lines
@@ -101,3 +107,5 @@ Copy `Café-Xplorer.wuhb` or `.rpx` to `sd:/wiiu/apps/`
 - [@wiiu-env](https://github.com/wiiu-env) for [libmocha](https://github.com/wiiu-env/libmocha) filesystem access
 - [@wiiu-env](https://github.com/wiiu-env) for [librpxloader](https://github.com/wiiu-env/librpxloader) for loading .rpx and .wuhb files
 - [@hito16](https://github.com/hito16) for [mupdf-devkitppc](https://github.com/hito16/mupdf-devkitppc) for viewing PDFs
+- [RARLab](https://www.rarlab.com) for [UnRAR](https://www.rarlab.com/rar_add.htm) for reading RAR archives
+- [zlib](https://zlib.net) by Jean-loup Gailly and Mark Adler for ZIP decompression
