@@ -38,7 +38,7 @@ INCLUDES	:=	source include source/screens
 CFLAGS	:=	-Wall -O2 -ffunction-sections \
 			$(MACHDEP)
 
-CFLAGS	+=	$(INCLUDE) -D__WIIU__ -D__WUT__
+CFLAGS	+=	$(INCLUDE) -D__WIIU__ -D__WUT__ -DHAVE_CONFIG_H
 
 CFLAGS	+=	-DRARDLL -DSILENT -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
 
@@ -137,7 +137,24 @@ clean:
 else
 .PHONY:	all
 
+.DEFAULT_GOAL	:=	all
+
 DEPENDS	:=	$(OFILES:.o=.d)
+
+NTFS_SRC	:=	$(abspath $(CURDIR)/..)/source/utils/ntfs
+NTFS_BUILD	:=	ntfs
+NTFS_CFILES	:=	$(notdir $(wildcard $(NTFS_SRC)/*.c))
+NTFS_OFILES	:=	$(addprefix $(NTFS_BUILD)/,$(NTFS_CFILES:.c=.o))
+NTFS_LIB	:=	$(NTFS_BUILD)/libntfs.a
+
+OFILES	+=	$(NTFS_LIB)
+
+$(NTFS_OFILES)	:	$(NTFS_BUILD)/%.o : $(NTFS_SRC)/%.c
+	@mkdir -p $(NTFS_BUILD)
+	$(SILENTMSG)	$(notdir $<)
+	$(SILENTCMD)$(CC) -pipe -MMD -MP -MF $(NTFS_BUILD)/$*.d $(CFLAGS) -c $< -o $@ $(ERROR_FILTER)
+
+$(NTFS_LIB)	:	$(NTFS_OFILES)
 
 #-------------------------------------------------------------------------------
 # main targets
@@ -162,7 +179,7 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 	@echo $(notdir $<)
 	@$(bin2o)
 
--include $(DEPENDS)
+-include $(DEPENDS) $(NTFS_OFILES:.o=.d)
 
 #-------------------------------------------------------------------------------
 endif

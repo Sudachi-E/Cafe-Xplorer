@@ -344,6 +344,8 @@ bool FileManagerScreen::Update(Input &input) {
                     }
                     if (FilesystemManager::IsFatUsbMounted()) {
                         PathConverter::AddRootDirectory("fat_usb");
+                    } else if (FilesystemManager::IsNtfsUsbMounted()) {
+                        PathConverter::AddRootDirectory("ntfs_usb");
                     } else {
                         FilesystemManager::MountFatUsb();
                     }

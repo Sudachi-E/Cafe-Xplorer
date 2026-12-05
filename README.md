@@ -6,7 +6,7 @@ A multi-purpose file manager for the Nintendo Wii U.
 
 ### File Management
 - Browse full Wii U filesystem
-- Browse Fat32/exFat drives
+- Browse, read and write to Fat32/exFat/NTFS drives
 - Navigate with D-Pad
 - View file information (name, size, type)
 - Create new files and folders
@@ -107,5 +107,6 @@ Copy `Café-Xplorer.wuhb` or `.rpx` to `sd:/wiiu/apps/`
 - [@wiiu-env](https://github.com/wiiu-env) for [libmocha](https://github.com/wiiu-env/libmocha) filesystem access
 - [@wiiu-env](https://github.com/wiiu-env) for [librpxloader](https://github.com/wiiu-env/librpxloader) for loading .rpx and .wuhb files
 - [@hito16](https://github.com/hito16) for [mupdf-devkitppc](https://github.com/hito16/mupdf-devkitppc) for viewing PDFs
+- [@wiiu-env](https://github.com/wiiu-env) for [libntfs](https://github.com/wiiu-env/libntfs) for NTFS support
 - [RARLab](https://www.rarlab.com) for [UnRAR](https://www.rarlab.com/rar_add.htm) for reading RAR archives
 - [zlib](https://zlib.net) by Jean-loup Gailly and Mark Adler for ZIP decompression

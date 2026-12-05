@@ -9,6 +9,7 @@ public:
     static void MountSdCard();
     static void UnmountFatUsb();
     static bool IsFatUsbMounted();
+    static bool IsNtfsUsbMounted();
     static bool PollDrives();
     static void UnmountAllFilesystems();
     static void Shutdown();
@@ -16,6 +17,7 @@ public:
 private:
     static bool sMochaInitialized;
     static int sFatUsbDriveIndex;
+    static int sNtfsUsbDriveIndex;
     static bool sWfsMounted[2];
     static uint64_t sLastPollTick;
 };

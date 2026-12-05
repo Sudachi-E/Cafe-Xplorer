@@ -12,6 +12,7 @@
 #include <sstream>
 #include <vector>
 #include <whb/log.h>
+#include <cerrno>
 
 static std::string FormatSizeText(size_t bytes) {
     const char* units[] = {"B", "KB", "MB", "GB"};
@@ -131,7 +132,7 @@ bool FileManager::ScanDirectory(const std::string& path) {
     DIR* dir = opendir(realPath.c_str());
     
     if (!dir) {
-        WHBLogPrintf("Failed to open real directory: %s", realPath.c_str());
+        WHBLogPrintf("Failed to open real directory: %s (errno %d)", realPath.c_str(), errno);
         
         if (PathConverter::IsVirtualDirectory(path)) {
             WHBLogPrintf("Opening virtual directory: %s", path.c_str());

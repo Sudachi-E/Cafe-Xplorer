@@ -1,5 +1,6 @@
 #include "FilesystemManager.hpp"
 #include "FatUsbManager.hpp"
+#include "NtfsUsbManager.hpp"
 #include "../filemanager/PathConverter.hpp"
 #include <mocha/mocha.h>
 #include <whb/log.h>
@@ -8,6 +9,7 @@
 
 bool FilesystemManager::sMochaInitialized = false;
 int FilesystemManager::sFatUsbDriveIndex = -1;
+int FilesystemManager::sNtfsUsbDriveIndex = -1;
 bool FilesystemManager::sWfsMounted[2] = {false, false};
 uint64_t FilesystemManager::sLastPollTick = 0;
 
@@ -138,6 +140,11 @@ void FilesystemManager::MountAllFilesystems() {
 }
 
 bool FilesystemManager::MountFatUsb() {
+    if (IsNtfsUsbMounted()) {
+        PathConverter::AddRootDirectory("ntfs_usb");
+        return true;
+    }
+
     WHBLogPrintf("Attempting to mount FAT32 USB drive...");
     if (FatUsbManager::MountUSBDrive(1)) {
         sFatUsbDriveIndex = 1;
@@ -148,6 +155,18 @@ bool FilesystemManager::MountFatUsb() {
         return true;
     }
     sFatUsbDriveIndex = -1;
+
+    WHBLogPrintf("No FAT32 volume found, attempting NTFS...");
+    if (NtfsUsbManager::MountUSBDrive(1)) {
+        sNtfsUsbDriveIndex = 1;
+        return true;
+    }
+    if (NtfsUsbManager::MountUSBDrive(2)) {
+        sNtfsUsbDriveIndex = 2;
+        return true;
+    }
+    sNtfsUsbDriveIndex = -1;
+
     return false;
 }
 
@@ -172,6 +191,13 @@ void FilesystemManager::MountSdCard() {
 }
 
 void FilesystemManager::UnmountFatUsb() {
+    if (sNtfsUsbDriveIndex >= 0) {
+        WHBLogPrintf("Unmounting NTFS USB drive %d...", sNtfsUsbDriveIndex);
+        NtfsUsbManager::UnmountUSBDrive(sNtfsUsbDriveIndex);
+        PathConverter::RemoveRootDirectory("ntfs_usb");
+        sNtfsUsbDriveIndex = -1;
+    }
+
     if (sFatUsbDriveIndex < 0) {
         WHBLogPrintf("No FAT32 drive to unmount");
         return;
@@ -185,9 +211,13 @@ bool FilesystemManager::IsFatUsbMounted() {
     return sFatUsbDriveIndex >= 0 && FatUsbManager::IsMounted(sFatUsbDriveIndex);
 }
 
+bool FilesystemManager::IsNtfsUsbMounted() {
+    return sNtfsUsbDriveIndex >= 0 && NtfsUsbManager::IsMounted(sNtfsUsbDriveIndex);
+}
+
 bool FilesystemManager::PollDrives() {
     uint64_t now = OSTicksToMilliseconds(OSGetSystemTime());
-    bool anyDriveFound = sFatUsbDriveIndex >= 0 || sWfsMounted[0] || sWfsMounted[1];
+    bool anyDriveFound = sFatUsbDriveIndex >= 0 || sNtfsUsbDriveIndex >= 0 || sWfsMounted[0] || sWfsMounted[1];
     uint64_t interval = anyDriveFound ? 3000 : 60000;
     if (now - sLastPollTick < interval)
         return false;
@@ -204,18 +234,29 @@ bool FilesystemManager::PollDrives() {
         changed = true;
     }
 
-    // Detect new FAT32 drive (skip slots where WFS is mounted)
-    if (sFatUsbDriveIndex < 0) {
-        if (!sWfsMounted[0] && FatUsbManager::ProbeDrive(1)) {
-            WHBLogPrintf("[hotplug] FAT32 BPB detected on slot 1, mounting...");
-            if (FatUsbManager::MountUSBDrive(1)) {
-                sFatUsbDriveIndex = 1;
-                changed = true;
+    // Checks mounted NTFS drive for removal
+    if (sNtfsUsbDriveIndex >= 0 && !NtfsUsbManager::IsDriveAlive(sNtfsUsbDriveIndex)) {
+        WHBLogPrintf("[hotplug] NTFS drive %d removed", sNtfsUsbDriveIndex);
+        NtfsUsbManager::UnmountUSBDrive(sNtfsUsbDriveIndex);
+        PathConverter::RemoveRootDirectory("ntfs_usb");
+        sNtfsUsbDriveIndex = -1;
+        changed = true;
+    }
+
+    // Detect new drive (skip slots where WFS is mounted)
+    if (sFatUsbDriveIndex < 0 && sNtfsUsbDriveIndex < 0) {
+        for (int slot = 1; slot <= 2 && sFatUsbDriveIndex < 0 && sNtfsUsbDriveIndex < 0; slot++) {
+            bool detected = FatUsbManager::ProbeDrive(slot) || NtfsUsbManager::ProbeDrive(slot);
+            if (sWfsMounted[slot - 1] || !detected) {
+                continue;
             }
-        } else if (!sWfsMounted[1] && FatUsbManager::ProbeDrive(2)) {
-            WHBLogPrintf("[hotplug] FAT32 BPB detected on slot 2, mounting...");
-            if (FatUsbManager::MountUSBDrive(2)) {
-                sFatUsbDriveIndex = 2;
+
+            WHBLogPrintf("[hotplug] drive detected on slot %d, mounting...", slot);
+            if (FatUsbManager::MountUSBDrive(slot)) {
+                sFatUsbDriveIndex = slot;
+                changed = true;
+            } else if (NtfsUsbManager::MountUSBDrive(slot)) {
+                sNtfsUsbDriveIndex = slot;
                 changed = true;
             }
         }
