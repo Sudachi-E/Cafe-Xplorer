@@ -2,20 +2,22 @@
 #include "../Gfx.hpp"
 #include "../filemanager/PathConverter.hpp"
 #include <whb/log.h>
+#include <coreinit/energysaver.h>
 
 VideoPlayerScreen::VideoPlayerScreen(const std::string& videoPath)
-    : mVideoPath(PathConverter::ToRealPath(videoPath)), mVideoTexture(nullptr), mVideoNV12(false),
-      mShouldClose(false),
+    : mVideoPath(PathConverter::ToRealPath(videoPath)), mVideoTexture(nullptr), mTextureNv12(false),
+      mMatrixFull709(false), mFrameShown(false), mShouldClose(false),
       mLoadError(false), mIsPlaying(false), mIsPaused(false), mInitialized(false),
       mShowUI(true), mShowTopBar(true), mShowSeekbar(true), mIsRawVideo(false), mShowRawVideoWarning(false),
-      mVideoWidth(1280), mVideoHeight(720), mPlaybackStartTime(0),
-      mPlaybackStartPTS(0.0), mPlaybackStartAudioPTS(0.0), mFrameDelay(33.0),
-      mWallClockStartTime(0), mWallClockStartPTS(0.0), mUIHideTime(0), mLastFrameTime(0) {
+      mVideoWidth(1280), mVideoHeight(720), mShownGeneration(-1),
+      mUIHideTime(0), mDimmingAllowed(true), mDimWasEnabled(true),
+      mSeekHoldDir(0), mSeekStep(0.0), mSeekNextRepeat(0) {
     
 }
 
 VideoPlayerScreen::~VideoPlayerScreen() {
     WHBLogPrintf("VideoPlayerScreen::~VideoPlayerScreen - Starting");
+    SetDimmingAllowed(true);
     
     if (mVideoTexture) {
         WHBLogPrintf("VideoPlayerScreen::~VideoPlayerScreen - Destroying texture");
@@ -26,6 +28,25 @@ VideoPlayerScreen::~VideoPlayerScreen() {
     WHBLogPrintf("VideoPlayerScreen::~VideoPlayerScreen - Closing decoder");
     mDecoder.Close();
     WHBLogPrintf("VideoPlayerScreen::~VideoPlayerScreen - Complete");
+}
+
+void VideoPlayerScreen::SetDimmingAllowed(bool allowed) {
+    if (mDimmingAllowed == allowed) {
+        return;
+    }
+    mDimmingAllowed = allowed;
+
+    if (!allowed) {
+        uint32_t enabled = 0;
+        mDimWasEnabled = (IMIsDimEnabled(&enabled) == 0) && (enabled != 0);
+        if (IMDisableDim() == 0) {
+            WHBLogPrintf("[PERF] Screen dimming off");
+        }
+    } else if (mDimWasEnabled) {
+        if (IMEnableDim() == 0) {
+            WHBLogPrintf("[PERF] Screen dimming restored");
+        }
+    }
 }
 
 void VideoPlayerScreen::Draw() {
@@ -97,6 +118,11 @@ void VideoPlayerScreen::Draw() {
         DrawOverlayUI();
         return;
     }
+
+    if (!mFrameShown) {
+        DrawOverlayUI();
+        return;
+    }
     
     SDL_Rect dstRect;
     CalculateDisplayRect(dstRect);
@@ -118,13 +144,12 @@ bool VideoPlayerScreen::Update(Input &input) {
     if (input.data.buttons_d & Input::BUTTON_B) {
         if (mIsPlaying && !mIsPaused) {
             mIsPaused = true;
-            mPlaybackStartPTS = mDecoder.GetCurrentTime();
-            mPlaybackStartAudioPTS = mDecoder.GetAudioTime();
             mShowTopBar = true;
             mShowUI = true;
             mShowSeekbar = true;
-            mDecoder.PauseAudio(true);
-            WHBLogPrintf("[SYNC] PAUSE (B button)");
+            mDecoder.SetPaused(true);
+            SetDimmingAllowed(true);
+            WHBLogPrintf("[SYNC] PAUSE (B button) at %.2f s", mDecoder.GetCurrentTime());
         } else {
             mShouldClose = true;
             return false;
@@ -136,81 +161,64 @@ bool VideoPlayerScreen::Update(Input &input) {
         if (!mIsPlaying) {
             mIsPlaying = true;
             mIsPaused = false;
-            mPlaybackStartTime = SDL_GetTicks();
-            mPlaybackStartPTS = mDecoder.GetCurrentTime();
-            mLastFrameTime = 0;
             mShowTopBar = false;
             mShowUI = false;
             mShowSeekbar = true;
-            double videoPTS = mDecoder.GetCurrentTime();
             mDecoder.SetPlaybackArmed(true);
+            mDecoder.SetPaused(false);
             mDecoder.StartAudio();
-            mPlaybackStartAudioPTS = mDecoder.GetAudioTime();
-            double audioPTS = mPlaybackStartAudioPTS;
-            const char* syncMode = mDecoder.HasAudio() ? "A-V" : "WALL-CLOCK";
-            WHBLogPrintf("[SYNC] PLAY (%s) vPTS=%.2f aPTS=%.2f", syncMode, videoPTS, audioPTS);
-        } else {
-            mIsPaused = !mIsPaused;
-            if (!mIsPaused) {
-                mShowTopBar = false;
-                mShowUI = false;
-                mShowSeekbar = true;
-                mPlaybackStartTime = SDL_GetTicks();
-                mPlaybackStartPTS = mDecoder.GetCurrentTime();
-                mLastFrameTime = 0;
-                double videoPTS = mDecoder.GetCurrentTime();
-                mDecoder.SetPlaybackArmed(true);
-                mDecoder.PauseAudio(false);
-                // Snapshot audio PTS after resuming audio so baseline is fresh
-                mPlaybackStartAudioPTS = mDecoder.GetAudioTime();
-                double audioPTS = mPlaybackStartAudioPTS;
-                const char* syncMode = mDecoder.HasAudio() ? "A-V" : "WALL-CLOCK";
-                WHBLogPrintf("[SYNC] RESUME (%s) vPTS=%.2f aPTS=%.2f", syncMode, videoPTS, audioPTS);
-            } else {
-                mShowTopBar = true;
-                mShowUI = true;
-                mShowSeekbar = true;
-                mDecoder.SetPlaybackArmed(false);
-                mDecoder.PauseAudio(true);
-                WHBLogPrintf("[SYNC] PAUSE");
-            }
-        }
-    }
-    
-    if (input.data.buttons_d & Input::BUTTON_L) {
-        mUIHideTime = SDL_GetTicks() + 5000;
-        Uint32 seekStart = SDL_GetTicks();
-        double newTime = mDecoder.GetCurrentTime() - 10.0;
-        if (newTime < 0) newTime = 0;
-        mDecoder.SetPlaybackArmed(false);
-        mDecoder.Seek(newTime);
-        mWallClockStartTime = 0; // Reset to wall-clock sync until audio stabilizes after seek
-        mPlaybackStartTime = SDL_GetTicks();
-        mPlaybackStartPTS = mDecoder.GetCurrentTime();
-        mLastFrameTime = 0;
-        if (mIsPlaying && !mIsPaused) {
+            SetDimmingAllowed(false);
+            WHBLogPrintf("[SYNC] PLAY (%s) at %.2f s",
+                         mDecoder.HasAudioOutput() ? "A-V" : "WALL-CLOCK", mDecoder.GetCurrentTime());
+        } else if (mIsPaused) {
+            mIsPaused = false;
+            mShowTopBar = false;
+            mShowUI = false;
+            mShowSeekbar = true;
             mDecoder.SetPlaybackArmed(true);
+            mDecoder.SetPaused(false);
+            SetDimmingAllowed(false);
+            WHBLogPrintf("[SYNC] RESUME at %.2f s", mDecoder.GetCurrentTime());
+        } else {
+            mIsPaused = true;
+            mShowTopBar = true;
+            mShowUI = true;
+            mShowSeekbar = true;
+            mDecoder.SetPaused(true);
+            SetDimmingAllowed(true);
+            WHBLogPrintf("[SYNC] PAUSE at %.2f s", mDecoder.GetCurrentTime());
         }
-        Uint32 seekEnd = SDL_GetTicks();
-        WHBLogPrintf("[SYNC] Seek back took %ums", seekEnd - seekStart);
     }
 
-    if (input.data.buttons_d & Input::BUTTON_R) {
-        mUIHideTime = SDL_GetTicks() + 5000;
-        Uint32 seekStart = SDL_GetTicks();
-        double newTime = mDecoder.GetCurrentTime() + 10.0;
-        if (newTime > mDecoder.GetDuration()) newTime = mDecoder.GetDuration();
-        mDecoder.SetPlaybackArmed(false);
-        mDecoder.Seek(newTime);
-        mWallClockStartTime = 0; // Reset to wall-clock sync until audio stabilizes after seek
-        mPlaybackStartTime = SDL_GetTicks();
-        mPlaybackStartPTS = mDecoder.GetCurrentTime();
-        mLastFrameTime = 0;
-        if (mIsPlaying && !mIsPaused) {
-            mDecoder.SetPlaybackArmed(true);
-        }
-        Uint32 seekEnd = SDL_GetTicks();
-        WHBLogPrintf("[SYNC] Seek forward took %ums", seekEnd - seekStart);
+    // Seeking jumps 10 s a press. Holding one keeps jumping and widens the step, so a
+    // far-away spot costs a short hold instead of multiple taps.
+    const Uint32 now = SDL_GetTicks();
+    const int holdDir = (input.data.buttons_h & Input::BUTTON_L) ? -1
+                      : (input.data.buttons_h & Input::BUTTON_R) ?  1 : 0;
+
+    if (input.data.buttons_d & Input::BUTTON_L) {
+        mUIHideTime = now + 5000;
+        mSeekHoldDir = -1;
+        mSeekStep = 10.0;
+        mSeekNextRepeat = now + 400;
+        SeekRelative(-mSeekStep);
+    } else if (input.data.buttons_d & Input::BUTTON_R) {
+        mUIHideTime = now + 5000;
+        mSeekHoldDir = 1;
+        mSeekStep = 10.0;
+        mSeekNextRepeat = now + 400;
+        SeekRelative(mSeekStep);
+    } else if (mSeekHoldDir != 0 && holdDir == mSeekHoldDir && now >= mSeekNextRepeat) {
+        mSeekStep = (mSeekStep < 60.0) ? mSeekStep + 10.0 : 60.0;
+        mSeekNextRepeat = now + 250;
+        mUIHideTime = now + 5000;
+        SeekRelative(mSeekHoldDir * mSeekStep);
+    }
+
+    if (mSeekHoldDir != 0 && holdDir != mSeekHoldDir) {
+        WHBLogPrintf("[SYNC] Seek hold released at %.1f s", mDecoder.GetCurrentTime());
+        mSeekHoldDir = 0;
+        mSeekNextRepeat = 0;
     }
     
     if (mIsPlaying && !mIsPaused) {
@@ -232,6 +240,19 @@ bool VideoPlayerScreen::Update(Input &input) {
     return true;
 }
 
+void VideoPlayerScreen::SeekRelative(double deltaSeconds) {
+    double newTime = mDecoder.GetCurrentTime() + deltaSeconds;
+    const double duration = mDecoder.GetDuration();
+    if (newTime < 0.0) newTime = 0.0;
+    if (duration > 0.0 && newTime > duration) newTime = duration;
+
+    Uint32 seekStart = SDL_GetTicks();
+    mDecoder.Seek(newTime);
+    WHBLogPrintf("[SYNC] Seek %s to %.1f s took %ums (step %.0f s)",
+                 deltaSeconds < 0.0 ? "back" : "forward", newTime,
+                 SDL_GetTicks() - seekStart, mSeekStep);
+}
+
 void VideoPlayerScreen::DrawOverlayUI() {
     if (mShowTopBar) {
         size_t slash = mVideoPath.find_last_of('/');
@@ -249,7 +270,7 @@ void VideoPlayerScreen::DrawOverlayUI() {
 
 void VideoPlayerScreen::DrawPlaybackControls() {
     
-    double displayTime = (mIsPlaying && !mIsPaused) ? mDecoder.GetCurrentTime() : mPlaybackStartPTS;
+    double displayTime = mDecoder.GetCurrentTime();
     if (displayTime < 0.0) {
         displayTime = 0.0;
     }
@@ -302,26 +323,13 @@ void VideoPlayerScreen::CalculateDisplayRect(SDL_Rect& rect) {
 
 void VideoPlayerScreen::UpdatePlayback() {
     static Uint32 lastLogTime = 0;
-    static int framesDecoded = 0;
-    const double maxLead = 2.0;
-    static Uint32 totalFrameTime = 0;
-    static int frameTimings = 0;
-    static int framesSkipped = 0;
-    static int framesDropped = 0;
-    static int framesCatchup = 0;
+    static int framesShown = 0;
+    static int framesWaiting = 0;
 
-    Uint32 updateStartTime = SDL_GetTicks();
+    bool formatChanged = mTextureNv12 !=
+                         (mDecoder.GetOutputFormat() == VideoDecoder::OutputFormat::Nv12);
 
-    if (mVideoTexture && mVideoNV12 != mDecoder.IsPresentingNV12()) {
-        mVideoNV12 = mDecoder.IsPresentingNV12();
-        SDL_DestroyTexture(mVideoTexture);
-        mVideoTexture = CreateVideoTexture();
-        if (!mVideoTexture) {
-            WHBLogPrintf("[PERF] Failed to recreate the texture after the NV12 fallback");
-        }
-    }
-
-    if (mDecoder.GetWidth() != mVideoWidth || mDecoder.GetHeight() != mVideoHeight) {
+    if (mDecoder.GetWidth() != mVideoWidth || mDecoder.GetHeight() != mVideoHeight || formatChanged) {
         int newWidth = mDecoder.GetWidth();
         int newHeight = mDecoder.GetHeight();
         if (newWidth > 0 && newHeight > 0) {
@@ -333,170 +341,92 @@ void VideoPlayerScreen::UpdatePlayback() {
                 mVideoTexture = nullptr;
             }
             mVideoTexture = CreateVideoTexture();
+            mMatrixFull709 = false;
+            mFrameShown = false;
             if (!mVideoTexture) {
                 WHBLogPrintf("[PERF] Failed to recreate the texture at %dx%d", mVideoWidth, mVideoHeight);
             }
         }
     }
 
-    double videoPTS = mDecoder.GetCurrentTime();
-    double audioPTS = mDecoder.GetAudioTime();
-    double targetPts = mPlaybackStartPTS;
-    double avDrift = 0.0;
-
-    Uint32 currentTime = SDL_GetTicks();
-    Uint32 timeSinceLastFrame = (mLastFrameTime == 0) ? 0 : (currentTime - mLastFrameTime);
-    bool shouldDecode = false;
-
     if (!mDecoder.IsPlaybackArmed()) {
         return;
     }
 
-    if (!mDecoder.HasAudio() || mWallClockStartTime == 0) {
-        if (mWallClockStartTime == 0) {
-            mWallClockStartTime = currentTime;
-            mWallClockStartPTS = mPlaybackStartPTS;
+    int generation = mDecoder.GetGeneration();
+    bool first = mShownGeneration != generation;
+    double clock = mDecoder.MasterClock();
+
+#ifdef SDL_WIIU_YUV_MATRIX
+    if (mTextureNv12 && mVideoTexture && !mMatrixFull709 && mDecoder.IsFullRange709()) {
+        static const float full709[16] = {
+            0.0f, -128.0f / 255.0f, -128.0f / 255.0f, 0.0f,
+            1.0f, 1.0f, 1.0f, 0.0f,
+            0.0f, -0.187324273f, 1.8556f, 0.0f,
+            1.5748f, -0.468124273f, 0.0f, 0.0f,
+        };
+        if (SDL_WiiUSetYUVTextureMatrix(mVideoTexture, full709) == 0) {
+            mMatrixFull709 = true;
+            WHBLogPrintf("[PERF] full-range BT.709 matrix on the video texture");
         }
+    }
+#endif
 
-        double elapsedWallTime = (currentTime - mWallClockStartTime) / 1000.0;
-        targetPts = mWallClockStartPTS + elapsedWallTime;
-        avDrift = videoPTS - targetPts;
+    VideoDecoder::Present result = mDecoder.PresentFrame(mVideoTexture, clock, first);
 
-        if (mDecoder.HasAudio() && mWallClockStartTime != 0) {
-            double audioCatchup = audioPTS - mPlaybackStartPTS;
-            if (audioCatchup > -0.15) {
-                mPlaybackStartAudioPTS = audioPTS;
-                mPlaybackStartPTS = videoPTS;
-                mPlaybackStartTime = currentTime;
-                mWallClockStartTime = 1;
-            }
-        }
-
-        shouldDecode = (timeSinceLastFrame == 0) || (timeSinceLastFrame >= (Uint32)mFrameDelay);
+    if (result == VideoDecoder::Present::Showed) {
+        mShownGeneration = generation;
+        mFrameShown = true;
+        framesShown++;
+    } else if (result == VideoDecoder::Present::Waiting) {
+        framesWaiting++;
     } else {
-        double audioElapsed = audioPTS - mPlaybackStartAudioPTS;
-        if (audioElapsed < 0.0) {
-            audioElapsed = 0.0;
-        }
-        targetPts = mPlaybackStartPTS + audioElapsed;
-        avDrift = videoPTS - targetPts;
-
-        if (avDrift > maxLead) {
-            shouldDecode = false;
-        } else {
-            shouldDecode = true;
-            if (avDrift < -0.15) {
-                framesCatchup++;
-            }
-        }
-    }
-
-    if (!shouldDecode) {
-        framesSkipped++;
-        Uint32 now = SDL_GetTicks();
-        if ((now - lastLogTime) > 2000) {
-            double avgFrameTime = frameTimings > 0 ? (double)totalFrameTime / frameTimings : 0;
-            const char* syncMode = mDecoder.HasAudio() ? "A-V" : "WALL-CLOCK";
-            WHBLogPrintf("[SYNC] %s mode: vPTS=%.2f aPTS=%.2f drift=%.0fms decoded=%d skipped=%d dropped=%d catchup=%d",
-                         syncMode, videoPTS, audioPTS, avDrift * 1000.0, framesDecoded, framesSkipped, framesDropped, framesCatchup);
-            WHBLogPrintf("[SYNC] Timing: update=%ums avgFrame=%.1fms targetDelay=%.1fms",
-                         SDL_GetTicks() - updateStartTime, avgFrameTime, mFrameDelay);
-            lastLogTime = now;
-            framesDecoded = 0;
-            framesSkipped = 0;
-            framesDropped = 0;
-            framesCatchup = 0;
-            totalFrameTime = 0;
-            frameTimings = 0;
-        }
-        return;
-    }
-
-    Uint32 decodeStartTime = SDL_GetTicks();
-    double beforePTS = videoPTS;
-
-    int catchUpLimit = 4;
-    int catchUpPresents = 0;
-    bool atEnd = false;
-    while (catchUpPresents < catchUpLimit) {
-        double curVideo = mDecoder.GetCurrentTime();
-        double curAudio = mDecoder.GetAudioTime();
-        double curTarget = mPlaybackStartPTS + (curAudio - mPlaybackStartAudioPTS);
-        if (curTarget < 0.0) {
-            curTarget = 0.0;
-        }
-        if (curVideo >= curTarget - 0.02) {
-            break;
-        }
-
-        if (!mDecoder.ReadFrame(mVideoTexture, curTarget)) {
-            if (mDecoder.GetCurrentTime() <= beforePTS) {
-                atEnd = true;
-            }
-            break;
-        }
-
-        if (mDecoder.GetCurrentTime() > beforePTS) {
-            framesDecoded++;
-            mLastFrameTime = currentTime;
-            catchUpPresents++;
-            Uint32 decodeEndTime = SDL_GetTicks();
-            totalFrameTime += decodeEndTime - decodeStartTime;
-            frameTimings++;
-        } else {
-            break;
-        }
-        beforePTS = mDecoder.GetCurrentTime();
-    }
-
-    if (atEnd) {
         mIsPlaying = false;
         mDecoder.StopAudio();
-        mDecoder.SetPlaybackArmed(false); // stop the frame worker at EOF
-        WHBLogPrintf("[SYNC] End of video");
-        mWallClockStartTime = 0;
+        mDecoder.SetPlaybackArmed(false);  // stop the workers at EOF
+        SetDimmingAllowed(true);
+        mShowTopBar = true;
+        mShowUI = true;
+        mShowSeekbar = true;
+        mUIHideTime = 0;
+        WHBLogPrintf("[SYNC] End of video at %.2f s", mDecoder.GetCurrentTime());
         return;
     }
-    
-    Uint32 updateEndTime = SDL_GetTicks();
-    Uint32 updateDuration = updateEndTime - updateStartTime;
-    
+
     Uint32 now = SDL_GetTicks();
     if ((now - lastLogTime) > 2000) {
-        double avgFrameTime = frameTimings > 0 ? (double)totalFrameTime / frameTimings : 0;
-        
-        const char* syncMode = mDecoder.HasAudio() ? "A-V" : "WALL-CLOCK";
-        WHBLogPrintf("[SYNC] %s mode: vPTS=%.2f aPTS=%.2f drift=%.0fms decoded=%d skipped=%d dropped=%d catchup=%d",
-                     syncMode, videoPTS, audioPTS, avDrift * 1000.0, framesDecoded, framesSkipped, framesDropped, framesCatchup);
-        WHBLogPrintf("[SYNC] Timing: update=%ums avgFrame=%.1fms targetDelay=%.1fms", 
-                     updateDuration, avgFrameTime, mFrameDelay);
-        
+        double videoPts = mDecoder.GetCurrentTime();
+        WHBLogPrintf("[SYNC] %s clock=%.2f vPTS=%.2f aPTS=%.2f drift=%.0fms shown=%d waiting=%d dropped=%d",
+                     mDecoder.HasAudioOutput() ? "A-V" : "WALL-CLOCK", clock, videoPts,
+                     mDecoder.GetAudioTime(), (videoPts - clock) * 1000.0, framesShown, framesWaiting,
+                     mDecoder.TakeFramesDropped());
         lastLogTime = now;
-        framesDecoded = 0;
-        framesSkipped = 0;
-        framesDropped = 0;
-        framesCatchup = 0;
-        totalFrameTime = 0;
-        frameTimings = 0;
+        framesShown = 0;
+        framesWaiting = 0;
     }
 }
 
 SDL_Texture* VideoPlayerScreen::CreateVideoTexture() {
-    Uint32 format = SDL_PIXELFORMAT_RGBA32;
 
-    SDL_Texture* texture = SDL_CreateTexture(Gfx::GetRenderer(), format,
+    SDL_SetYUVConversionMode(mVideoHeight >= 700 ? SDL_YUV_CONVERSION_BT709
+                                                 : SDL_YUV_CONVERSION_BT601);
+
+    SDL_Texture* texture = SDL_CreateTexture(Gfx::GetRenderer(), SDL_PIXELFORMAT_NV12,
                                              SDL_TEXTUREACCESS_STREAMING,
                                              mVideoWidth, mVideoHeight);
-    if (!texture && mVideoNV12) {
-        WHBLogPrintf("[PERF] NV12 texture refused (%s), converting on the CPU", SDL_GetError());
-        mVideoNV12 = false;
-        mDecoder.SetPresentingNV12(false);
-        format = SDL_PIXELFORMAT_RGBA32;
-        texture = SDL_CreateTexture(Gfx::GetRenderer(), format,
-                                    SDL_TEXTUREACCESS_STREAMING,
-                                    mVideoWidth, mVideoHeight);
+    if (texture) {
+        mDecoder.SetOutputFormat(VideoDecoder::OutputFormat::Nv12);
+        mTextureNv12 = true;
+        WHBLogPrintf("[PERF] NV12 texture, converting pictures on the GPU");
+        return texture;
     }
-    return texture;
+
+    WHBLogPrintf("[PERF] No NV12 texture (%s), converting pictures on the CPU", SDL_GetError());
+    mDecoder.SetOutputFormat(VideoDecoder::OutputFormat::Rgba32);
+    mTextureNv12 = false;
+    return SDL_CreateTexture(Gfx::GetRenderer(), SDL_PIXELFORMAT_RGBA32,
+                             SDL_TEXTUREACCESS_STREAMING,
+                             mVideoWidth, mVideoHeight);
 }
 
 void VideoPlayerScreen::InitializeVideo() {
@@ -539,11 +469,9 @@ void VideoPlayerScreen::InitializeVideo() {
     }
     
     Uint32 textureStart = SDL_GetTicks();
-    mVideoNV12 = mDecoder.IsPresentingNV12();
     mVideoTexture = CreateVideoTexture();
     Uint32 textureEnd = SDL_GetTicks();
-    WHBLogPrintf("[PERF] InitializeVideo: Texture creation took %u ms (%s)", textureEnd - textureStart,
-                 mVideoNV12 ? "NV12, converted by the GPU" : "RGBA, converted on the CPU");
+    WHBLogPrintf("[PERF] InitializeVideo: Texture creation took %u ms", textureEnd - textureStart);
     
     if (!mVideoTexture) {
         mLoadError = true;
@@ -552,20 +480,7 @@ void VideoPlayerScreen::InitializeVideo() {
         return;
     }
     
-    // Clear the streaming texture to black using lock/unlock (SetRenderTarget
-    // does not work on SDL_TEXTUREACCESS_STREAMING textures and silently fails,
-    // which would leave the texture with uninitialized/stale GPU memory).
-    {
-        void* pixels = nullptr;
-        int pitch = 0;
-        if (SDL_LockTexture(mVideoTexture, nullptr, &pixels, &pitch) == 0) {
-            memset(pixels, 0, (size_t)pitch * mVideoHeight);
-            SDL_UnlockTexture(mVideoTexture);
-        }
-    }
-    
     double fps = mDecoder.GetFrameRate();
-    mFrameDelay = 1000.0 / fps;
 
     // Auto-play on open
     mIsPlaying = true;
@@ -574,17 +489,14 @@ void VideoPlayerScreen::InitializeVideo() {
     mShowUI = false;
     mShowSeekbar = true;
     mUIHideTime = SDL_GetTicks() + 5000;
-    mPlaybackStartTime = SDL_GetTicks();
-    mPlaybackStartPTS = mDecoder.GetCurrentTime();
-    mLastFrameTime = 0;
+    mShownGeneration = -1;
     mDecoder.SetPlaybackArmed(true);
+    mDecoder.SetPaused(false);
     mDecoder.StartAudio();
-    mPlaybackStartAudioPTS = mDecoder.GetAudioTime();
-    const char* syncMode = mDecoder.HasAudio() ? "A-V" : "WALL-CLOCK";
-    WHBLogPrintf("[SYNC] AUTO-PLAY (%s) vPTS=%.2f aPTS=%.2f", syncMode,
-                 mDecoder.GetCurrentTime(), mPlaybackStartAudioPTS);
+    SetDimmingAllowed(false);
+    WHBLogPrintf("[SYNC] AUTO-PLAY (%s) at %.2f s (FPS=%.2f)",
+                 mDecoder.HasAudioOutput() ? "A-V" : "WALL-CLOCK", mDecoder.GetCurrentTime(), fps);
 
     Uint32 initEnd = SDL_GetTicks();
-    WHBLogPrintf("[PERF] InitializeVideo: Total initialization took %u ms (FPS=%.2f, delay=%.2fms)",
-                 initEnd - initStart, fps, mFrameDelay);
+    WHBLogPrintf("[PERF] InitializeVideo: Total initialization took %u ms", initEnd - initStart);
 }

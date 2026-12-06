@@ -17,7 +17,6 @@ A multi-purpose file manager for the Nintendo Wii U.
 ### Archive Support
 - Extract ZIP and RAR archives through the context menu
 - Open ZIP and RAR archives to browse their contents
-- Navigate folders inside an archive, with entry sizes and dates
 - Extract a single file or folder from the archive viewer
 
 ### Text Editor
@@ -48,9 +47,9 @@ A multi-purpose file manager for the Nintendo Wii U.
 - Reset zoom
 
 ### Video Player
-- Supports up to 480p30
+- Supports up to 1080p60
 - Play MP4, AVI, MKV, and MOV video files
-- Playback controls (Play/Pause)
+- Playback controls (Play/Pause/Seek)
 - Seek forward/backward (10 seconds)
 - Progress bar with time display
 
@@ -110,3 +109,4 @@ Copy `Café-Xplorer.wuhb` or `.rpx` to `sd:/wiiu/apps/`
 - [@wiiu-env](https://github.com/wiiu-env) for [libntfs](https://github.com/wiiu-env/libntfs) for NTFS support
 - [RARLab](https://www.rarlab.com) for [UnRAR](https://www.rarlab.com/rar_add.htm) for reading RAR archives
 - [zlib](https://zlib.net) by Jean-loup Gailly and Mark Adler for ZIP decompression
+- [CoffeeFlix](https://github.com/Roastedd/CoffeeFlix) by [@Roastedd](https://github.com/Roastedd) for patched SDL2 / FFmpeg build

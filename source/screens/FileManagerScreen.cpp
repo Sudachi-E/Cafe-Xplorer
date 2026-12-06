@@ -655,9 +655,10 @@ bool FileManagerScreen::Update(Input &input) {
                 const auto& entry = entries[mSelectedIndex];
                 if (entry.isDirectory) {
                     std::string dirPath = entry.path;
+                    std::string dirName = entry.name;
                     
                     if (ScanDirectoryWithModal(dirPath)) {
-                        mVisitedDirStack.push_back(entry.name);
+                        mVisitedDirStack.push_back(dirName);
                         mSelectedIndex = 0;
                         mScrollOffset = 0;
                     }
@@ -823,7 +824,7 @@ void FileManagerScreen::DrawEntryIcon(const FileEntry& entry, int x, int y, int 
     } else if (IsRPXFile(entry.name) || IsWUHBFile(entry.name)) {
         Gfx::DrawDiscIcon(x, y, size, color, align);
     } else if (IsVideoFile(entry.name)) {
-        Gfx::DrawPlayIcon(x, y, size, color, align);
+        Gfx::DrawReelIcon(x, y, size, color, align);
     } else if (IsAudioFile(entry.name)) {
         Gfx::DrawMusicIcon(x, y, size, color, align);
     } else {
@@ -1506,6 +1507,10 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         if (realPath.find("sd:/") == 0) {
             launchPath = realPath.substr(4);  // Remove "sd:/"
             WHBLogPrintf("SD path detected, normalized to: %s", launchPath.c_str());
+        }
+        else if (realPath.find("storage_sd:/") == 0) {
+            launchPath = realPath.substr(12);
+            WHBLogPrintf("SD mount path detected, normalized to: %s", launchPath.c_str());
         }
         else if (realPath.find("fs:/vol/external01/") == 0) {
             launchPath = realPath.substr(19);  // Remove "fs:/vol/external01/"

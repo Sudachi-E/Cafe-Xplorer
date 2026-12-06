@@ -21,11 +21,15 @@ private:
     void UpdatePlayback();
     void InitializeVideo();
     SDL_Texture* CreateVideoTexture();
+    void SetDimmingAllowed(bool allowed);
+    void SeekRelative(double deltaSeconds);
     
     std::string mVideoPath;
     VideoDecoder mDecoder;
     SDL_Texture* mVideoTexture;
-    bool mVideoNV12;
+    bool mTextureNv12;
+    bool mMatrixFull709;
+    bool mFrameShown;
     
     bool mShouldClose;
     bool mLoadError;
@@ -40,15 +44,15 @@ private:
     
     int mVideoWidth;
     int mVideoHeight;
-    
-    Uint32 mPlaybackStartTime;
-    double mPlaybackStartPTS;
-    double mPlaybackStartAudioPTS;
-    double mFrameDelay;
 
-    Uint32 mWallClockStartTime;
-    double mWallClockStartPTS;
+    int mShownGeneration;
 
     Uint32 mUIHideTime;
-    Uint32 mLastFrameTime;
+
+    int mSeekHoldDir;
+    double mSeekStep;
+    Uint32 mSeekNextRepeat;
+
+    bool mDimmingAllowed;
+    bool mDimWasEnabled;
 };

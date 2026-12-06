@@ -129,6 +129,7 @@ void FilesystemManager::MountAllFilesystems() {
             closedir(testDir);
             WHBLogPrintf("SD card accessible via storage_sd:/");
             PathConverter::AddRootDirectory("storage_sd");
+            PathConverter::AddPathAlias("/fs/vol/external01", "storage_sd:/");
         } else {
             WHBLogPrintf("SD card /vol/external01 not accessible via FSA — cleaning up");
             if (!sDevoptabsInitialized)
@@ -183,6 +184,7 @@ void FilesystemManager::MountSdCard() {
             closedir(testDir);
             WHBLogPrintf("SD card accessible via storage_sd:/");
             PathConverter::AddRootDirectory("storage_sd");
+            PathConverter::AddPathAlias("/fs/vol/external01", "storage_sd:/");
         } else {
             WHBLogPrintf("SD card /vol/external01 not accessible via FSA — cleaning up");
             Mocha_UnmountFS("storage_sd");
@@ -306,6 +308,7 @@ void FilesystemManager::UnmountAllFilesystems() {
     Mocha_UnmountFS("storage_odd_content2"); WHBLogPrintf("[unmount] storage_odd_content2 done");
     Mocha_UnmountFS("storage_usb01"); WHBLogPrintf("[unmount] storage_usb01 done");
     Mocha_UnmountFS("storage_usb02"); WHBLogPrintf("[unmount] storage_usb02 done");
+    PathConverter::RemovePathAlias("/fs/vol/external01");
     Mocha_UnmountFS("storage_sd"); WHBLogPrintf("[unmount] storage_sd done");
     Mocha_UnmountFS("slccmpt01"); WHBLogPrintf("[unmount] slccmpt01 done");
     Mocha_UnmountFS("storage_slc"); WHBLogPrintf("[unmount] storage_slc done");

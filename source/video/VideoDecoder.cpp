@@ -1,7 +1,18 @@
 #include "VideoDecoder.hpp"
+
 #include <whb/log.h>
+
 #include <coreinit/cache.h>
+#include <coreinit/thread.h>
+
+#include <h264/decode.h>
+
 #include <malloc.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstring>
+#include <utility>
 
 static const char* const kHardwareDecoderName = "h264_wiiu";
 
@@ -9,30 +20,100 @@ static VideoDecoder::DecodeMode s_decodeMode = VideoDecoder::DecodeMode::Hardwar
 
 static constexpr size_t kHardwareFrameAlignment = 1024;
 
+static double NowSeconds() {
+    return (double) SDL_GetPerformanceCounter() / (double) SDL_GetPerformanceFrequency();
+}
+
+static void SetThreadPriority(int priority) {
+    OSSetThreadPriority(OSGetCurrentThread(), priority);
+}
+
 namespace {
 
+char s_frameTag;
+
 struct HardwareFrames {
+    AVBufferPool* pool = nullptr;
     int size = 0;
-    std::vector<AVBufferRef*> spare;
 };
 
 HardwareFrames* GetHardwareFrames(AVCodecContext* ctx) {
     return static_cast<HardwareFrames*>(ctx->opaque);
 }
 
+SDL_mutex* s_refusedMutex = nullptr;
+std::vector<void*> s_refused;
+int s_refusedAllocated = 0;
+int s_refusedCount = 0;
+int s_attachedDecoders = 0;
+constexpr size_t kMaxRefusedBytes = 24u << 20;
+constexpr int kMaxRefusedTries = 12;
+
 void FreeHardwareFrame(void* opaque, uint8_t* data) {
     free(data);
 }
 
 AVBufferRef* AllocHardwareFrame(int size) {
-    void* data = memalign(kHardwareFrameAlignment, size);
-    if (!data) {
+    void* p = nullptr;
+    int refused = 0;
+
+    for (int i = 0; i < kMaxRefusedTries; i++) {
+        p = memalign(kHardwareFrameAlignment, size);
+        if (!p) {
+            std::vector<void*> letGo;
+            SDL_LockMutex(s_refusedMutex);
+            letGo.swap(s_refused);
+            SDL_UnlockMutex(s_refusedMutex);
+            for (void* q : letGo) {
+                free(q);
+            }
+            if (letGo.empty()) {
+                break;
+            }
+            p = memalign(kHardwareFrameAlignment, size);
+            if (!p) {
+                break;
+            }
+        }
+
+        DCFlushRange(p, size);
+        if (H264DECCheckMemSegmentation(p, size) == 0) {
+            break;
+        }
+        refused++;
+        if (i == kMaxRefusedTries - 1) {
+            break;
+        }
+        SDL_LockMutex(s_refusedMutex);
+        if (s_refused.size() * (size_t) size >= kMaxRefusedBytes) {
+            free(s_refused.front());
+            s_refused.erase(s_refused.begin());
+        }
+        s_refused.push_back(p);
+        SDL_UnlockMutex(s_refusedMutex);
+        p = nullptr;
+    }
+
+    bool say = false;
+    int totalRefused = 0, totalFrames = 0;
+    SDL_LockMutex(s_refusedMutex);
+    s_refusedAllocated++;
+    s_refusedCount += refused;
+    totalRefused = s_refusedCount;
+    totalFrames = s_refusedAllocated;
+    say = refused && (s_refusedCount <= 8 || s_refusedCount % 25 == 0);
+    SDL_UnlockMutex(s_refusedMutex);
+    if (say) {
+        WHBLogPrintf("VideoDecoder: decoder memory: %d block%s refused before one fit (%d refused of %d frames so far)",
+                     refused, refused == 1 ? "" : "s", totalRefused, totalFrames);
+    }
+
+    if (!p) {
         return nullptr;
     }
-    DCFlushRange(data, size);
-    AVBufferRef* ref = av_buffer_create((uint8_t*)data, size, FreeHardwareFrame, nullptr, 0);
+    AVBufferRef* ref = av_buffer_create((uint8_t*) p, size, FreeHardwareFrame, nullptr, 0);
     if (!ref) {
-        free(data);
+        free(p);
     }
     return ref;
 }
@@ -51,31 +132,29 @@ int GetHardwareFrame(AVCodecContext* ctx, AVFrame* frame, int flags) {
     size = pitch * rows * 3 / 2;
 
     if (size != frames->size) {
-        for (AVBufferRef* ref : frames->spare) {
-            av_buffer_unref(&ref);
-        }
-        frames->spare.clear();
-        frames->size = size;
+        av_buffer_pool_uninit(&frames->pool);
+        frames->pool = av_buffer_pool_init(size, AllocHardwareFrame);
+        frames->size = frames->pool ? size : 0;
     }
-
-    AVBufferRef* ref = frames->spare.empty() ? AllocHardwareFrame(size) : nullptr;
-    if (!ref && !frames->spare.empty()) {
-        ref = frames->spare.back();
-        frames->spare.pop_back();
-    }
-    if (!ref) {
+    if (!frames->pool || !(frame->buf[0] = av_buffer_pool_get(frames->pool))) {
         return AVERROR(ENOMEM);
     }
 
-    frame->buf[0] = ref;
-    frame->data[0] = ref->data;
+    frame->data[0] = frame->buf[0]->data;
     frame->data[1] = frame->data[0] + pitch * rows;
     frame->linesize[0] = frame->linesize[1] = pitch;
     frame->extended_data = frame->data;
+    frame->opaque = &s_frameTag;
     return 0;
 }
 
 void AttachHardwareFrames(AVCodecContext* ctx) {
+    if (!s_refusedMutex) {
+        s_refusedMutex = SDL_CreateMutex();
+    }
+    SDL_LockMutex(s_refusedMutex);
+    s_attachedDecoders++;
+    SDL_UnlockMutex(s_refusedMutex);
     ctx->opaque = new HardwareFrames;
     ctx->get_buffer2 = GetHardwareFrame;
 }
@@ -88,48 +167,208 @@ void DetachHardwareFrames(AVCodecContext* ctx) {
     ctx->get_buffer2 = avcodec_default_get_buffer2;
     ctx->opaque = nullptr;
     if (frames) {
-        for (AVBufferRef* ref : frames->spare) {
-            av_buffer_unref(&ref);
-        }
+        av_buffer_pool_uninit(&frames->pool);
         delete frames;
+    }
+    SDL_LockMutex(s_refusedMutex);
+    if (--s_attachedDecoders <= 0) {
+        for (void* p : s_refused) {
+            free(p);
+        }
+        s_refused.clear();
+        s_attachedDecoders = 0;
+    }
+    SDL_UnlockMutex(s_refusedMutex);
+}
+
+struct YuvTables {
+    int y[256];
+    int crToR[256];
+    int cbToB[256];
+    int crToG[256];
+    int cbToG[256];
+};
+
+YuvTables s_limitedTables;
+YuvTables s_fullTables;
+bool s_yuvTablesReady = false;
+
+void BuildYuvTables() {
+    if (s_yuvTablesReady) {
+        return;
+    }
+    s_yuvTablesReady = true;
+
+    for (int i = 0; i < 256; i++) {
+        int c = i - 128;
+
+        // Limited range
+        int luma = (int) ((i - 16) * 1.164383 * 1024.0 + 0.5);
+        if (luma < 0) {
+            luma = 0;
+        } else if (luma > 255 * 1024) {
+            luma = 255 * 1024;
+        }
+        s_limitedTables.y[i] = luma;
+        s_limitedTables.crToR[i] = (int) (1.596027 * c * 1024.0);
+        s_limitedTables.cbToB[i] = (int) (2.017232 * c * 1024.0);
+        s_limitedTables.crToG[i] = (int) (-0.812968 * c * 1024.0);
+        s_limitedTables.cbToG[i] = (int) (-0.391762 * c * 1024.0);
+
+        // Full range
+        s_fullTables.y[i] = i * 1024;
+        s_fullTables.crToR[i] = (int) (1.402 * c * 1024.0);
+        s_fullTables.cbToB[i] = (int) (1.772 * c * 1024.0);
+        s_fullTables.crToG[i] = (int) (-0.714136 * c * 1024.0);
+        s_fullTables.cbToG[i] = (int) (-0.344136 * c * 1024.0);
     }
 }
 
-}  // namespace
+inline uint32_t PackRgba(int luma, int rAdd, int gAdd, int bAdd) {
+    int r = luma + rAdd;
+    int g = luma + gAdd;
+    int b = luma + bAdd;
+
+    r = r < 0 ? 0 : (r > 261120 ? 255 : r >> 10);
+    g = g < 0 ? 0 : (g > 261120 ? 255 : g >> 10);
+    b = b < 0 ? 0 : (b > 261120 ? 255 : b >> 10);
+
+    return ((uint32_t) r << 24) | ((uint32_t) g << 16) | ((uint32_t) b << 8) | 0xffu;
+}
+
+void ConvertNv12ToRgba(const AVFrame* frame, uint8_t* dst, int dstPitch, bool fullRange) {
+    BuildYuvTables();
+
+    const YuvTables& tables = fullRange ? s_fullTables : s_limitedTables;
+    const int width = frame->width & ~1;
+    const int height = frame->height;
+    int y = 0;
+
+    for (; y + 1 < height; y += 2) {
+        const uint8_t* top = frame->data[0] + (size_t) y * frame->linesize[0];
+        const uint8_t* bottom = top + frame->linesize[0];
+        const uint8_t* uv = frame->data[1] + (size_t) (y >> 1) * frame->linesize[1];
+        uint32_t* outTop = (uint32_t*) (dst + (size_t) y * dstPitch);
+        uint32_t* outBottom = (uint32_t*) (dst + (size_t) (y + 1) * dstPitch);
+
+        for (int x = 0; x < width; x += 2) {
+            int cb = uv[x];
+            int cr = uv[x + 1];
+            int rAdd = tables.crToR[cr];
+            int bAdd = tables.cbToB[cb];
+            int gAdd = tables.crToG[cr] + tables.cbToG[cb];
+
+            outTop[x] = PackRgba(tables.y[top[x]], rAdd, gAdd, bAdd);
+            outTop[x + 1] = PackRgba(tables.y[top[x + 1]], rAdd, gAdd, bAdd);
+            outBottom[x] = PackRgba(tables.y[bottom[x]], rAdd, gAdd, bAdd);
+            outBottom[x + 1] = PackRgba(tables.y[bottom[x + 1]], rAdd, gAdd, bAdd);
+        }
+    }
+
+    if (y < height) {
+        const uint8_t* row = frame->data[0] + (size_t) y * frame->linesize[0];
+        const uint8_t* uv = frame->data[1] + (size_t) (y >> 1) * frame->linesize[1];
+        uint32_t* out = (uint32_t*) (dst + (size_t) y * dstPitch);
+
+        for (int x = 0; x < width; x += 2) {
+            int cb = uv[x];
+            int cr = uv[x + 1];
+            int rAdd = tables.crToR[cr];
+            int bAdd = tables.cbToB[cb];
+            int gAdd = tables.crToG[cr] + tables.cbToG[cb];
+
+            out[x] = PackRgba(tables.y[row[x]], rAdd, gAdd, bAdd);
+            out[x + 1] = PackRgba(tables.y[row[x + 1]], rAdd, gAdd, bAdd);
+        }
+    }
+}
+
+template <class F>
+bool EachNal(const AVPacket* p, int lengthSize, F f) {
+    const uint8_t* d = p->data;
+    const uint8_t* end = d + p->size;
+    if (lengthSize > 0) {
+        while (end - d > lengthSize) {
+            uint32_t n = 0;
+            for (int i = 0; i < lengthSize; i++) n = n << 8 | d[i];
+            d += lengthSize;
+            if (n == 0 || n > (uint32_t) (end - d) || !f(d[0])) return false;
+            d += n;
+        }
+    } else {
+        for (; end - d > 3; d++) {
+            if (d[0] == 0 && d[1] == 0 && d[2] == 1) {
+                if (!f(d[3])) return false;
+                d += 2;
+            }
+        }
+    }
+    return true;
+}
+
+bool UnreferencedPicture(const AVPacket* p, int lengthSize) {
+    bool slice = false;
+    return EachNal(p, lengthSize, [&](uint8_t header) {
+        const int type = header & 0x1f;
+        if (type == 1 || type == 5) slice = true;
+        return !(type == 5 || type == 7 || type == 8 || (type == 1 && header >> 5));
+    }) && slice;
+}
+
+bool IdrPicture(const AVPacket* p, int lengthSize) {
+    bool idr = false;
+    EachNal(p, lengthSize, [&](uint8_t header) { return !(idr = (header & 0x1f) == 5); });
+    return idr;
+}
+
+}
 
 VideoDecoder::VideoDecoder()
     : mFormatCtx(nullptr), mVideoCodecCtx(nullptr), mAudioCodecCtx(nullptr),
       mSwsCtx(nullptr), mSwrCtx(nullptr), mAvioCtx(nullptr),
-      mDecodeMode(DecodeMode::Software), mVideoPacketsDecoded(0), mVideoPicturesDecoded(0),
-      mUseNV12(false),
-      mFrame(nullptr), mFrameRGB(nullptr), mAudioFrame(nullptr), mPacket(nullptr),
-      mVideoStreamIndex(-1), mAudioStreamIndex(-1), mWidth(0), mHeight(0),
-      mDuration(0.0), mCurrentTime(0.0), mAudioTime(0.0), mBuffer(nullptr),
-      mAvioBuffer(nullptr), mAudioBuffer(nullptr), mAudioBufferSize(0),
-      mAudioBufferIndex(0),
-      mSwsWidth(0), mSwsHeight(0),
-      mStatWindowStart(0), mStatDecodeUs(0), mStatScaleUs(0), mStatWaitUs(0),
-      mStatFrames(0), mStatLastDecodeStart(0),
-      mPresentedTexture(nullptr), mPresentedUseNV12(0), mPresentedY(0), mPresentedUV(0), mPresentedPitch(0), mPresentedCount(0), mAudioDevice(0), mPacketMutex(nullptr),
-      mVideoDecodeMutex(nullptr), mAudioPacket(nullptr), mPacketReaderThread(nullptr),
-      mReaderReachedEOF(0), mFrameWorkerThread(nullptr), mFile(nullptr) {
-    mPacketMutex = SDL_CreateMutex();
-    mVideoDecodeMutex = SDL_CreateMutex();
-    SDL_AtomicSet(&mReaderThreadRunning, 0);
-    SDL_AtomicSet(&mFrameWorkerRunning, 0);
-    SDL_AtomicSet(&mPlaybackArmed, 0);
-    SDL_AtomicSet(&mDecodeEpoch, 0);
+      mDecodeMode(DecodeMode::Software), mBaseSkipFrame(AVDISCARD_DEFAULT),
+      mVideoPacketsDecoded(0), mVideoPicturesDecoded(0),
+      mOutputFormat(OutputFormat::Rgba32),
+      mFullRange709(false),
+      mVideoStreamIndex(-1), mAudioStreamIndex(-1),
+      mWidth(0), mHeight(0), mDuration(0.0), mCurrentTime(0.0), mAudioTime(0.0),
+      mBuffer(nullptr), mAvioBuffer(nullptr), mSwsWidth(0), mSwsHeight(0),
+      mQueueMutex(nullptr), mQueueCond(nullptr),
+      mVideoQueuedBytes(0), mReadyBytes(0), mBufferBytes(0),
+      mSeekRequest(false), mSeekTarget(0.0), mSeekSync(false),
+      mDemuxThread(nullptr), mVideoThread(nullptr), mAudioThread(nullptr),
+      mPaused(false), mLastClock(0.0), mWallBasePts(0.0), mWallBaseTime(0.0),
+      mWallRunning(false), mClockNow(0.0), mClockRunning(false),
+      mDroppedInRow(0), mCatchUpUntil(0.0),
+      mCost(0.0), mCostSlow(0.0), mCostCount(0), mCredit(0.0),
+      mUnrefShare(-1.0), mUnrefSlow(0.0), mUnrefCount(0), mThinPackets(0),
+      mFps(0.0), mLengthSize(0), mThin(false), mTailsOn(false), mLead(0.0),
+      mKeyframeSeen(false),
+      mStatWindowStart(0), mStatDecodeUs(0), mStatScaleUs(0), mStatFrames(0),
+      mStatErrors(0), mStatDropped(0), mFile(nullptr) {
+    mBound[0] = mBound[1] = mBound[2] = nullptr;
+    mQueueMutex = SDL_CreateMutex();
+    mQueueCond = SDL_CreateCond();
+    SDL_AtomicSet(&mRunning, 0);
+    SDL_AtomicSet(&mArmed, 0);
+    SDL_AtomicSet(&mEpoch, 0);
+    SDL_AtomicSet(&mDemuxEof, 0);
+    SDL_AtomicSet(&mVideoEof, 0);
+    SDL_AtomicSet(&mAudioEof, 0);
+    SDL_AtomicSet(&mAudioOutput, 0);
+    SDL_AtomicSet(&mFramesDropped, 0);
+    SDL_AtomicSet(&mVideoCut, 0);
 }
 
 VideoDecoder::~VideoDecoder() {
     Close();
-    if (mPacketMutex) {
-        SDL_DestroyMutex(mPacketMutex);
-        mPacketMutex = nullptr;
+    if (mQueueCond) {
+        SDL_DestroyCond(mQueueCond);
+        mQueueCond = nullptr;
     }
-    if (mVideoDecodeMutex) {
-        SDL_DestroyMutex(mVideoDecodeMutex);
-        mVideoDecodeMutex = nullptr;
+    if (mQueueMutex) {
+        SDL_DestroyMutex(mQueueMutex);
+        mQueueMutex = nullptr;
     }
 }
 
@@ -138,9 +377,9 @@ int VideoDecoder::ReadPacket(void* opaque, uint8_t* buf, int buf_size) {
     return fread(buf, 1, buf_size, file);
 }
 
-int64_t VideoDecoder::Seek(void* opaque, int64_t offset, int whence) {
+int64_t VideoDecoder::SeekIO(void* opaque, int64_t offset, int whence) {
     FILE* file = static_cast<FILE*>(opaque);
-    
+
     if (whence == AVSEEK_SIZE) {
         long pos = ftell(file);
         fseek(file, 0, SEEK_END);
@@ -148,11 +387,11 @@ int64_t VideoDecoder::Seek(void* opaque, int64_t offset, int whence) {
         fseek(file, pos, SEEK_SET);
         return size;
     }
-    
+
     if (fseek(file, offset, whence) != 0) {
         return -1;
     }
-    
+
     return ftell(file);
 }
 
@@ -267,12 +506,12 @@ bool VideoDecoder::OpenVideoDecoder(DecodeMode mode) {
             ctx->skip_frame = AVDISCARD_NONREF;
         }
     } else {
+
         ctx->thread_count = 3;
-        ctx->thread_type = FF_THREAD_SLICE | FF_THREAD_FRAME;
+        ctx->thread_type = FF_THREAD_SLICE;
         if (codecParams->codec_id == AV_CODEC_ID_H264) {
             ctx->flags2 |= AV_CODEC_FLAG2_FAST;
             ctx->skip_loop_filter = AVDISCARD_NONREF;
-            ctx->skip_frame = AVDISCARD_NONREF;
         }
     }
 
@@ -285,9 +524,9 @@ bool VideoDecoder::OpenVideoDecoder(DecodeMode mode) {
 
     mVideoCodecCtx = ctx;
     mDecodeMode = hardware ? mode : DecodeMode::Software;
+    mBaseSkipFrame = ctx->skip_frame;
     mVideoPacketsDecoded = 0;
     mVideoPicturesDecoded = 0;
-    mUseNV12 = false;
 
     WHBLogPrintf("VideoDecoder::OpenVideoDecoder: %s (%s)", codec->name,
                  DecodeModeName(mDecodeMode));
@@ -312,12 +551,12 @@ bool VideoDecoder::ReopenVideoDecoder() {
         return false;
     }
 
-    SDL_AtomicAdd(&mDecodeEpoch, 1);
+    SDL_AtomicAdd(&mEpoch, 1);
     return true;
 }
 
 bool VideoDecoder::SyncSwsContext(int width, int height) {
-    if (!mVideoCodecCtx || !mFrameRGB || width <= 0 || height <= 0) {
+    if (!mVideoCodecCtx || width <= 0 || height <= 0) {
         return false;
     }
 
@@ -330,10 +569,8 @@ bool VideoDecoder::SyncSwsContext(int width, int height) {
     int swsFlags = SWS_FAST_BILINEAR;
     if (mVideoCodecCtx->codec_id == AV_CODEC_ID_RAWVIDEO) {
         swsFlags = SWS_POINT;
-        WHBLogPrintf("VideoDecoder: Using SWS_POINT (fastest) for raw video");
     } else if (mVideoCodecCtx->width == width && mVideoCodecCtx->height == height) {
-        swsFlags = SWS_POINT;
-        WHBLogPrintf("VideoDecoder: No scaling needed, using SWS_POINT (colour conversion only)");
+        swsFlags = SWS_POINT;  // only used for colour conversion
     }
 
     if (mSwsCtx) {
@@ -342,8 +579,8 @@ bool VideoDecoder::SyncSwsContext(int width, int height) {
     }
 
     mSwsCtx = sws_getContext(width, height, mVideoCodecCtx->pix_fmt,
-                            width, height, AV_PIX_FMT_RGBA,
-                            swsFlags, nullptr, nullptr, nullptr);
+                             width, height, AV_PIX_FMT_RGBA,
+                             swsFlags, nullptr, nullptr, nullptr);
     if (!mSwsCtx) {
         WHBLogPrintf("VideoDecoder: could not create the scaler for %dx%d", width, height);
         return false;
@@ -356,7 +593,6 @@ bool VideoDecoder::SyncSwsContext(int width, int height) {
         mVideoCodecCtx->pix_fmt == AV_PIX_FMT_YUVJ444P ||
         mVideoCodecCtx->pix_fmt == AV_PIX_FMT_YUVJ440P) {
         srcRange = 1;
-        WHBLogPrintf("VideoDecoder: Detected JPEG pixel format, using full-range YUV");
     }
 
     int *inv_table, *table;
@@ -370,24 +606,11 @@ bool VideoDecoder::SyncSwsContext(int width, int height) {
     mSwsHeight = height;
     mWidth = width;
     mHeight = height;
-
-    if (mBuffer) {
-        av_free(mBuffer);
-        mBuffer = nullptr;
-    }
-    int numBytes = av_image_get_buffer_size(AV_PIX_FMT_RGBA, width, height, 1);
-    WHBLogPrintf("VideoDecoder: Allocating RGB buffer (%d bytes)", numBytes);
-    mBuffer = (uint8_t*)av_malloc(numBytes);
-    if (!mBuffer) {
-        return false;
-    }
-    av_image_fill_arrays(mFrameRGB->data, mFrameRGB->linesize, mBuffer,
-                        AV_PIX_FMT_RGBA, width, height, 1);
     return true;
 }
 
 static void LogFFmpeg(void* avcl, int level, const char* fmt, va_list vl) {
-    if (level > AV_LOG_INFO) {
+    if (level > AV_LOG_WARNING) {
         return;
     }
     char line[512];
@@ -396,141 +619,47 @@ static void LogFFmpeg(void* avcl, int level, const char* fmt, va_list vl) {
 }
 
 bool VideoDecoder::Open(const std::string& path) {
-    WHBLogPrintf("===========================================");
-    WHBLogPrintf("VideoDecoder::Open: Starting to open: %s", path.c_str());
-    WHBLogPrintf("===========================================");
+    WHBLogPrintf("VideoDecoder::Open: %s", path.c_str());
 
     static bool ffmpegLogRedirected = false;
     if (!ffmpegLogRedirected) {
         ffmpegLogRedirected = true;
         av_log_set_callback(LogFFmpeg);
     }
-    
-    static bool ffmpegInitialized = false;
-    if (!ffmpegInitialized) {
-        WHBLogPrintf("VideoDecoder::Open: Initializing FFmpeg - Listing ALL available decoders");
-        
-        WHBLogPrintf("VideoDecoder::Open: === VIDEO DECODERS ===");
-        void* opaque = nullptr;
-        const AVCodec* codec = nullptr;
-        int videoCount = 0;
-        while ((codec = av_codec_iterate(&opaque))) {
-            if (av_codec_is_decoder(codec) && codec->type == AVMEDIA_TYPE_VIDEO) {
-                WHBLogPrintf("  VIDEO: %s (ID: %d)", codec->name, codec->id);
-                videoCount++;
-                if (videoCount >= 20) {
-                    WHBLogPrintf("  ... (truncated, showing first 20)");
-                    break;
-                }
-            }
-        }
-        WHBLogPrintf("VideoDecoder::Open: Total video decoders found: %d", videoCount);
-        
-        WHBLogPrintf("VideoDecoder::Open: === AUDIO DECODERS ===");
-        opaque = nullptr;
-        codec = nullptr;
-        int audioCount = 0;
-        while ((codec = av_codec_iterate(&opaque))) {
-            if (av_codec_is_decoder(codec) && codec->type == AVMEDIA_TYPE_AUDIO) {
-                WHBLogPrintf("  AUDIO: %s (ID: %d)", codec->name, codec->id);
-                audioCount++;
-                if (audioCount >= 15) {
-                    WHBLogPrintf("  ... (truncated, showing first 15)");
-                    break;
-                }
-            }
-        }
-        WHBLogPrintf("VideoDecoder::Open: Total audio decoders found: %d", audioCount);
-        
-        WHBLogPrintf("VideoDecoder::Open: === CHECKING FOR SPECIFIC CODECS ===");
-        const AVCodec* mpeg4_codec = avcodec_find_decoder(AV_CODEC_ID_MPEG4);
-        if (mpeg4_codec) {
-            WHBLogPrintf("  ✓ MPEG4 decoder (ID 13) FOUND: %s", mpeg4_codec->name);
-        } else {
-            WHBLogPrintf("  ✗ MPEG4 decoder (ID 13) NOT FOUND!");
-        }
-        
-        const AVCodec* h264_codec = avcodec_find_decoder(AV_CODEC_ID_H264);
-        if (h264_codec) {
-            WHBLogPrintf("  ✓ H264 decoder (ID 27) FOUND: %s", h264_codec->name);
-        } else {
-            WHBLogPrintf("  ✗ H264 decoder (ID 27) NOT FOUND!");
-        }
-        
-        WHBLogPrintf("VideoDecoder::Open: === INITIALIZATION COMPLETE ===");
-        ffmpegInitialized = true;
-    }
-    
-    FILE* testFile = fopen(path.c_str(), "rb");
-    if (testFile) {
-        unsigned char header[16];
-        size_t bytesRead = fread(header, 1, 16, testFile);
-        fclose(testFile);
-        
-        WHBLogPrintf("VideoDecoder::Open: File exists, read %zu bytes", bytesRead);
-        if (bytesRead >= 4) {
-            WHBLogPrintf("VideoDecoder::Open: First 4 bytes: %02X %02X %02X %02X", 
-                         header[0], header[1], header[2], header[3]);
-            
-            if (header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F') {
-                WHBLogPrintf("VideoDecoder::Open: ✓ AVI/RIFF container detected");
-            }
-            // Check for MP4 signature
-            else if (bytesRead >= 8 && header[4] == 'f' && header[5] == 't' && header[6] == 'y' && header[7] == 'p') {
-                WHBLogPrintf("VideoDecoder::Open: ✓ MP4 container detected");
-            }
-            else if (header[0] == 'I' && header[1] == 'D' && header[2] == '3') {
-                WHBLogPrintf("VideoDecoder::Open: ID3v2 tag detected");
-            }
-            else if (header[0] == 0xFF && (header[1] & 0xE0) == 0xE0) {
-                WHBLogPrintf("VideoDecoder::Open: MP3 frame sync detected");
-            }
-        }
-    } else {
-        WHBLogPrintf("VideoDecoder::Open: WARNING - Could not open file for inspection");
-    }
-    
-    WHBLogPrintf("VideoDecoder::Open: Attempting direct FFmpeg open");
+
     mFormatCtx = nullptr;
-    
+
     AVDictionary* opts = nullptr;
-    av_dict_set(&opts, "probesize", "10000000", 0);  // Increase probe size
-    av_dict_set(&opts, "analyzeduration", "10000000", 0);  // Increase analyze duration
-    
+    av_dict_set(&opts, "probesize", "10000000", 0);
+    av_dict_set(&opts, "analyzeduration", "10000000", 0);
+
     int ret = avformat_open_input(&mFormatCtx, path.c_str(), nullptr, &opts);
     av_dict_free(&opts);
-    
+
     if (ret != 0) {
         char errbuf[128];
         av_strerror(ret, errbuf, sizeof(errbuf));
-        WHBLogPrintf("VideoDecoder::Open: Direct open failed (%d: %s), trying with MP3 format hint", ret, errbuf);
-        
-        const AVInputFormat* mp3_fmt = av_find_input_format("mp3");
-        if (!mp3_fmt) {
-            WHBLogPrintf("VideoDecoder::Open: MP3 format not found, trying mpegaudio");
-            mp3_fmt = av_find_input_format("mpegaudio");
+        WHBLogPrintf("VideoDecoder::Open: direct open failed (%d: %s), trying an audio hint", ret, errbuf);
+
+        const AVInputFormat* hint = av_find_input_format("mp3");
+        if (!hint) {
+            hint = av_find_input_format("mpegaudio");
         }
-        if (!mp3_fmt) {
-            WHBLogPrintf("VideoDecoder::Open: mpegaudio format not found, trying mp2");
-            mp3_fmt = av_find_input_format("mp2");
+        if (!hint) {
+            hint = av_find_input_format("mp2");
         }
-        
-        if (mp3_fmt) {
-            WHBLogPrintf("VideoDecoder::Open: Found audio format '%s', trying with format hint", mp3_fmt->name);
+
+        if (hint) {
             mFormatCtx = nullptr;
-            ret = avformat_open_input(&mFormatCtx, path.c_str(), const_cast<AVInputFormat*>(mp3_fmt), nullptr);
+            ret = avformat_open_input(&mFormatCtx, path.c_str(), const_cast<AVInputFormat*>(hint), nullptr);
             if (ret != 0) {
                 av_strerror(ret, errbuf, sizeof(errbuf));
-                WHBLogPrintf("VideoDecoder::Open: Format hint failed (%d: %s)", ret, errbuf);
+                WHBLogPrintf("VideoDecoder::Open: format hint failed (%d: %s)", ret, errbuf);
             }
-        } else {
-            WHBLogPrintf("VideoDecoder::Open: No audio format demuxer found!");
         }
-        
+
         if (ret != 0) {
-            WHBLogPrintf("VideoDecoder::Open: All direct methods failed, trying custom I/O");
-            
-            WHBLogPrintf("VideoDecoder::Open: Opening file with fopen");
+
             mFile = fopen(path.c_str(), "rb");
             if (!mFile) {
                 WHBLogPrintf("VideoDecoder::Open: FAILED - fopen returned NULL");
@@ -538,46 +667,39 @@ bool VideoDecoder::Open(const std::string& path) {
                 mHeight = 1;
                 return false;
             }
-            WHBLogPrintf("VideoDecoder::Open: File opened successfully");
-        
-        const int avio_buffer_size = 32768;
-        WHBLogPrintf("VideoDecoder::Open: Allocating AVIO buffer (%d bytes)", avio_buffer_size);
-        mAvioBuffer = (uint8_t*)av_malloc(avio_buffer_size);
-        if (!mAvioBuffer) {
-            WHBLogPrintf("VideoDecoder::Open: FAILED - av_malloc returned NULL");
-            fclose(mFile);
-            mFile = nullptr;
-            mWidth = -998;
-            mHeight = 1;
-            return false;
-        }
-        
-            WHBLogPrintf("VideoDecoder::Open: Creating AVIO context");
+
+            const int avio_buffer_size = 32768;
+            mAvioBuffer = (uint8_t*) av_malloc(avio_buffer_size);
+            if (!mAvioBuffer) {
+                fclose(mFile);
+                mFile = nullptr;
+                mWidth = -998;
+                mHeight = 1;
+                return false;
+            }
+
             mAvioCtx = avio_alloc_context(mAvioBuffer, avio_buffer_size, 0, mFile,
-                                           &VideoDecoder::ReadPacket, nullptr, &VideoDecoder::Seek);
+                                          &VideoDecoder::ReadPacket, nullptr, &VideoDecoder::SeekIO);
             if (!mAvioCtx) {
-                WHBLogPrintf("VideoDecoder::Open: FAILED - avio_alloc_context returned NULL");
                 av_free(mAvioBuffer);
+                mAvioBuffer = nullptr;
                 fclose(mFile);
                 mFile = nullptr;
                 mWidth = -997;
                 mHeight = 1;
                 return false;
             }
-            
-            WHBLogPrintf("VideoDecoder::Open: Allocating format context");
+
             mFormatCtx = avformat_alloc_context();
             if (!mFormatCtx) {
-                WHBLogPrintf("VideoDecoder::Open: FAILED - avformat_alloc_context returned NULL");
                 mWidth = -996;
                 mHeight = 1;
                 Close();
                 return false;
             }
-            
+
             mFormatCtx->pb = mAvioCtx;
-            
-            WHBLogPrintf("VideoDecoder::Open: Opening input with avformat_open_input (custom I/O)");
+
             ret = avformat_open_input(&mFormatCtx, nullptr, nullptr, nullptr);
             if (ret != 0) {
                 char errbuf[128];
@@ -590,60 +712,42 @@ bool VideoDecoder::Open(const std::string& path) {
             }
         }
     }
-    WHBLogPrintf("VideoDecoder::Open: Input opened successfully");
-    
-    WHBLogPrintf("VideoDecoder::Open: Finding stream info");
+
     if (avformat_find_stream_info(mFormatCtx, nullptr) < 0) {
-        WHBLogPrintf("VideoDecoder::Open: FAILED - avformat_find_stream_info failed");
+        WHBLogPrintf("VideoDecoder::Open: FAILED - no stream information");
         mWidth = -2;
         mHeight = 2;
         Close();
         return false;
     }
-    WHBLogPrintf("VideoDecoder::Open: Found %u streams", mFormatCtx->nb_streams);
-    
+
     for (unsigned i = 0; i < mFormatCtx->nb_streams; i++) {
         AVMediaType type = mFormatCtx->streams[i]->codecpar->codec_type;
-        WHBLogPrintf("VideoDecoder::Open: Stream %u type: %d", i, type);
-        
         if (type == AVMEDIA_TYPE_VIDEO && mVideoStreamIndex < 0) {
-            mVideoStreamIndex = i;
-            WHBLogPrintf("VideoDecoder::Open: Found video stream at index %d", i);
+            mVideoStreamIndex = (int) i;
         }
         if (type == AVMEDIA_TYPE_AUDIO && mAudioStreamIndex < 0) {
-            mAudioStreamIndex = i;
-            WHBLogPrintf("VideoDecoder::Open: Found audio stream at index %d", i);
+            mAudioStreamIndex = (int) i;
         }
     }
-    
-    if (mVideoStreamIndex == -1 && mAudioStreamIndex == -1) {
-        WHBLogPrintf("VideoDecoder::Open: FAILED - No video or audio stream found");
+
+    if (mVideoStreamIndex < 0 && mAudioStreamIndex < 0) {
+        WHBLogPrintf("VideoDecoder::Open: FAILED - no audio or video stream");
         mWidth = -3;
         mHeight = 3;
         Close();
         return false;
     }
-    
-    if (mVideoStreamIndex != -1) {
-        WHBLogPrintf("===========================================");
-        WHBLogPrintf("VideoDecoder::Open: SETTING UP VIDEO CODEC");
-        WHBLogPrintf("===========================================");
 
+    if (mVideoStreamIndex >= 0) {
         AVCodecParameters* codecParams = mFormatCtx->streams[mVideoStreamIndex]->codecpar;
-        WHBLogPrintf("VideoDecoder::Open: Video codec ID: %d", codecParams->codec_id);
-        WHBLogPrintf("VideoDecoder::Open: Video codec name: %s", avcodec_get_name(codecParams->codec_id));
-        WHBLogPrintf("VideoDecoder::Open: Video dimensions: %dx%d", codecParams->width, codecParams->height);
-        WHBLogPrintf("VideoDecoder::Open: Video profile: %d, bitrate: %lld", codecParams->profile, codecParams->bit_rate);
+        WHBLogPrintf("VideoDecoder::Open: video %s %dx%d", avcodec_get_name(codecParams->codec_id),
+                     codecParams->width, codecParams->height);
 
         DecodeMode wanted = s_decodeMode;
-        if (wanted != DecodeMode::Software) {
-            if (HardwareCanDecode(codecParams) && HardwareDecodeAvailable()) {
-                WHBLogPrintf("VideoDecoder::Open: stream is within what the Wii U's decoder takes, trying %s",
-                             DecodeModeName(wanted));
-            } else {
-                WHBLogPrintf("VideoDecoder::Open: stream is not for the Wii U's decoder (needs H.264, at most 1920x1088, 8 bit 4:2:0), decoding on the CPU");
-                wanted = DecodeMode::Software;
-            }
+        if (wanted != DecodeMode::Software && !(HardwareCanDecode(codecParams) && HardwareDecodeAvailable())) {
+            WHBLogPrintf("VideoDecoder::Open: not for the Wii U's decoder (H.264, up to 1920x1088, 8-bit 4:2:0); decoding on the CPU");
+            wanted = DecodeMode::Software;
         }
 
         if (!OpenVideoDecoder(wanted)) {
@@ -661,15 +765,9 @@ bool VideoDecoder::Open(const std::string& path) {
         }
 
         if (!mVideoCodecCtx) {
-            WHBLogPrintf("===========================================");
-            WHBLogPrintf("VideoDecoder::Open: ✗✗✗ CODEC NOT FOUND ✗✗✗");
-            WHBLogPrintf("===========================================");
-            WHBLogPrintf("  Codec ID: %d", codecParams->codec_id);
-            WHBLogPrintf("  Codec Name: %s", avcodec_get_name(codecParams->codec_id));
-            WHBLogPrintf("  This means FFmpeg doesn't have a decoder for this codec!");
-            WHBLogPrintf("  Check if FFmpeg was built with this codec enabled.");
-            WHBLogPrintf("===========================================");
-            mWidth = codecParams->codec_id;
+            WHBLogPrintf("VideoDecoder::Open: FAILED - no decoder for %s",
+                         avcodec_get_name(codecParams->codec_id));
+            mWidth = (int) codecParams->codec_id;
             mHeight = 4;
             mFailedCodecName = avcodec_get_name(codecParams->codec_id);
             Close();
@@ -678,203 +776,140 @@ bool VideoDecoder::Open(const std::string& path) {
 
         mWidth = mVideoCodecCtx->width;
         mHeight = mVideoCodecCtx->height;
-        WHBLogPrintf("VideoDecoder::Open: Video codec opened. Dimensions: %dx%d", mWidth, mHeight);
-        WHBLogPrintf("VideoDecoder::Open: Pixel format: %s", av_get_pix_fmt_name(mVideoCodecCtx->pix_fmt));
-        WHBLogPrintf("VideoDecoder::Open: Codec: %s, decoding: %s", avcodec_get_name(mVideoCodecCtx->codec_id),
-                     DecodeModeName(mDecodeMode));
+        WHBLogPrintf("VideoDecoder::Open: %dx%d, %s, %s", mWidth, mHeight,
+                     av_get_pix_fmt_name(mVideoCodecCtx->pix_fmt), DecodeModeName(mDecodeMode));
     } else {
-        WHBLogPrintf("VideoDecoder::Open: Audio-only file detected");
         mWidth = 1;
         mHeight = 1;
     }
 
-    if (mAudioStreamIndex != -1) {
-        WHBLogPrintf("VideoDecoder::Open: Setting up audio codec");
-
+    if (mAudioStreamIndex >= 0) {
         AVCodecParameters* audioCodecParams = mFormatCtx->streams[mAudioStreamIndex]->codecpar;
-        WHBLogPrintf("VideoDecoder::Open: Audio codec ID: %d", audioCodecParams->codec_id);
-        WHBLogPrintf("VideoDecoder::Open: Audio codec name: %s", avcodec_get_name(audioCodecParams->codec_id));
-
         const AVCodec* audioCodec = avcodec_find_decoder(audioCodecParams->codec_id);
         if (!audioCodec) {
-            WHBLogPrintf("VideoDecoder::Open: WARNING - Audio codec not found for ID %d", audioCodecParams->codec_id);
-
-            audioCodec = avcodec_find_decoder_by_name("mp3");
-            if (!audioCodec) {
-                audioCodec = avcodec_find_decoder_by_name("mp3float");
-            }
-            if (!audioCodec) {
-                audioCodec = avcodec_find_decoder_by_name("mp3on4");
-            }
-
-            if (audioCodec) {
-                WHBLogPrintf("VideoDecoder::Open: Found alternative MP3 decoder: %s", audioCodec->name);
-            } else {
-                WHBLogPrintf("VideoDecoder::Open: ERROR - No MP3 decoder available, continuing without audio");
-                mWidth = audioCodecParams->codec_id;
-                mHeight = 4;
-            }
+            audioCodec = avcodec_find_decoder_by_name("mp3float");
         }
 
         if (audioCodec) {
-            WHBLogPrintf("VideoDecoder::Open: Audio codec found: %s", audioCodec->name);
-
             mAudioCodecCtx = avcodec_alloc_context3(audioCodec);
-            if (!mAudioCodecCtx) {
-                WHBLogPrintf("VideoDecoder::Open: WARNING - Could not allocate audio codec context");
+            if (!mAudioCodecCtx ||
+                avcodec_parameters_to_context(mAudioCodecCtx, audioCodecParams) < 0 ||
+                avcodec_open2(mAudioCodecCtx, audioCodec, nullptr) < 0) {
+                WHBLogPrintf("VideoDecoder::Open: WARNING - no audio decoder, playing silent");
+                if (mAudioCodecCtx) {
+                    avcodec_free_context(&mAudioCodecCtx);
+                }
+                mAudioStreamIndex = -1;
             } else {
-                if (avcodec_parameters_to_context(mAudioCodecCtx, audioCodecParams) < 0) {
-                    WHBLogPrintf("VideoDecoder::Open: WARNING - Could not copy audio codec params");
-                    avcodec_free_context(&mAudioCodecCtx);
-                } else if (avcodec_open2(mAudioCodecCtx, audioCodec, nullptr) < 0) {
-                    WHBLogPrintf("VideoDecoder::Open: WARNING - Could not open audio codec");
-                    avcodec_free_context(&mAudioCodecCtx);
-                } else {
-                    WHBLogPrintf("VideoDecoder::Open: Audio codec opened successfully");
-                    WHBLogPrintf("  Sample rate: %d Hz", mAudioCodecCtx->sample_rate);
-                    WHBLogPrintf("  Channels: %d", mAudioCodecCtx->channels);
-                    WHBLogPrintf("  Format: %d (%s)", mAudioCodecCtx->sample_fmt,
-                                 av_get_sample_fmt_name(mAudioCodecCtx->sample_fmt));
+                WHBLogPrintf("VideoDecoder::Open: audio %s, %d Hz, %d channels", audioCodec->name,
+                             mAudioCodecCtx->sample_rate, mAudioCodecCtx->channels);
 
-                    mSwrCtx = swr_alloc();
-                    if (mSwrCtx) {
-                        av_opt_set_int(mSwrCtx, "in_channel_layout", mAudioCodecCtx->channel_layout ?
-                                       mAudioCodecCtx->channel_layout : av_get_default_channel_layout(mAudioCodecCtx->channels), 0);
-                        av_opt_set_int(mSwrCtx, "out_channel_layout", mAudioCodecCtx->channel_layout ?
-                                       mAudioCodecCtx->channel_layout : av_get_default_channel_layout(mAudioCodecCtx->channels), 0);
-                        av_opt_set_int(mSwrCtx, "in_sample_rate", mAudioCodecCtx->sample_rate, 0);
-                        av_opt_set_int(mSwrCtx, "out_sample_rate", mAudioCodecCtx->sample_rate, 0);
-                        av_opt_set_sample_fmt(mSwrCtx, "in_sample_fmt", mAudioCodecCtx->sample_fmt, 0);
-                        av_opt_set_sample_fmt(mSwrCtx, "out_sample_fmt", AV_SAMPLE_FMT_S16, 0);
+                if (!mAudioCodecCtx->channel_layout) {
+                    mAudioCodecCtx->channel_layout =
+                        av_get_default_channel_layout(mAudioCodecCtx->channels);
+                }
 
-                        if (swr_init(mSwrCtx) < 0) {
-                            WHBLogPrintf("VideoDecoder::Open: WARNING - Could not initialize audio resampler");
-                            swr_free(&mSwrCtx);
-                            mSwrCtx = nullptr;
-                        } else {
-                            WHBLogPrintf("VideoDecoder::Open: Audio resampler initialized (converting to S16)");
-                        }
+                mSwrCtx = swr_alloc();
+                if (mSwrCtx) {
+                    av_opt_set_int(mSwrCtx, "in_channel_layout", mAudioCodecCtx->channel_layout, 0);
+                    av_opt_set_int(mSwrCtx, "out_channel_layout", AV_CH_LAYOUT_STEREO, 0);
+                    av_opt_set_int(mSwrCtx, "in_sample_rate", mAudioCodecCtx->sample_rate, 0);
+                    av_opt_set_int(mSwrCtx, "out_sample_rate", audio::RATE, 0);
+                    av_opt_set_sample_fmt(mSwrCtx, "in_sample_fmt", mAudioCodecCtx->sample_fmt, 0);
+                    av_opt_set_sample_fmt(mSwrCtx, "out_sample_fmt", AV_SAMPLE_FMT_S16, 0);
+
+                    if (swr_init(mSwrCtx) < 0) {
+                        WHBLogPrintf("VideoDecoder::Open: WARNING - could not set up the resampler");
+                        swr_free(&mSwrCtx);
+                        mSwrCtx = nullptr;
+                        mAudioStreamIndex = -1;
                     }
+                } else {
+                    mAudioStreamIndex = -1;
                 }
             }
+        } else {
+            WHBLogPrintf("VideoDecoder::Open: WARNING - no audio decoder for %s, playing silent",
+                         avcodec_get_name(audioCodecParams->codec_id));
+            mAudioStreamIndex = -1;
         }
     }
 
     if (mFormatCtx->duration != AV_NOPTS_VALUE) {
-        mDuration = mFormatCtx->duration / (double)AV_TIME_BASE;
-        WHBLogPrintf("VideoDecoder::Open: Duration: %.2f seconds", mDuration);
-    } else {
-        WHBLogPrintf("VideoDecoder::Open: WARNING - Duration not available");
+        mDuration = mFormatCtx->duration / (double) AV_TIME_BASE;
     }
 
-    WHBLogPrintf("VideoDecoder::Open: Allocating frames");
-    mFrame = av_frame_alloc();
-    mPacket = av_packet_alloc();
-    mAudioPacket = av_packet_alloc();
+    SDL_AtomicSet(&mEpoch, 1);
+    SDL_AtomicSet(&mRunning, 1);
+    SDL_AtomicSet(&mArmed, 0);
+    SDL_AtomicSet(&mDemuxEof, 0);
+    SDL_AtomicSet(&mVideoEof, 0);
+    SDL_AtomicSet(&mAudioEof, 0);
+    SDL_AtomicSet(&mVideoCut, 0);
+    mPaused = false;
+    mWallRunning = false;
+    mLastClock = 0.0;
+    mClockNow = 0.0;
+    mClockRunning = false;
+    SDL_AtomicSet(&mFramesDropped, 0);
 
-    if (!mFrame || !mPacket || !mAudioPacket) {
-        WHBLogPrintf("VideoDecoder::Open: FAILED - Could not allocate frame or packet");
-        mWidth = -8;
-        mHeight = 8;
-        Close();
-        return false;
+    mDemuxThread = SDL_CreateThread(DemuxThreadFunc, "Demux", this);
+    if (!mDemuxThread) {
+        WHBLogPrintf("VideoDecoder::Open: WARNING - could not start the demuxer thread");
     }
 
-    if (mVideoStreamIndex != -1) {
-        WHBLogPrintf("VideoDecoder::Open: Allocating video-specific resources");
-        mFrameRGB = av_frame_alloc();
-        if (!mFrameRGB) {
-            WHBLogPrintf("VideoDecoder::Open: FAILED - Could not allocate RGB frame");
-            mWidth = -8;
-            mHeight = 8;
-            Close();
-            return false;
-        }
-
-        if (mVideoCodecCtx->pix_fmt == AV_PIX_FMT_NONE) {
-            WHBLogPrintf("VideoDecoder::Open: FAILED - Invalid pixel format AV_PIX_FMT_NONE");
-            mWidth = -10;
-            mHeight = 10;
-            Close();
-            return false;
-        }
-
-        WHBLogPrintf("VideoDecoder::Open: Initializing SWS context");
-
-        if (!SyncSwsContext(mWidth, mHeight)) {
-            WHBLogPrintf("VideoDecoder::Open: FAILED - Could not initialize SWS context");
-            mWidth = -9;
-            mHeight = 9;
-            Close();
-            return false;
-        }
-    } else {
-        WHBLogPrintf("VideoDecoder::Open: Skipping video-specific resources (audio-only)");
-    }
-
-    WHBLogPrintf("VideoDecoder::Open: SUCCESS - File opened and ready");
-
-    SDL_AtomicSet(&mReaderThreadRunning, 1);
-    SDL_AtomicSet(&mReaderReachedEOF, 0);
-    SDL_AtomicSet(&mPlaybackArmed, 0);
-    SDL_AtomicSet(&mDecodeEpoch, 1);
-    if (mVideoStreamIndex != -1) {
-        SDL_AtomicSet(&mFrameWorkerRunning, 1);
-        mFrameWorkerThread = SDL_CreateThread(FrameWorkerThreadFunc, "FrameWorker", this);
-        if (!mFrameWorkerThread) {
-            WHBLogPrintf("VideoDecoder::Open: WARNING - Failed to create frame worker thread");
-            SDL_AtomicSet(&mFrameWorkerRunning, 0);
-        } else {
-            WHBLogPrintf("VideoDecoder::Open: Frame worker thread started");
+    if (mVideoStreamIndex >= 0) {
+        mVideoThread = SDL_CreateThread(VideoThreadFunc, "VideoDecode", this);
+        if (!mVideoThread) {
+            WHBLogPrintf("VideoDecoder::Open: WARNING - could not start the video thread");
         }
     }
 
-    mPacketReaderThread = SDL_CreateThread(PacketReaderThreadFunc, "PacketReader", this);
-    if (!mPacketReaderThread) {
-        WHBLogPrintf("VideoDecoder::Open: WARNING - Failed to create packet reader thread");
-    } else {
-        WHBLogPrintf("VideoDecoder::Open: Packet reader thread started");
+    if (mAudioStreamIndex >= 0) {
+        mAudioThread = SDL_CreateThread(AudioThreadFunc, "AudioDecode", this);
+        if (!mAudioThread) {
+            WHBLogPrintf("VideoDecoder::Open: WARNING - could not start the audio thread");
+        }
     }
-    
+
+    WHBLogPrintf("VideoDecoder::Open: ready, %.2f s", mDuration);
     return true;
 }
 
 void VideoDecoder::Close() {
-    if (mPacketReaderThread) {
-        WHBLogPrintf("VideoDecoder::Close: Stopping packet reader thread");
-        SDL_AtomicSet(&mReaderThreadRunning, 0);
-        SDL_WaitThread(mPacketReaderThread, nullptr);
-        mPacketReaderThread = nullptr;
+    if (mQueueMutex) {
+        SDL_LockMutex(mQueueMutex);
+        SDL_AtomicSet(&mRunning, 0);
+        SDL_CondBroadcast(mQueueCond);
+        SDL_UnlockMutex(mQueueMutex);
     }
-
-    if (mFrameWorkerThread) {
-        WHBLogPrintf("VideoDecoder::Close: Stopping frame worker thread");
-        SDL_AtomicSet(&mFrameWorkerRunning, 0);
-        SDL_WaitThread(mFrameWorkerThread, nullptr);
-        mFrameWorkerThread = nullptr;
-    }
-
-    SDL_LockMutex(mPacketMutex);
-    while (!mVideoPacketQueue.empty()) {
-        AVPacket* pkt = mVideoPacketQueue.front();
-        mVideoPacketQueue.pop_front();
-        av_packet_free(&pkt);
-    }
-    while (!mAudioPacketQueue.empty()) {
-        AVPacket* pkt = mAudioPacketQueue.front();
-        mAudioPacketQueue.pop_front();
-        av_packet_free(&pkt);
-    }
-    for (DecodedVideoFrame& frame : mReadyFrameQueue) {
-        ReleaseReadyFrame(frame);
-    }
-    mReadyFrameQueue.clear();
-    FreeFrameBuffers();
-    SDL_UnlockMutex(mPacketMutex);
 
     StopAudio();
 
-    SDL_AtomicAdd(&mDecodeEpoch, 1);
+    if (mDemuxThread) {
+        SDL_WaitThread(mDemuxThread, nullptr);
+        mDemuxThread = nullptr;
+    }
+    if (mVideoThread) {
+        SDL_WaitThread(mVideoThread, nullptr);
+        mVideoThread = nullptr;
+    }
+    if (mAudioThread) {
+        SDL_WaitThread(mAudioThread, nullptr);
+        mAudioThread = nullptr;
+    }
+
+    audio::shutdown();
+
+    ReleaseBoundFrames();
+
+    if (mQueueMutex) {
+        SDL_LockMutex(mQueueMutex);
+        FreeQueuedPackets();
+        ClearReadyLocked();
+        FreeBuffersLocked();
+        SDL_UnlockMutex(mQueueMutex);
+    }
 
     if (mSwsCtx) {
         sws_freeContext(mSwsCtx);
@@ -891,38 +926,6 @@ void VideoDecoder::Close() {
     if (mBuffer) {
         av_free(mBuffer);
         mBuffer = nullptr;
-    }
-
-    if (mAudioBuffer) {
-        av_free(mAudioBuffer);
-        mAudioBuffer = nullptr;
-        mAudioBufferSize = 0;
-        mAudioBufferIndex = 0;
-    }
-
-    if (mFrameRGB) {
-        av_frame_free(&mFrameRGB);
-        mFrameRGB = nullptr;
-    }
-
-    if (mAudioFrame) {
-        av_frame_free(&mAudioFrame);
-        mAudioFrame = nullptr;
-    }
-
-    if (mFrame) {
-        av_frame_free(&mFrame);
-        mFrame = nullptr;
-    }
-
-    if (mPacket) {
-        av_packet_free(&mPacket);
-        mPacket = nullptr;
-    }
-
-    if (mAudioPacket) {
-        av_packet_free(&mAudioPacket);
-        mAudioPacket = nullptr;
     }
 
     if (mVideoCodecCtx) {
@@ -952,1154 +955,1195 @@ void VideoDecoder::Close() {
         mFile = nullptr;
     }
     mAvioBuffer = nullptr;
-    SDL_AtomicSet(&mReaderReachedEOF, 0);
-    SDL_AtomicSet(&mPlaybackArmed, 0);
-    SDL_AtomicSet(&mDecodeEpoch, 0);
+
+    SDL_AtomicSet(&mRunning, 0);
+    SDL_AtomicSet(&mArmed, 0);
+    SDL_AtomicSet(&mEpoch, 0);
+    SDL_AtomicSet(&mDemuxEof, 0);
+    SDL_AtomicSet(&mVideoEof, 0);
+    SDL_AtomicSet(&mAudioEof, 0);
+    SDL_AtomicSet(&mVideoCut, 0);
 
     mVideoStreamIndex = -1;
     mAudioStreamIndex = -1;
     mDecodeMode = DecodeMode::Software;
+    mBaseSkipFrame = AVDISCARD_DEFAULT;
     mVideoPacketsDecoded = 0;
     mVideoPicturesDecoded = 0;
-    mUseNV12 = false;
-    ReleaseGpuFrames();
+    mWidth = 0;
+    mHeight = 0;
+    mDuration = 0.0;
+    mCurrentTime = 0.0;
+    mAudioTime = 0.0;
+    mSeekRequest = false;
+    mSeekTarget = 0.0;
+    mSeekSync = false;
+    mPaused = false;
+    mWallRunning = false;
+    mLastClock = 0.0;
+    mClockNow = 0.0;
+    mClockRunning = false;
+    mDroppedInRow = 0;
+    mCatchUpUntil = 0.0;
     mStatWindowStart = 0;
     mStatDecodeUs = 0;
     mStatScaleUs = 0;
-    mStatWaitUs = 0;
     mStatFrames = 0;
-    mStatLastDecodeStart = 0;
+    mStatDropped = 0;
 }
 
 bool VideoDecoder::Seek(double seconds) {
-    if (!mFormatCtx) {
+    if (!mFormatCtx || (mVideoStreamIndex < 0 && mAudioStreamIndex < 0)) {
         return false;
     }
 
     if (seconds < 0.0) {
         seconds = 0.0;
     }
-
     if (mDuration > 0.0 && seconds > mDuration) {
         seconds = mDuration;
     }
 
-    WHBLogPrintf("VideoDecoder::Seek: Seeking to %.3f seconds", seconds);
+    int epoch = SDL_AtomicGet(&mEpoch) + 1;
 
-    SDL_AtomicAdd(&mDecodeEpoch, kSeekEpochStep);
+    SDL_LockMutex(mQueueMutex);
+    SDL_AtomicSet(&mEpoch, epoch);
+    mSeekTarget = seconds;
+    mSeekRequest = true;
+    FreeQueuedPackets();
+    ClearReadyLocked();
+    SDL_CondBroadcast(mQueueCond);
+    SDL_UnlockMutex(mQueueMutex);
 
-    SDL_LockMutex(mPacketMutex);
-    while (!mAudioPacketQueue.empty()) {
-        AVPacket* pkt = mAudioPacketQueue.front();
-        mAudioPacketQueue.pop_front();
-        av_packet_free(&pkt);
-    }
-    while (!mVideoPacketQueue.empty()) {
-        AVPacket* pkt = mVideoPacketQueue.front();
-        mVideoPacketQueue.pop_front();
-        av_packet_free(&pkt);
-    }
-    for (DecodedVideoFrame& frame : mReadyFrameQueue) {
-        ReleaseReadyFrame(frame);
-    }
-    mReadyFrameQueue.clear();
-    SDL_AtomicSet(&mReaderReachedEOF, 0);
-    SDL_UnlockMutex(mPacketMutex);
+    SDL_AtomicSet(&mDemuxEof, 0);
+    SDL_AtomicSet(&mVideoEof, 0);
+    SDL_AtomicSet(&mAudioEof, 0);
+    SDL_AtomicAdd(&mVideoCut, 1);
+    SDL_AtomicSet(&mFramesDropped, 0);
 
-    SDL_LockMutex(mVideoDecodeMutex);
-    if (mVideoCodecCtx) {
-        avcodec_flush_buffers(mVideoCodecCtx);
+    audio::stream_reset((uint32_t) epoch);
+    mSeekSync = true;
+    if (SDL_AtomicGet(&mAudioOutput) && !mPaused) {
+        audio::stream_pause(true);
     }
-    if (mAudioCodecCtx) {
-        avcodec_flush_buffers(mAudioCodecCtx);
-    }
-    SDL_UnlockMutex(mVideoDecodeMutex);
-
-    int64_t timestamp = (int64_t)(seconds * AV_TIME_BASE);
-    int ret = av_seek_frame(mFormatCtx, mVideoStreamIndex, timestamp, AVSEEK_FLAG_BACKWARD);
-    if (ret < 0) {
-        char errbuf[128];
-        av_strerror(ret, errbuf, sizeof(errbuf));
-        WHBLogPrintf("VideoDecoder::Seek: FAILED - %s", errbuf);
-        return false;
-    }
-
-    SDL_LockMutex(mVideoDecodeMutex);
-    if (mVideoCodecCtx) {
-        avcodec_flush_buffers(mVideoCodecCtx);
-    }
-    if (mAudioCodecCtx) {
-        avcodec_flush_buffers(mAudioCodecCtx);
-    }
-    SDL_UnlockMutex(mVideoDecodeMutex);
 
     mCurrentTime = seconds;
     mAudioTime = seconds;
-    mAudioBufferIndex = 0;
-    mAudioBufferSize = 0;
+    mLastClock = seconds;
+    mWallRunning = false;
 
+    WHBLogPrintf("VideoDecoder::Seek: %.3f s", seconds);
     return true;
 }
 
-bool VideoDecoder::ReadFrame(SDL_Texture* texture, double targetPts) {
-    if (!mFormatCtx) {
+void VideoDecoder::ClearVideoPacketsLocked() {
+    for (QueuedPacket& qp : mVideoPackets) {
+        av_packet_free(&qp.packet);
+    }
+    mVideoPackets.clear();
+    mVideoQueuedBytes = 0;
+}
+
+void VideoDecoder::FreeQueuedPackets() {
+    ClearVideoPacketsLocked();
+
+    for (QueuedPacket& qp : mAudioPackets) {
+        av_packet_free(&qp.packet);
+    }
+    mAudioPackets.clear();
+}
+
+void VideoDecoder::ClearReadyLocked() {
+    for (ReadyFrame& frame : mReady) {
+        if (frame.frame) {
+            av_frame_unref(frame.frame);
+            if (mSpareFrames.size() < 16) {
+                mSpareFrames.push_back(frame.frame);
+            } else {
+                av_frame_free(&frame.frame);
+            }
+        }
+        if (frame.pixels) {
+            mFreeBuffers.push_back({frame.pixels, frame.size});
+        }
+    }
+    mReady.clear();
+    mReadyBytes = 0;
+}
+
+void VideoDecoder::FreeBuffersLocked() {
+    for (FrameBuffer& buffer : mFreeBuffers) {
+        av_free(buffer.data);
+    }
+    mFreeBuffers.clear();
+    mBufferBytes = 0;
+
+    for (AVFrame* frame : mSpareFrames) {
+        av_frame_free(&frame);
+    }
+    mSpareFrames.clear();
+}
+
+void VideoDecoder::ReleaseBoundFrames() {
+    for (int i = 0; i < 3; i++) {
+        if (mBound[i]) {
+            av_frame_unref(mBound[i]);
+            av_frame_free(&mBound[i]);
+        }
+    }
+}
+
+bool VideoDecoder::HasReadyRoomLocked() const {
+    if ((int) mReady.size() >= MaxReadyFrames()) {
         return false;
     }
-
-    if (SDL_AtomicGet(&mFrameWorkerRunning)) {
-        DecodedVideoFrame frame;
-        if (!PopReadyFrame(frame, targetPts)) {
-            SDL_LockMutex(mPacketMutex);
-            bool readerReachedEOF = SDL_AtomicGet(&mReaderReachedEOF) != 0;
-            bool queuesEmpty = mVideoPacketQueue.empty() && mAudioPacketQueue.empty() && mReadyFrameQueue.empty();
-            SDL_UnlockMutex(mPacketMutex);
-
-            if (readerReachedEOF && queuesEmpty) {
-                WHBLogPrintf("[FRAME] No more frames available");
-                return false;
-            }
-
-            return true;
-        }
-
-        mCurrentTime = frame.pts;
-        mPresentedTexture = texture;
-        mPresentedUseNV12 = 0;
-        mPresentedY = (uintptr_t) frame.y;
-        mPresentedUV = (uintptr_t) frame.uv;
-        mPresentedPitch = frame.pitch;
-        mPresentedCount++;
-        if (texture) {
-            if (frame.pixels) {
-                SDL_UpdateTexture(texture, nullptr, frame.pixels, frame.pitch);
-            }
-        }
-
-        SDL_LockMutex(mPacketMutex);
-        if (frame.pixels) {
-            RecycleFrameBuffer(frame.pixels);
-        }
-        SDL_UnlockMutex(mPacketMutex);
+    if (mOutputFormat == OutputFormat::Nv12) {
         return true;
     }
+    size_t pictureBytes = (size_t) mWidth * (size_t) mHeight * 4;
+    return mReadyBytes + pictureBytes <= kMaxBufferBytes;
+}
 
-    (void)targetPts;
+bool VideoDecoder::HasVideoRoomLocked() const {
+    return mVideoPackets.size() < (size_t) kVideoQueuePackets && mVideoQueuedBytes < kVideoQueueBytes;
+}
 
-    static int frameCount = 0;
-    static Uint32 lastLogTime = 0;
-    static Uint32 totalDecodeTime = 0;
-    static Uint32 totalScaleTime = 0;
-    static Uint32 totalTextureTime = 0;
-    static Uint32 totalPacketWaitTime = 0;
-    static Uint32 totalSendPacketTime = 0;
-    static Uint32 totalReceiveFrameTime = 0;
-    static int framesProcessed = 0;
-
-    Uint32 frameStartTime = SDL_GetTicks();
-    frameCount++;
-
-    Uint32 lockStartTime = SDL_GetTicks();
-    SDL_LockMutex(mPacketMutex);
-
-    if (mVideoPacketQueue.empty()) {
-        SDL_UnlockMutex(mPacketMutex);
-        Uint32 now = SDL_GetTicks();
-        if ((now - lastLogTime) > 2000) {
-            WHBLogPrintf("[VIDEO] STARVATION - No video packets available");
-            lastLogTime = now;
-        }
-        return true;
+AVFrame* VideoDecoder::AcquireFrame() {
+    AVFrame* frame = nullptr;
+    SDL_LockMutex(mQueueMutex);
+    if (!mSpareFrames.empty()) {
+        frame = mSpareFrames.back();
+        mSpareFrames.pop_back();
     }
-
-    AVPacket* pkt = mVideoPacketQueue.front();
-    mVideoPacketQueue.pop_front();
-    int audioQueueSize = mAudioPacketQueue.size();
-    int videoQueueSize = mVideoPacketQueue.size();
-
-    SDL_UnlockMutex(mPacketMutex);
-    Uint32 unlockEndTime = SDL_GetTicks();
-    totalPacketWaitTime += (unlockEndTime - lockStartTime);
-
-    Uint32 sendPacketStartTime = SDL_GetTicks();
-    SDL_LockMutex(mVideoDecodeMutex);
-    mVideoPacketsDecoded++;
-    if (IsHardwareDecoding() && mVideoPicturesDecoded == 0 &&
-        mVideoPacketsDecoded >= kHardwareWatchdogPackets) {
-        WHBLogPrintf("[VIDEO] No pictures from the hardware decoder after %d packets, switching decoder",
-                     mVideoPacketsDecoded);
-        bool reopened = ReopenVideoDecoder();
-        SDL_UnlockMutex(mVideoDecodeMutex);
-        av_packet_free(&pkt);
-        ClearReadyFrames();
-        if (!reopened) {
-            return false;
-        }
-        return true;
+    SDL_UnlockMutex(mQueueMutex);
+    if (!frame) {
+        frame = av_frame_alloc();
     }
-    if (avcodec_send_packet(mVideoCodecCtx, pkt) < 0) {
-        SDL_UnlockMutex(mVideoDecodeMutex);
-        av_packet_free(&pkt);
-        WHBLogPrintf("[VIDEO] ERROR - Failed to send packet to decoder");
-        return true;
+    return frame;
+}
+
+void VideoDecoder::ReleaseFrame(AVFrame* frame) {
+    if (!frame) {
+        return;
     }
-    Uint32 sendPacketEndTime = SDL_GetTicks();
-    totalSendPacketTime += (sendPacketEndTime - sendPacketStartTime);
-
-    Uint32 receiveFrameStartTime = SDL_GetTicks();
-    int receiveResult = avcodec_receive_frame(mVideoCodecCtx, mFrame);
-    Uint32 receiveFrameEndTime = SDL_GetTicks();
-    SDL_UnlockMutex(mVideoDecodeMutex);
-    totalReceiveFrameTime += (receiveFrameEndTime - receiveFrameStartTime);
-
-    if (receiveResult == 0) {
-        mVideoPicturesDecoded++;
-
-        if (!SyncSwsContext(mFrame->width, mFrame->height)) {
-            av_packet_free(&pkt);
-            return false;
-        }
-
-        if (mFrame->pts != AV_NOPTS_VALUE) {
-            mCurrentTime = mFrame->pts * av_q2d(mFormatCtx->streams[mVideoStreamIndex]->time_base);
-        } else {
-            double frameRate = GetFrameRate();
-            if (frameRate > 0) {
-                mCurrentTime += 1.0 / frameRate;
-            }
-        }
-
-        Uint32 decodeTime = receiveFrameEndTime - receiveFrameStartTime;
-        totalDecodeTime += decodeTime;
-        framesProcessed++;
-
-        if (texture) {
-            Uint32 scaleStartTime = SDL_GetTicks();
-            int result = sws_scale(mSwsCtx,
-                                  (const uint8_t* const*)mFrame->data,
-                                  mFrame->linesize,
-                                  0, mHeight,
-                                  mFrameRGB->data,
-                                  mFrameRGB->linesize);
-
-            Uint32 scaleEndTime = SDL_GetTicks();
-            Uint32 scaleTime = scaleEndTime - scaleStartTime;
-            totalScaleTime += scaleTime;
-
-            if (result > 0) {
-                Uint32 textureStartTime = SDL_GetTicks();
-                SDL_UpdateTexture(texture, nullptr, mFrameRGB->data[0], mFrameRGB->linesize[0]);
-                Uint32 textureEndTime = SDL_GetTicks();
-                Uint32 textureTime = textureEndTime - textureStartTime;
-                totalTextureTime += textureTime;
-            }
-        }
-
-        Uint32 frameEndTime = SDL_GetTicks();
-        Uint32 totalFrameTime = frameEndTime - frameStartTime;
-
-        Uint32 now = SDL_GetTicks();
-        if ((now - lastLogTime) > 2000) {
-            double avgDecode = framesProcessed > 0 ? (double)totalDecodeTime / framesProcessed : 0;
-            double avgScale = framesProcessed > 0 ? (double)totalScaleTime / framesProcessed : 0;
-            double avgTexture = framesProcessed > 0 ? (double)totalTextureTime / framesProcessed : 0;
-            double avgPacketWait = framesProcessed > 0 ? (double)totalPacketWaitTime / framesProcessed : 0;
-            double avgSendPacket = framesProcessed > 0 ? (double)totalSendPacketTime / framesProcessed : 0;
-            double avgReceiveFrame = framesProcessed > 0 ? (double)totalReceiveFrameTime / framesProcessed : 0;
-            double avDrift = mCurrentTime - mAudioTime;
-            double fps = framesProcessed / 2.0;
-
-            WHBLogPrintf("[VIDEO] Frame #%d vPTS=%.2f aPTS=%.2f drift=%.0fms vQ=%d aQ=%d FPS=%.1f",
-                         frameCount, mCurrentTime, mAudioTime, avDrift * 1000.0, videoQueueSize, audioQueueSize, fps);
-            WHBLogPrintf("[VIDEO] Timing: total=%ums pktWait=%.1fms sendPkt=%.1fms recvFrame=%.1fms",
-                         totalFrameTime, avgPacketWait, avgSendPacket, avgReceiveFrame);
-            WHBLogPrintf("[VIDEO] Timing: decode=%.1fms scale=%.1fms texture=%.1fms",
-                         avgDecode, avgScale, avgTexture);
-            WHBLogPrintf("[VIDEO] Codec: %s (%dx%d) PixFmt: %s",
-                         avcodec_get_name(mVideoCodecCtx->codec_id),
-                         mWidth, mHeight,
-                         av_get_pix_fmt_name(mVideoCodecCtx->pix_fmt));
-
-            lastLogTime = now;
-            totalDecodeTime = 0;
-            totalScaleTime = 0;
-            totalTextureTime = 0;
-            totalPacketWaitTime = 0;
-            totalSendPacketTime = 0;
-            totalReceiveFrameTime = 0;
-            framesProcessed = 0;
-        }
-    } else if (receiveResult == AVERROR(EAGAIN)) {
+    av_frame_unref(frame);
+    if (mSpareFrames.size() < 16) {
+        mSpareFrames.push_back(frame);
     } else {
-        WHBLogPrintf("[VIDEO] ERROR - avcodec_receive_frame returned %d", receiveResult);
+        av_frame_free(&frame);
     }
-
-    av_packet_free(&pkt);
-    return true;
 }
 
-bool VideoDecoder::HasReadyFrame() const {
-    SDL_LockMutex(mPacketMutex);
-    bool ready = !mReadyFrameQueue.empty();
-    SDL_UnlockMutex(mPacketMutex);
-    return ready;
-}
-
-bool VideoDecoder::PopReadyFrame(DecodedVideoFrame& frame, double targetPts) {
-    SDL_LockMutex(mPacketMutex);
-    int currentEpoch = SDL_AtomicGet(&mDecodeEpoch);
-
-    // Discard stale frames first
-    while (!mReadyFrameQueue.empty() && mReadyFrameQueue.front().epoch != currentEpoch) {
-        ReleaseReadyFrame(mReadyFrameQueue.front());
-        mReadyFrameQueue.pop_front();
-    }
-
-    if (!mReadyFrameQueue.empty()) {
-        if (targetPts >= 0.0) {
-            double best = 1e9;
-            double newestPts = -1.0;
-            size_t bestIdx = 0;
-            size_t newestIdx = 0;
-            size_t n = mReadyFrameQueue.size();
-            bool anyDue = false;
-            for (size_t i = 0; i < n; ++i) {
-                if (mReadyFrameQueue[i].epoch != currentEpoch) {
-                    continue;
-                }
-                if (mReadyFrameQueue[i].pts > newestPts) {
-                    newestPts = mReadyFrameQueue[i].pts;
-                    newestIdx = i;
-                }
-                if (mReadyFrameQueue[i].pts > targetPts) {
-                    continue;
-                }
-                anyDue = true;
-                double d = targetPts - mReadyFrameQueue[i].pts;
-                if (d < best) {
-                    best = d;
-                    bestIdx = i;
-                }
-            }
-
-            if (!anyDue) {
-                if (newestPts >= 0.0) {
-                    // All frames ahead of the clock: hold until due.
-                    SDL_UnlockMutex(mPacketMutex);
-                    return false;
-                }
-
-                if (mReadyFrameQueue.front().epoch != currentEpoch) {
-                    SDL_UnlockMutex(mPacketMutex);
-                    return false;
-                }
-                bestIdx = 0;
-            }
-
-            // Drop everything older than the best frame so the queue stays
-            // ordered for the next call.
-            for (size_t i = 0; i < bestIdx; ++i) {
-                ReleaseReadyFrame(mReadyFrameQueue.front());
-                mReadyFrameQueue.pop_front();
-            }
-        }
-
-        if (mReadyFrameQueue.front().epoch == currentEpoch) {
-            frame = std::move(mReadyFrameQueue.front());
-            mReadyFrameQueue.pop_front();
-            SDL_UnlockMutex(mPacketMutex);
-            return true;
-        }
-    }
-
-    SDL_UnlockMutex(mPacketMutex);
-    return false;
-}
-
-size_t VideoDecoder::ReadyFrameBytes() const {
-    size_t bytes = 0;
-    for (const DecodedVideoFrame& frame : mReadyFrameQueue) {
-        bytes += frame.size;
-    }
-    return bytes;
-}
-
-bool VideoDecoder::HasReadyFrameRoom() const {
-    return mReadyFrameQueue.size() < kMaxReadyFrames && ReadyFrameBytes() < kMaxReadyBytes;
-}
-
-uint8_t* VideoDecoder::AcquireFrameBuffer(size_t size) {
+uint8_t* VideoDecoder::AcquireBuffer(size_t size) {
     if (size == 0) {
         return nullptr;
     }
 
-    for (size_t i = 0; i < mFrameBufferPool.size(); i++) {
-        if (mFrameBufferPool[i].size == size) {
-            FrameBuffer buffer = mFrameBufferPool[i];
-            mFrameBufferPool.erase(mFrameBufferPool.begin() + i);
-            mFrameBuffersInUse.push_back(buffer);
-            return buffer.data;
+    SDL_LockMutex(mQueueMutex);
+    uint8_t* data = nullptr;
+    for (size_t i = 0; i < mFreeBuffers.size(); i++) {
+        if (mFreeBuffers[i].size == size) {
+            data = mFreeBuffers[i].data;
+            mFreeBuffers.erase(mFreeBuffers.begin() + i);
+            break;
         }
     }
-
-    for (FrameBuffer& buffer : mFrameBufferPool) {
-        av_free(buffer.data);
+    if (!data && mBufferBytes + size <= kMaxBufferBytes) {
+        data = (uint8_t*) av_malloc(size);
+        if (data) {
+            mBufferBytes += size;
+        }
     }
-    mFrameBufferPool.clear();
-
-    if (mFrameBuffersInUse.size() >= kMaxReadyFrames + 2) {
-        return nullptr;
-    }
-    uint8_t* data = (uint8_t*)av_malloc(size);
-    if (data) {
-        mFrameBuffersInUse.push_back({ data, size });
-    }
+    SDL_UnlockMutex(mQueueMutex);
     return data;
 }
 
-void VideoDecoder::RecycleFrameBuffer(uint8_t* pixels) {
-    if (!pixels) {
+void VideoDecoder::ReleaseBuffer(uint8_t* data, size_t size) {
+    if (!data) {
         return;
     }
-    for (size_t i = 0; i < mFrameBuffersInUse.size(); i++) {
-        if (mFrameBuffersInUse[i].data == pixels) {
-            mFrameBufferPool.push_back(mFrameBuffersInUse[i]);
-            mFrameBuffersInUse.erase(mFrameBuffersInUse.begin() + i);
-            return;
+    SDL_LockMutex(mQueueMutex);
+    mFreeBuffers.push_back({data, size});
+    SDL_UnlockMutex(mQueueMutex);
+}
+
+bool VideoDecoder::PopPacket(std::deque<QueuedPacket>& queue, QueuedPacket& out, bool isVideo) {
+    SDL_LockMutex(mQueueMutex);
+    while (SDL_AtomicGet(&mRunning) && !mSeekRequest && queue.empty() &&
+           !SDL_AtomicGet(&mDemuxEof)) {
+        SDL_CondWaitTimeout(mQueueCond, mQueueMutex, kQueueWaitMs);
+    }
+    bool have = false;
+    if (!queue.empty()) {
+        out = queue.front();
+        queue.pop_front();
+        if (isVideo && out.packet && mVideoQueuedBytes >= (size_t) out.packet->size) {
+            mVideoQueuedBytes -= (size_t) out.packet->size;
+        } else if (isVideo) {
+            mVideoQueuedBytes = 0;
         }
+        have = true;
     }
-    av_free(pixels);
+    SDL_UnlockMutex(mQueueMutex);
+    return have;
 }
 
-void VideoDecoder::FreeFrameBuffers() {
-    for (FrameBuffer& buffer : mFrameBufferPool) {
-        av_free(buffer.data);
-    }
-    for (FrameBuffer& buffer : mFrameBuffersInUse) {
-        av_free(buffer.data);
-    }
-    mFrameBufferPool.clear();
-    mFrameBuffersInUse.clear();
-}
-
-void VideoDecoder::HoldForGpu(AVBufferRef* hold) {
-    if (!hold) {
-        return;
-    }
-    if (mGpuHeldFrames[mGpuHeldIndex]) {
-        av_buffer_unref(&mGpuHeldFrames[mGpuHeldIndex]);
-    }
-    mGpuHeldFrames[mGpuHeldIndex] = hold;
-    mGpuHeldIndex = (mGpuHeldIndex + 1) % kGpuHeldFrames;
-}
-
-void VideoDecoder::ReleaseGpuFrames() {
-    for (size_t i = 0; i < kGpuHeldFrames; i++) {
-        if (mGpuHeldFrames[i]) {
-            av_buffer_unref(&mGpuHeldFrames[i]);
-        }
-    }
-    mGpuHeldIndex = 0;
-}
-
-bool VideoDecoder::QueueReadyFrame(DecodedVideoFrame&& frame) {
-    SDL_LockMutex(mPacketMutex);
-
-    if (frame.epoch != SDL_AtomicGet(&mDecodeEpoch) || (!frame.pixels && !frame.hold)) {
-        static int rejected = 0;
-        if (rejected < 4) {
-            rejected++;
-            WHBLogPrintf("[DIAG] QueueReadyFrame rejected: epoch %d vs %d, pixels %p, hold %p, y %p",
-                         frame.epoch, SDL_AtomicGet(&mDecodeEpoch),
-                         (void*) frame.pixels, (void*) frame.hold, (void*) frame.y);
-        }
-        if (frame.pixels) {
-            RecycleFrameBuffer(frame.pixels);
-        }
-        av_buffer_unref(&frame.hold);
-        SDL_UnlockMutex(mPacketMutex);
-        return false;
-    }
-
-    if (mReadyFrameQueue.size() >= kMaxReadyFrames || !HasReadyFrameRoom()) {
-        if (frame.pixels) {
-            RecycleFrameBuffer(frame.pixels);
-        }
-        av_buffer_unref(&frame.hold);
-        frame.pixels = nullptr;
-        frame.hold = nullptr;
-        SDL_UnlockMutex(mPacketMutex);
-        SDL_Delay(kReadyQueueBackpressureDelayMs);
-        return false;
-    }
-
-    mReadyFrameQueue.push_back(std::move(frame));
-    SDL_UnlockMutex(mPacketMutex);
-    return true;
-}
-
-void VideoDecoder::ClearReadyFrames() {
-    SDL_LockMutex(mPacketMutex);
-    for (DecodedVideoFrame& frame : mReadyFrameQueue) {
-        ReleaseReadyFrame(frame);
-    }
-    mReadyFrameQueue.clear();
-    SDL_UnlockMutex(mPacketMutex);
-}
-
-void VideoDecoder::ReleaseReadyFrame(DecodedVideoFrame& frame) {
-    if (frame.pixels) {
-        RecycleFrameBuffer(frame.pixels);
-        frame.pixels = nullptr;
-    }
-    av_buffer_unref(&frame.hold);
-    frame.size = 0;
-}
-
-int VideoDecoder::FrameWorkerThreadFunc(void* data) {
-    VideoDecoder* decoder = static_cast<VideoDecoder*>(data);
-    decoder->FrameWorkerLoop();
+int VideoDecoder::DemuxThreadFunc(void* data) {
+    static_cast<VideoDecoder*>(data)->DemuxLoop();
     return 0;
 }
 
-void VideoDecoder::FrameWorkerLoop() {
-    WHBLogPrintf("[FRAME] Thread started");
+void VideoDecoder::DemuxLoop() {
+    SetThreadPriority(18);
 
-    int workerEpoch = SDL_AtomicGet(&mDecodeEpoch);
+    AVPacket* packet = av_packet_alloc();
+    if (!packet) {
+        return;
+    }
 
-    while (SDL_AtomicGet(&mFrameWorkerRunning)) {
-        if (!SDL_AtomicGet(&mPlaybackArmed)) {
-            SDL_Delay(kFrameWorkerIdleDelayMs);
+    while (SDL_AtomicGet(&mRunning)) {
+        bool seeking;
+        size_t videoQueued, audioQueued, videoBytes;
+
+        SDL_LockMutex(mQueueMutex);
+        seeking = mSeekRequest;
+        videoQueued = mVideoPackets.size();
+        audioQueued = mAudioPackets.size();
+        videoBytes = mVideoQueuedBytes;
+        SDL_UnlockMutex(mQueueMutex);
+
+        if (seeking) {
+            PerformSeek();
             continue;
         }
 
-        int currentEpoch = SDL_AtomicGet(&mDecodeEpoch);
-        if (currentEpoch != workerEpoch) {
-            workerEpoch = currentEpoch;
-            SDL_LockMutex(mVideoDecodeMutex);
-            if (mVideoCodecCtx) {
-                avcodec_flush_buffers(mVideoCodecCtx);
-            }
-            SDL_UnlockMutex(mVideoDecodeMutex);
-            ClearReadyFrames();
-        }
-
-        AVPacket* pkt = nullptr;
-        bool readerReachedEOF = false;
-
-        SDL_LockMutex(mPacketMutex);
-        if (!mVideoPacketQueue.empty()) {
-            pkt = mVideoPacketQueue.front();
-            mVideoPacketQueue.pop_front();
-            if (pkt->stream_index != mVideoStreamIndex) {
-                av_packet_free(&pkt);
-                SDL_UnlockMutex(mPacketMutex);
-                continue;
-            }
-        } else {
-            readerReachedEOF = SDL_AtomicGet(&mReaderReachedEOF) != 0;
-        }
-        SDL_UnlockMutex(mPacketMutex);
-
-        if (!pkt) {
-            SDL_Delay(readerReachedEOF ? kReaderIdleDelayMs : kFrameWorkerIdleDelayMs);
+        if (SDL_AtomicGet(&mDemuxEof)) {
+            SDL_Delay(20);
             continue;
         }
 
-        if (mAudioStreamIndex >= 0) {
-            while (SDL_AtomicGet(&mFrameWorkerRunning) &&
-                   workerEpoch == SDL_AtomicGet(&mDecodeEpoch)) {
-                double readyPts;
-                SDL_LockMutex(mPacketMutex);
-                readyPts = mReadyFrameQueue.empty()
-                               ? -1.0
-                               : mReadyFrameQueue.back().pts;
-                SDL_UnlockMutex(mPacketMutex);
+        bool videoRoom = mVideoStreamIndex < 0 ||
+                         (videoQueued < (size_t) kVideoQueuePackets && videoBytes < kVideoQueueBytes);
+        bool audioLow = mAudioStreamIndex >= 0 && audioQueued < (size_t) kAudioLowWaterPackets;
+        if (!videoRoom && !audioLow) {
+            SDL_LockMutex(mQueueMutex);
+            while (SDL_AtomicGet(&mRunning) && !mSeekRequest && !HasVideoRoomLocked() &&
+                   !(mAudioStreamIndex >= 0 && mAudioPackets.size() < (size_t) kAudioLowWaterPackets)) {
+                SDL_CondWaitTimeout(mQueueCond, mQueueMutex, kQueueWaitMs);
+            }
+            SDL_UnlockMutex(mQueueMutex);
+            continue;
+        }
 
-                if (readyPts < 0.0) {
+        int ret = av_read_frame(mFormatCtx, packet);
+
+        if (ret < 0) {
+            if (ret == AVERROR_EOF) {
+                SDL_AtomicSet(&mDemuxEof, 1);
+                SDL_LockMutex(mQueueMutex);
+                SDL_CondBroadcast(mQueueCond);
+                SDL_UnlockMutex(mQueueMutex);
+                WHBLogPrintf("[DEMUX] end of file at %.2f s", mCurrentTime);
+            } else {
+                char errbuf[128];
+                av_strerror(ret, errbuf, sizeof(errbuf));
+                WHBLogPrintf("[DEMUX] read failed: %s", errbuf);
+                SDL_Delay(20);
+            }
+            continue;
+        }
+
+        int epoch = SDL_AtomicGet(&mEpoch);
+
+        SDL_LockMutex(mQueueMutex);
+        bool stale = epoch != SDL_AtomicGet(&mEpoch) || mSeekRequest;
+        if (!stale && packet->stream_index == mVideoStreamIndex) {
+            bool room = mVideoPackets.size() < (size_t) kVideoQueuePackets &&
+                        mVideoQueuedBytes < kVideoQueueBytes;
+            bool hardRoom = mVideoQueuedBytes < kVideoQueueHardBytes;
+
+            if (hardRoom && (room || audioLow)) {
+                AVPacket* queued = av_packet_alloc();
+                if (queued) {
+                    av_packet_move_ref(queued, packet);
+                    mVideoQueuedBytes += (size_t) queued->size;
+                    mVideoPackets.push_back({queued, epoch, SDL_AtomicGet(&mVideoCut)});
+                }
+            } else if (packet->flags & AV_PKT_FLAG_KEY) {
+                ClearVideoPacketsLocked();
+                SDL_AtomicAdd(&mVideoCut, 1);
+                double at = packet->pts == AV_NOPTS_VALUE
+                                ? 0.0
+                                : packet->pts * av_q2d(mFormatCtx->streams[mVideoStreamIndex]->time_base);
+                WHBLogPrintf("[DEMUX] too far behind at %.2f s, cutting the picture here", at);
+                AVPacket* queued = av_packet_alloc();
+                if (queued) {
+                    av_packet_move_ref(queued, packet);
+                    mVideoQueuedBytes += (size_t) queued->size;
+                    mVideoPackets.push_back({queued, epoch, SDL_AtomicGet(&mVideoCut)});
+                }
+            }
+        } else if (!stale && packet->stream_index == mAudioStreamIndex &&
+                   mAudioPackets.size() < (size_t) kAudioQueuePackets) {
+            AVPacket* queued = av_packet_alloc();
+            if (queued) {
+                av_packet_move_ref(queued, packet);
+                mAudioPackets.push_back({queued, epoch});
+            }
+        }
+        SDL_CondBroadcast(mQueueCond);
+        SDL_UnlockMutex(mQueueMutex);
+
+        av_packet_unref(packet);
+    }
+
+    av_packet_free(&packet);
+}
+
+void VideoDecoder::PerformSeek() {
+    double target;
+    SDL_LockMutex(mQueueMutex);
+    target = mSeekTarget;
+    mSeekRequest = false;
+    FreeQueuedPackets();
+    SDL_UnlockMutex(mQueueMutex);
+
+    if (mFormatCtx->pb) {
+        mFormatCtx->pb->error = 0;
+    }
+
+    int64_t timestamp = (int64_t) (target * AV_TIME_BASE);
+    if (mFormatCtx->start_time != AV_NOPTS_VALUE) {
+        timestamp += mFormatCtx->start_time;
+    }
+
+    int ret = avformat_seek_file(mFormatCtx, -1, INT64_MIN, timestamp, timestamp, 0);
+    if (ret < 0) {
+        ret = avformat_seek_file(mFormatCtx, -1, INT64_MIN, timestamp, INT64_MAX, AVSEEK_FLAG_BACKWARD);
+    }
+    if (ret < 0) {
+        char errbuf[128];
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        WHBLogPrintf("[DEMUX] seek to %.2f s failed: %s", target, errbuf);
+    }
+
+    SDL_AtomicSet(&mDemuxEof, 0);
+
+    SDL_LockMutex(mQueueMutex);
+    SDL_CondBroadcast(mQueueCond);
+    SDL_UnlockMutex(mQueueMutex);
+}
+
+int VideoDecoder::VideoThreadFunc(void* data) {
+    static_cast<VideoDecoder*>(data)->VideoLoop();
+    return 0;
+}
+
+double VideoDecoder::FrameTime(const AVFrame* frame) const {
+    int64_t ts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+    if (ts != AV_NOPTS_VALUE && mVideoStreamIndex >= 0) {
+        return ts * av_q2d(mFormatCtx->streams[mVideoStreamIndex]->time_base);
+    }
+    double rate = GetFrameRate();
+    return mCurrentTime + (rate > 0.0 ? 1.0 / rate : 1.0 / 30.0);
+}
+
+double VideoDecoder::DueIn(int64_t pts) const {
+    double start = mFormatCtx && mFormatCtx->start_time != AV_NOPTS_VALUE
+                       ? mFormatCtx->start_time / (double) AV_TIME_BASE
+                       : 0.0;
+    return pts * av_q2d(mFormatCtx->streams[mVideoStreamIndex]->time_base) - start - mClockNow;
+}
+
+bool VideoDecoder::NextKeyframe(int epoch, int64_t& pts, bool& idr) {
+    SDL_LockMutex(mQueueMutex);
+    bool found = false;
+    for (const QueuedPacket& qp : mVideoPackets) {
+        if (qp.epoch != epoch) {
+            break;
+        }
+        if (qp.packet && (qp.packet->flags & AV_PKT_FLAG_KEY)) {
+            pts = qp.packet->pts;
+            found = pts != AV_NOPTS_VALUE;
+            if (found) {
+                idr = IdrPicture(qp.packet, mLengthSize);
+            }
+            break;
+        }
+    }
+    SDL_UnlockMutex(mQueueMutex);
+    return found;
+}
+
+bool VideoDecoder::TooLate(double pts) {
+    if (!mClockRunning) {
+        mDroppedInRow = 0;
+        return false;
+    }
+
+    double lag = mClockNow - pts;
+    double now = NowSeconds();
+
+    if (!IsHardwareDecoding()) {
+        if (lag > 0.3 && mVideoCodecCtx->skip_frame < AVDISCARD_NONREF) {
+            mVideoCodecCtx->skip_frame = AVDISCARD_NONREF;
+            mCatchUpUntil = now + 5.0;
+            WHBLogPrintf("[SYNC] video %.2f s behind: skipping pictures to catch up", lag);
+        } else if (lag < -0.05 && now > mCatchUpUntil && mVideoCodecCtx->skip_frame > mBaseSkipFrame) {
+            mVideoCodecCtx->skip_frame = mBaseSkipFrame;
+            WHBLogPrintf("[SYNC] video caught up");
+        }
+    }
+
+    if (lag > (mTailsOn ? kLateTailMs : kLateMs) / 1000.0 && mDroppedInRow < 3) {
+        mDroppedInRow++;
+        SDL_AtomicAdd(&mFramesDropped, 1);
+        mStatDropped++;
+        return true;
+    }
+
+    mDroppedInRow = 0;
+    return false;
+}
+
+bool VideoDecoder::WaitForReadyRoom(int epoch) {
+    SDL_LockMutex(mQueueMutex);
+    while (SDL_AtomicGet(&mRunning) && epoch == SDL_AtomicGet(&mEpoch) && !HasReadyRoomLocked()) {
+        SDL_CondWaitTimeout(mQueueCond, mQueueMutex, kQueueWaitMs);
+    }
+    bool ok = SDL_AtomicGet(&mRunning) && epoch == SDL_AtomicGet(&mEpoch);
+    SDL_UnlockMutex(mQueueMutex);
+    return ok;
+}
+
+bool VideoDecoder::QueuePicture(AVFrame* frame, double pts, int epoch) {
+    mFullRange709 = frame->color_range == AVCOL_RANGE_JPEG &&
+                    (frame->colorspace == AVCOL_SPC_BT709 ||
+                     (frame->colorspace == AVCOL_SPC_UNSPECIFIED && mHeight >= 700));
+
+    if (mOutputFormat == OutputFormat::Nv12 && frame->format != AV_PIX_FMT_NV12) {
+        WHBLogPrintf("VideoDecoder: %s pictures cannot go to the NV12 texture, switching to RGBA",
+                     av_get_pix_fmt_name((AVPixelFormat) frame->format));
+        mOutputFormat = OutputFormat::Rgba32;
+    }
+
+    if (mOutputFormat == OutputFormat::Nv12 && frame->format == AV_PIX_FMT_NV12) {
+        AVFrame* keep = AcquireFrame();
+        if (!keep) {
+            return false;
+        }
+        av_frame_move_ref(keep, frame);
+
+        SDL_LockMutex(mQueueMutex);
+        mReady.push_back({keep, nullptr, 0, keep->linesize[0], pts, epoch});
+        SDL_CondBroadcast(mQueueCond);
+        SDL_UnlockMutex(mQueueMutex);
+        return true;
+    }
+
+    if (!mSwsCtx) {
+        return false;
+    }
+
+    size_t size = (size_t) mWidth * (size_t) mHeight * 4;
+    uint8_t* target = AcquireBuffer(size);
+    if (!target) {
+        return false;
+    }
+
+    Uint64 scaleStart = SDL_GetPerformanceCounter();
+    bool converted;
+
+    if (frame->format == AV_PIX_FMT_NV12 && frame->width == mSwsWidth &&
+        frame->height == mSwsHeight) {
+        int range = frame->color_range != AVCOL_RANGE_UNSPECIFIED
+                        ? frame->color_range
+                        : mVideoCodecCtx->color_range;
+        ConvertNv12ToRgba(frame, target, mSwsWidth * 4, range == AVCOL_RANGE_JPEG);
+        converted = true;
+    } else {
+        uint8_t* dstData[4] = {target, nullptr, nullptr, nullptr};
+        int dstLinesize[4] = {mWidth * 4, 0, 0, 0};
+        converted = sws_scale(mSwsCtx, (const uint8_t* const*) frame->data, frame->linesize,
+                              0, frame->height, dstData, dstLinesize) > 0;
+    }
+    mStatScaleUs += (SDL_GetPerformanceCounter() - scaleStart) * 1000000ULL / SDL_GetPerformanceFrequency();
+
+    if (!converted) {
+        ReleaseBuffer(target, size);
+        return false;
+    }
+
+    SDL_LockMutex(mQueueMutex);
+    mReady.push_back({nullptr, target, size, mSwsWidth * 4, pts, epoch});
+    mReadyBytes += size;
+    SDL_CondBroadcast(mQueueCond);
+    SDL_UnlockMutex(mQueueMutex);
+    return true;
+}
+
+void VideoDecoder::VideoLoop() {
+    SetThreadPriority(16);
+
+    AVFrame* frame = av_frame_alloc();
+    if (!frame) {
+        return;
+    }
+
+    int epoch = SDL_AtomicGet(&mEpoch);
+    int cut = SDL_AtomicGet(&mVideoCut);
+    bool drained = false;
+
+    mFps = GetFrameRate();
+    if (mVideoStreamIndex >= 0) {
+        AVCodecParameters* par = mFormatCtx->streams[mVideoStreamIndex]->codecpar;
+        mLengthSize = par->extradata_size >= 7 && par->extradata[0] == 1
+                          ? (par->extradata[4] & 3) + 1
+                          : 0;
+    }
+    mThin = IsHardwareDecoding();
+    mTailsOn = mThin && mFps > 31.0 && mHeight > 720;
+    mLead = mFps > 0.0 ? (MaxReadyFrames() - 1) / mFps : 0.0;
+
+    constexpr double kBusy = 0.9;
+    double decodeTook = 0.0;
+    bool timed = false;
+    bool tailSkip = false;
+    int tail = 0;
+    int nextKey = 0;
+    int64_t nextKeyPts = AV_NOPTS_VALUE;
+    int64_t lastKey = AV_NOPTS_VALUE;
+    double gop = 0.0;
+    double freeze = 0.0;
+    int gops = 0;
+    int idrKeys = 0;
+    bool idrRare = false;
+
+    while (SDL_AtomicGet(&mRunning)) {
+        if (timed && decodeTook > 0.0) {
+            mCost = mCost > 0.0 ? 0.95 * mCost + 0.05 * decodeTook : decodeTook;
+            mCostSlow += (decodeTook - mCostSlow) / std::min(++mCostCount, 200);
+        }
+        decodeTook = 0.0;
+        timed = false;
+
+        if (!SDL_AtomicGet(&mArmed)) {
+            SDL_Delay(kIdleDelayMs);
+            continue;
+        }
+
+        int current = SDL_AtomicGet(&mEpoch);
+        if (current != epoch) {
+            epoch = current;
+            cut = SDL_AtomicGet(&mVideoCut);
+            avcodec_flush_buffers(mVideoCodecCtx);
+            mVideoCodecCtx->skip_frame = mBaseSkipFrame;
+            SDL_AtomicSet(&mVideoEof, 0);
+            drained = false;
+            tailSkip = false;
+            tail = 0;
+            nextKey = 0;
+            gops = 0;
+            lastKey = AV_NOPTS_VALUE;
+            mKeyframeSeen = false;
+            mDroppedInRow = 0;
+            mCost = 0.0;
+            mCredit = 0.0;
+            mCostSlow = 0.0;
+            mCostCount = 0;
+        }
+
+        int currentCut = SDL_AtomicGet(&mVideoCut);
+        if (currentCut != cut) {
+            cut = currentCut;
+            avcodec_flush_buffers(mVideoCodecCtx);
+            mVideoCodecCtx->skip_frame = mBaseSkipFrame;
+        }
+
+        if (drained && SDL_AtomicGet(&mVideoEof)) {
+            SDL_Delay(kIdleDelayMs);
+            continue;
+        }
+
+        QueuedPacket qp;
+        bool havePacket = PopPacket(mVideoPackets, qp, true);
+
+        if (havePacket && (qp.epoch != epoch || qp.cut != cut)) {
+            av_packet_free(&qp.packet);
+            havePacket = false;
+            continue;
+        }
+
+        if (havePacket) {
+            mVideoPacketsDecoded++;
+
+            if (IsHardwareDecoding() && mVideoPicturesDecoded == 0 &&
+                mVideoPacketsDecoded >= kHardwareWatchdogPackets) {
+                WHBLogPrintf("[FRAME] no pictures after %d packets, switching decoder", mVideoPacketsDecoded);
+                av_packet_free(&qp.packet);
+                if (!ReopenVideoDecoder()) {
                     break;
                 }
-                double ahead = readyPts - mAudioTime;
-                if (ahead <= kDecodeAheadSeconds) {
-                    break;
-                }
-                SDL_Delay(kFrameWorkerIdleDelayMs);
-            }
-            if (workerEpoch != SDL_AtomicGet(&mDecodeEpoch)) {
+                epoch = SDL_AtomicGet(&mEpoch);
                 continue;
             }
-        }
 
-        SDL_LockMutex(mVideoDecodeMutex);
-
-        mStatLastDecodeStart = SDL_GetPerformanceCounter();
-        mVideoPacketsDecoded++;
-        if (IsHardwareDecoding() && mVideoPicturesDecoded == 0 &&
-            mVideoPacketsDecoded >= kHardwareWatchdogPackets) {
-            WHBLogPrintf("[FRAME] No pictures from the hardware decoder after %d packets, switching decoder",
-                         mVideoPacketsDecoded);
-            bool reopened = ReopenVideoDecoder();
-            workerEpoch = SDL_AtomicGet(&mDecodeEpoch);
-            av_packet_free(&pkt);
-            SDL_UnlockMutex(mVideoDecodeMutex);
-            ClearReadyFrames();
-            if (!reopened) {
-                SDL_AtomicSet(&mFrameWorkerRunning, 0);
+            const double tb = av_q2d(mFormatCtx->streams[mVideoStreamIndex]->time_base);
+            const bool key = (qp.packet->flags & AV_PKT_FLAG_KEY) != 0;
+            const bool hasPts = qp.packet->pts != AV_NOPTS_VALUE;
+            if (key) {
+                mKeyframeSeen = true;
             }
+
+            const double need = mCost > 0.0 ? (1.0 - std::max(mUnrefShare, 0.0)) * mFps * mCost : 0.0;
+
+            if (key && mTailsOn) {
+                nextKey = 0;
+                const bool idr = IdrPicture(qp.packet, mLengthSize);
+                if (idr) {
+                    idrKeys++;
+                }
+                if (hasPts && lastKey != AV_NOPTS_VALUE && qp.packet->pts > lastKey &&
+                    (qp.packet->pts - lastKey) * tb > 10.0) {
+                    idrRare = true;
+                }
+                if (idr && hasPts) {
+                    if (lastKey != AV_NOPTS_VALUE && qp.packet->pts > lastKey && mClockRunning) {
+                        const double g = (qp.packet->pts - lastKey) * tb;
+                        const double f = mFps > 0.0 ? tail / mFps : 0.0;
+                        gop = gop > 0.0 ? 0.7 * gop + 0.3 * g : g;
+                        if (++gops > 2) {
+                            freeze = gops == 3 ? f : 0.7 * freeze + 0.3 * f;
+                        }
+                    }
+                    lastKey = qp.packet->pts;
+                }
+                tailSkip = false;
+                tail = 0;
+            } else if (!key && !tailSkip && mTailsOn && !idrRare && need > 0.9 && mClockRunning &&
+                       hasPts && DueIn(qp.packet->pts) < mLead) {
+                if (!nextKey) {
+                    bool idr = false;
+                    if (NextKeyframe(epoch, nextKeyPts, idr)) {
+                        nextKey = idr ? 1 : 2;
+                    }
+                }
+                if (nextKey == 1 && DueIn(nextKeyPts) < mLead) {
+                    tailSkip = true;
+                }
+            }
+
+            if (tailSkip) {
+                tail++;
+                mStatDropped++;
+                av_packet_free(&qp.packet);
+                continue;
+            }
+
+            const bool unref = mThin && UnreferencedPicture(qp.packet, mLengthSize);
+            if (mThin) {
+                double u = unref ? 1.0 : 0.0;
+                mUnrefShare = mUnrefShare < 0.0 ? u : 0.98 * mUnrefShare + 0.02 * u;
+                mUnrefSlow += (u - mUnrefSlow) / std::min(++mUnrefCount, 200);
+                mThinPackets++;
+            }
+
+            if (mThin && mCost > 0.0 && mFps > 0.0) {
+                const double keep = std::min(1.0, kBusy / (mFps * mCost));
+                mCredit += keep;
+                if (mCredit < 1.0 && unref) {
+                    mStatDropped++;
+                    av_packet_free(&qp.packet);
+                    continue;
+                }
+                mCredit = std::max(mCredit - 1.0, -1.0);
+            }
+
+            timed = mThin && !(unref && mVideoCodecCtx->skip_frame >= AVDISCARD_NONREF);
+            Uint64 decodeStart = SDL_GetPerformanceCounter();
+            int sent = avcodec_send_packet(mVideoCodecCtx, qp.packet);
+            double took = (double) (SDL_GetPerformanceCounter() - decodeStart) /
+                          (double) SDL_GetPerformanceFrequency();
+            decodeTook += took;
+            mStatDecodeUs += (Uint64) (took * 1e6);
+            av_packet_free(&qp.packet);
+            if (sent < 0 && sent != AVERROR(EAGAIN)) {
+                continue;
+            }
+        } else if (SDL_AtomicGet(&mDemuxEof) && !drained) {
+            avcodec_send_packet(mVideoCodecCtx, nullptr);
+            drained = true;
+        } else if (!drained) {
             continue;
         }
 
-        int sendResult = avcodec_send_packet(mVideoCodecCtx, pkt);
-        av_packet_free(&pkt);
-        if (sendResult < 0) {
-            SDL_UnlockMutex(mVideoDecodeMutex);
-            continue;
-        }
-
-        while (SDL_AtomicGet(&mFrameWorkerRunning) && workerEpoch == SDL_AtomicGet(&mDecodeEpoch)) {
-            int receiveResult = avcodec_receive_frame(mVideoCodecCtx, mFrame);
-            if (receiveResult == AVERROR(EAGAIN) || receiveResult == AVERROR_EOF) {
+        for (;;) {
+            if (!SDL_AtomicGet(&mRunning) || epoch != SDL_AtomicGet(&mEpoch)) {
                 break;
             }
-            if (receiveResult < 0) {
-                WHBLogPrintf("[FRAME] avcodec_receive_frame returned %d", receiveResult);
+
+            Uint64 decodeStart = SDL_GetPerformanceCounter();
+            int received = avcodec_receive_frame(mVideoCodecCtx, frame);
+            double took = (double) (SDL_GetPerformanceCounter() - decodeStart) /
+                          (double) SDL_GetPerformanceFrequency();
+            decodeTook += took;
+            mStatDecodeUs += (Uint64) (took * 1e6);
+
+            if (received == AVERROR_EOF) {
+                if (epoch == SDL_AtomicGet(&mEpoch)) {
+                    SDL_AtomicSet(&mVideoEof, 1);
+                }
+                break;
+            }
+            if (received < 0) {
+                if (received != AVERROR(EAGAIN)) {
+                    mStatErrors++;
+                }
                 break;
             }
 
             mVideoPicturesDecoded++;
 
-            mStatDecodeUs += (SDL_GetPerformanceCounter() - mStatLastDecodeStart) * 1000000ULL / SDL_GetPerformanceFrequency();
-
-            if (!SyncSwsContext(mFrame->width, mFrame->height)) {
-                av_frame_unref(mFrame);
+            if (!SyncSwsContext(frame->width, frame->height)) {
+                av_frame_unref(frame);
                 break;
             }
 
-            double pts = mCurrentTime;
-            if (mFrame->pts != AV_NOPTS_VALUE) {
-                pts = mFrame->pts * av_q2d(mFormatCtx->streams[mVideoStreamIndex]->time_base);
-            } else {
-                double frameRate = GetFrameRate();
-                if (frameRate > 0) {
-                    pts += 1.0 / frameRate;
-                }
+            double pts = FrameTime(frame);
+            double target;
+            SDL_LockMutex(mQueueMutex);
+            target = mSeekTarget;
+            SDL_UnlockMutex(mQueueMutex);
+            if (pts < target - 0.02) {
+                av_frame_unref(frame);
+                continue;
             }
 
-            if (mUseNV12 && mFrame->buf[0] && mFrame->data[0] && mFrame->data[1]) {
-                DecodedVideoFrame readyFrame;
-                readyFrame.pixels = nullptr;
-                readyFrame.size = 0;
-                readyFrame.pitch = mFrame->linesize[0];
-                readyFrame.y = mFrame->data[0];
-                readyFrame.uv = mFrame->data[1];
-                readyFrame.hold = av_buffer_ref(mFrame->buf[0]);
-                readyFrame.pts = pts;
-                readyFrame.epoch = workerEpoch;
-
-                while (SDL_AtomicGet(&mFrameWorkerRunning) &&
-                       workerEpoch == SDL_AtomicGet(&mDecodeEpoch)) {
-                    bool slotFree;
-                    SDL_LockMutex(mPacketMutex);
-                    slotFree = HasReadyFrameRoom();
-                    SDL_UnlockMutex(mPacketMutex);
-                    if (slotFree) {
-                        break;
-                    }
-                    mStatWaitUs += (SDL_GetPerformanceCounter() - mStatLastDecodeStart) * 1000000ULL / SDL_GetPerformanceFrequency();
-                    SDL_UnlockMutex(mVideoDecodeMutex);
-                    SDL_Delay(kReadyQueueBackpressureDelayMs);
-                    SDL_LockMutex(mVideoDecodeMutex);
-                    mStatLastDecodeStart = SDL_GetPerformanceCounter();
-                }
-                if (workerEpoch == SDL_AtomicGet(&mDecodeEpoch)) {
-                    QueueReadyFrame(std::move(readyFrame));
-                } else {
-                    av_buffer_unref(&readyFrame.hold);
-                }
-            } else if (mSwsCtx) {
-                Uint64 scaleStart = SDL_GetPerformanceCounter();
-                uint8_t* target[4] = { nullptr };
-                int targetLinesize[4] = { 0 };
-                size_t numBytes = (size_t)av_image_get_buffer_size(
-                    AV_PIX_FMT_RGBA, mWidth, mHeight, 1);
-
-                SDL_LockMutex(mPacketMutex);
-                uint8_t* targetBuffer = AcquireFrameBuffer(numBytes);
-                SDL_UnlockMutex(mPacketMutex);
-
-                if (targetBuffer) {
-                    av_image_fill_arrays(target, targetLinesize, targetBuffer,
-                                        AV_PIX_FMT_RGBA, mWidth, mHeight, 1);
-
-                    int scaled = sws_scale(mSwsCtx,
-                                          (const uint8_t* const*)mFrame->data,
-                                          mFrame->linesize,
-                                          0, mFrame->height,
-                                          target, targetLinesize);
-
-                    mStatScaleUs += (SDL_GetPerformanceCounter() - scaleStart) * 1000000ULL / SDL_GetPerformanceFrequency();
-
-                    if (scaled > 0) {
-                        DecodedVideoFrame readyFrame;
-                        readyFrame.pixels = targetBuffer;
-                        readyFrame.size = numBytes;
-                        readyFrame.pitch = targetLinesize[0];
-                        readyFrame.y = nullptr;
-                        readyFrame.uv = nullptr;
-                        readyFrame.hold = nullptr;
-                        readyFrame.pts = pts;
-                        readyFrame.epoch = workerEpoch;
-
-                        while (SDL_AtomicGet(&mFrameWorkerRunning) &&
-                               workerEpoch == SDL_AtomicGet(&mDecodeEpoch)) {
-                            bool slotFree;
-                            SDL_LockMutex(mPacketMutex);
-                            slotFree = HasReadyFrameRoom();
-                            SDL_UnlockMutex(mPacketMutex);
-                            if (slotFree) {
-                                break;
-                            }
-                            mStatWaitUs += (SDL_GetPerformanceCounter() - mStatLastDecodeStart) * 1000000ULL / SDL_GetPerformanceFrequency();
-                            SDL_UnlockMutex(mVideoDecodeMutex);
-                            SDL_Delay(kReadyQueueBackpressureDelayMs);
-                            SDL_LockMutex(mVideoDecodeMutex);
-                            mStatLastDecodeStart = SDL_GetPerformanceCounter();
-                        }
-                        if (workerEpoch == SDL_AtomicGet(&mDecodeEpoch)) {
-                            QueueReadyFrame(std::move(readyFrame));
-                        } else {
-                            SDL_LockMutex(mPacketMutex);
-                            RecycleFrameBuffer(readyFrame.pixels);
-                            SDL_UnlockMutex(mPacketMutex);
-                        }
-                    } else {
-                        SDL_LockMutex(mPacketMutex);
-                        RecycleFrameBuffer(targetBuffer);
-                        SDL_UnlockMutex(mPacketMutex);
-                    }
-                } else {
-                    mStatScaleUs += (SDL_GetPerformanceCounter() - scaleStart) * 1000000ULL / SDL_GetPerformanceFrequency();
-                }
+            if (TooLate(pts)) {
+                av_frame_unref(frame);
+                continue;
             }
 
-            mStatFrames++;
-            av_frame_unref(mFrame);
+            if (!WaitForReadyRoom(epoch)) {
+                av_frame_unref(frame);
+                break;
+            }
+
+            if (QueuePicture(frame, pts, epoch)) {
+                mStatFrames++;
+            }
+            av_frame_unref(frame);
         }
-
-        SDL_UnlockMutex(mVideoDecodeMutex);
 
         ReportFrameWorkerStats(false);
     }
 
     ReportFrameWorkerStats(true);
-
-    WHBLogPrintf("[FRAME] Thread stopped");
+    av_frame_free(&frame);
+    WHBLogPrintf("[FRAME] thread stopped");
 }
 
 void VideoDecoder::ReportFrameWorkerStats(bool finalReport) {
     Uint64 now = SDL_GetPerformanceCounter();
-    Uint64 elapsed = now - mStatWindowStart;
-    if (!finalReport && elapsed < 2 * SDL_GetPerformanceFrequency()) {
-        return;
-    }
     if (mStatWindowStart == 0) {
         mStatWindowStart = now;
         return;
     }
-    if (mStatFrames == 0 && !finalReport) {
-        mStatWindowStart = now;
+    double elapsed = (double) (now - mStatWindowStart) / SDL_GetPerformanceFrequency();
+    if (!finalReport && elapsed < 2.0) {
         return;
     }
-
-    double seconds = (double)elapsed / SDL_GetPerformanceFrequency();
-    double decode = (double)mStatDecodeUs / 1000.0;
-    double scale = (double)mStatScaleUs / 1000.0;
-    double wait = (double)mStatWaitUs / 1000.0;
-    WHBLogPrintf("[FRAME] %d pictures in %.1f s (%.1f/s, budget %.1f ms): decode %.1f ms, colour %.1f ms, waiting %.1f ms [%s]",
-                 mStatFrames, seconds, mStatFrames / (seconds > 0.0 ? seconds : 1.0),
-                 1000.0 / GetFrameRate(), mStatFrames ? decode / mStatFrames : 0.0,
-                 mStatFrames ? scale / mStatFrames : 0.0, mStatFrames ? wait / mStatFrames : 0.0,
-                 DecodeModeName(mDecodeMode));
-    WHBLogPrintf("[FRAME] presented %d so far: texture %p, useNV12 %d, y %08x uv %08x pitch %d",
-                 mPresentedCount, mPresentedTexture, mPresentedUseNV12,
-                 (unsigned) mPresentedY, (unsigned) mPresentedUV, mPresentedPitch);
-
+    if (mStatFrames > 0 || finalReport) {
+        double decode = mStatFrames ? (double) mStatDecodeUs / 1000.0 / mStatFrames : 0.0;
+        double colour = mStatFrames ? (double) mStatScaleUs / 1000.0 / mStatFrames : 0.0;
+        SDL_LockMutex(mQueueMutex);
+        size_t ready = mReady.size();
+        size_t queued = mVideoPackets.size();
+        double front = ready > 0 ? mReady.front().pts : 0.0;
+        double back = ready > 0 ? mReady.back().pts : 0.0;
+        SDL_UnlockMutex(mQueueMutex);
+        WHBLogPrintf("[FRAME] %d pictures in %.1f s (%.1f/s, %.1f ms each: decode %.1f, colour %.1f) "
+                     "ready %d/%d (%.2f..%.2f s), %d packets waiting, %d errors, %d dropped [%s]",
+                     mStatFrames, elapsed, elapsed > 0.0 ? mStatFrames / elapsed : 0.0,
+                     mStatFrames ? 1000.0 * elapsed / mStatFrames : 0.0,
+                     decode, colour, (int) ready, MaxReadyFrames(), front, back, (int) queued,
+                     mStatErrors, mStatDropped, DecodeModeName(mDecodeMode));
+    }
     mStatWindowStart = now;
     mStatDecodeUs = 0;
     mStatScaleUs = 0;
-    mStatWaitUs = 0;
     mStatFrames = 0;
+    mStatErrors = 0;
+    mStatDropped = 0;
 }
 
 double VideoDecoder::GetFrameRate() const {
     if (!mFormatCtx || mVideoStreamIndex < 0) {
         return 30.0;
     }
-    
+
     AVStream* stream = mFormatCtx->streams[mVideoStreamIndex];
     AVRational frameRate = stream->avg_frame_rate;
-    
     if (frameRate.den > 0 && frameRate.num > 0) {
-        return (double)frameRate.num / (double)frameRate.den;
+        return (double) frameRate.num / (double) frameRate.den;
     }
-    
+
     frameRate = stream->r_frame_rate;
     if (frameRate.den > 0 && frameRate.num > 0) {
-        return (double)frameRate.num / (double)frameRate.den;
+        return (double) frameRate.num / (double) frameRate.den;
     }
-    
+
     return 30.0;
 }
 
-void AudioCallback(void* userdata, Uint8* stream, int len) {
-    VideoDecoder* decoder = static_cast<VideoDecoder*>(userdata);
-    
-    static int callbackCount = 0;
-    static Uint32 lastLogTime = 0;
-    static int underrunCount = 0;
-    static Uint32 totalBytesRequested = 0;
-    static Uint32 totalBytesWritten = 0;
-    static Uint32 totalDecodeTime = 0;
-    static Uint32 totalResampleTime = 0;
-    static Uint32 totalLockTime = 0;
-    static int decodesPerformed = 0;
-    
-    Uint32 callbackStartTime = SDL_GetTicks();
-    callbackCount++;
-    
-    SDL_memset(stream, 0, len);
-    
-    if (!decoder->mAudioCodecCtx || !decoder->mFormatCtx) {
-        return;
-    }
-    
-    int bytesWritten = 0;
-    totalBytesRequested += len;
-    bool hadUnderrun = false;
-    
-    while (bytesWritten < len) {
-        if (decoder->mAudioBufferIndex < decoder->mAudioBufferSize) {
-            int bytesToCopy = decoder->mAudioBufferSize - decoder->mAudioBufferIndex;
-            if (bytesToCopy > len - bytesWritten) {
-                bytesToCopy = len - bytesWritten;
-            }
-            
-            SDL_memcpy(stream + bytesWritten, 
-                      decoder->mAudioBuffer + decoder->mAudioBufferIndex, 
-                      bytesToCopy);
-            
-            bytesWritten += bytesToCopy;
-            decoder->mAudioBufferIndex += bytesToCopy;
-        } else {
-            if (!decoder->mAudioFrame) {
-                decoder->mAudioFrame = av_frame_alloc();
-            }
-            
-            Uint32 lockStartTime = SDL_GetTicks();
-            SDL_LockMutex(decoder->mPacketMutex);
-            Uint32 lockEndTime = SDL_GetTicks();
-            totalLockTime += (lockEndTime - lockStartTime);
-            
-            bool gotAudio = false;
-            int packetsProcessed = 0;
-            Uint32 decodeStartTime = SDL_GetTicks();
-            
-            while (!gotAudio && !decoder->mAudioPacketQueue.empty()) {
-                AVPacket* audioPkt = decoder->mAudioPacketQueue.front();
-                decoder->mAudioPacketQueue.pop_front();
-                packetsProcessed++;
-                
-                if (avcodec_send_packet(decoder->mAudioCodecCtx, audioPkt) >= 0) {
-                    if (avcodec_receive_frame(decoder->mAudioCodecCtx, decoder->mAudioFrame) == 0) {
-                        gotAudio = true;
-                        decodesPerformed++;
-                        
-                        Uint32 decodeEndTime = SDL_GetTicks();
-                        totalDecodeTime += (decodeEndTime - decodeStartTime);
-                        
-                        if (decoder->mAudioFrame->pts != AV_NOPTS_VALUE) {
-                            decoder->mAudioTime = decoder->mAudioFrame->pts * 
-                                av_q2d(decoder->mFormatCtx->streams[decoder->mAudioStreamIndex]->time_base);
-                        }
-                        
-                        Uint32 resampleStartTime = SDL_GetTicks();
-                        if (decoder->mSwrCtx) {
-                            int out_samples = av_rescale_rnd(
-                                swr_get_delay(decoder->mSwrCtx, decoder->mAudioCodecCtx->sample_rate) + decoder->mAudioFrame->nb_samples,
-                                decoder->mAudioCodecCtx->sample_rate,
-                                decoder->mAudioCodecCtx->sample_rate,
-                                AV_ROUND_UP
-                            );
-                            
-                            int out_size = av_samples_get_buffer_size(
-                                nullptr,
-                                decoder->mAudioCodecCtx->channels,
-                                out_samples,
-                                AV_SAMPLE_FMT_S16,
-                                0
-                            );
-                            
-                            if (out_size > decoder->mAudioBufferSize) {
-                                av_free(decoder->mAudioBuffer);
-                                decoder->mAudioBuffer = (uint8_t*)av_malloc(out_size);
-                                decoder->mAudioBufferSize = out_size;
-                            }
-                            
-                            uint8_t* out_buf = decoder->mAudioBuffer;
-                            int converted_samples = swr_convert(
-                                decoder->mSwrCtx,
-                                &out_buf,
-                                out_samples,
-                                (const uint8_t**)decoder->mAudioFrame->data,
-                                decoder->mAudioFrame->nb_samples
-                            );
-                            
-                            if (converted_samples > 0) {
-                                decoder->mAudioBufferSize = av_samples_get_buffer_size(
-                                    nullptr,
-                                    decoder->mAudioCodecCtx->channels,
-                                    converted_samples,
-                                    AV_SAMPLE_FMT_S16,
-                                    0
-                                );
-                                decoder->mAudioBufferIndex = 0;
-                            }
-                        } else {
-                            int dataSize = av_samples_get_buffer_size(
-                                nullptr,
-                                decoder->mAudioCodecCtx->channels,
-                                decoder->mAudioFrame->nb_samples,
-                                decoder->mAudioCodecCtx->sample_fmt,
-                                1
-                            );
-                            
-                            if (dataSize > decoder->mAudioBufferSize) {
-                                av_free(decoder->mAudioBuffer);
-                                decoder->mAudioBuffer = (uint8_t*)av_malloc(dataSize);
-                                decoder->mAudioBufferSize = dataSize;
-                            }
-                            
-                            SDL_memcpy(decoder->mAudioBuffer, decoder->mAudioFrame->data[0], dataSize);
-                            decoder->mAudioBufferIndex = 0;
-                        }
-                        Uint32 resampleEndTime = SDL_GetTicks();
-                        totalResampleTime += (resampleEndTime - resampleStartTime);
-                    }
-                }
-                
-                av_packet_free(&audioPkt);
-            }
-            
-            SDL_UnlockMutex(decoder->mPacketMutex);
-            
-            if (!gotAudio) {
-                hadUnderrun = true;
-                underrunCount++;
-                break;
-            }
-        }
-    }
-    
-    totalBytesWritten += bytesWritten;
-    
-    Uint32 callbackEndTime = SDL_GetTicks();
-    Uint32 callbackDuration = callbackEndTime - callbackStartTime;
-    
-    Uint32 now = SDL_GetTicks();
-    if ((hadUnderrun && underrunCount <= 5) || (now - lastLogTime) > 2000) {
-        SDL_LockMutex(decoder->mPacketMutex);
-        int audioQueueSize = decoder->mAudioPacketQueue.size();
-        int videoQueueSize = decoder->mVideoPacketQueue.size();
-        SDL_UnlockMutex(decoder->mPacketMutex);
-        
-        double fillRate = totalBytesRequested > 0 ? 
-            (100.0 * totalBytesWritten / totalBytesRequested) : 0.0;
-        double avDrift = decoder->mCurrentTime - decoder->mAudioTime;
-        
-        double avgDecode = decodesPerformed > 0 ? (double)totalDecodeTime / decodesPerformed : 0;
-        double avgResample = decodesPerformed > 0 ? (double)totalResampleTime / decodesPerformed : 0;
-        double avgLock = callbackCount > 0 ? (double)totalLockTime / callbackCount : 0;
-        
-        if (hadUnderrun) {
-            WHBLogPrintf("[AUDIO] UNDERRUN #%d aPTS=%.2f vPTS=%.2f drift=%.0fms aQ=%d vQ=%d fill=%.0f%%", 
-                         underrunCount, decoder->mAudioTime, decoder->mCurrentTime, avDrift * 1000.0,
-                         audioQueueSize, videoQueueSize, fillRate);
-        } else {
-            WHBLogPrintf("[AUDIO] aPTS=%.2f vPTS=%.2f drift=%.0fms aQ=%d vQ=%d fill=%.0f%%", 
-                         decoder->mAudioTime, decoder->mCurrentTime, avDrift * 1000.0,
-                         audioQueueSize, videoQueueSize, fillRate);
-        }
-        WHBLogPrintf("[AUDIO] Timing: callback=%ums decode=%.1fms resample=%.1fms lock=%.1fms", 
-                     callbackDuration, avgDecode, avgResample, avgLock);
-        
-        lastLogTime = now;
-        totalBytesRequested = 0;
-        totalBytesWritten = 0;
-        totalDecodeTime = 0;
-        totalResampleTime = 0;
-        totalLockTime = 0;
-        decodesPerformed = 0;
-    }
-}
-
-void VideoDecoder::StartAudio() {
-    if (!mAudioCodecCtx || mAudioDevice > 0) {
-        return;
-    }
-    
-    WHBLogPrintf("VideoDecoder::StartAudio: Initializing SDL audio");
-    
-    SDL_AudioSpec wanted_spec, obtained_spec;
-    SDL_zero(wanted_spec);
-    
-    wanted_spec.freq = mAudioCodecCtx->sample_rate;
-    wanted_spec.format = AUDIO_S16SYS;
-    wanted_spec.channels = mAudioCodecCtx->channels;
-    wanted_spec.silence = 0;
-    wanted_spec.samples = 1024;
-    wanted_spec.callback = AudioCallback;
-    wanted_spec.userdata = this;
-    
-    WHBLogPrintf("  Requested: %d Hz, %d channels", wanted_spec.freq, wanted_spec.channels);
-    
-    mAudioDevice = SDL_OpenAudioDevice(nullptr, 0, &wanted_spec, &obtained_spec, 0);
-    if (mAudioDevice == 0) {
-        WHBLogPrintf("VideoDecoder::StartAudio: FAILED - %s", SDL_GetError());
-        return;
-    }
-    
-    WHBLogPrintf("  Obtained: %d Hz, %d channels", obtained_spec.freq, obtained_spec.channels);
-    WHBLogPrintf("VideoDecoder::StartAudio: Audio device opened, starting playback");
-    
-    SDL_PauseAudioDevice(mAudioDevice, 0);
-}
-
-void VideoDecoder::StopAudio() {
-    if (mAudioDevice > 0) {
-        WHBLogPrintf("VideoDecoder::StopAudio: Stopping audio playback");
-        SDL_CloseAudioDevice(mAudioDevice);
-        mAudioDevice = 0;
-    }
-}
-
-void VideoDecoder::PauseAudio(bool pause) {
-    if (mAudioDevice > 0) {
-        SDL_PauseAudioDevice(mAudioDevice, pause ? 1 : 0);
-        WHBLogPrintf("VideoDecoder::PauseAudio: Audio %s", pause ? "paused" : "resumed");
-    }
-}
-
-void VideoDecoder::SetPlaybackArmed(bool armed) {
-    SDL_AtomicSet(&mPlaybackArmed, armed ? 1 : 0);
-}
-
-int VideoDecoder::PacketReaderThreadFunc(void* data) {
-    VideoDecoder* decoder = static_cast<VideoDecoder*>(data);
-    decoder->PacketReaderLoop();
+int VideoDecoder::AudioThreadFunc(void* data) {
+    static_cast<VideoDecoder*>(data)->AudioLoop();
     return 0;
 }
 
-void VideoDecoder::PacketReaderLoop() {
-    WHBLogPrintf("[READER] Thread started");
-    
-    AVPacket* pkt = av_packet_alloc();
-    if (!pkt) {
-        WHBLogPrintf("[READER] Failed to allocate packet");
+void VideoDecoder::AudioLoop() {
+    SetThreadPriority(10);
+
+    AVFrame* frame = av_frame_alloc();
+    std::vector<int16_t> pcm;
+    if (!frame) {
         return;
     }
-    
-    int videoPacketsRead = 0;
-    int audioPacketsRead = 0;
-    int videoPacketsDropped = 0;
-    Uint32 lastLogTime = SDL_GetTicks();
-    Uint32 totalReadTime = 0;
-    Uint32 totalWaitTime = 0;
-    int readsPerformed = 0;
-    int waitsPerformed = 0;
-    
-    while (SDL_AtomicGet(&mReaderThreadRunning)) {
-        SDL_LockMutex(mPacketMutex);
-        
-        int videoQueueSize = mVideoPacketQueue.size();
-        int audioQueueSize = mAudioPacketQueue.size();
-        
-        if (videoQueueSize > 30 && audioQueueSize > 30) {
-            SDL_UnlockMutex(mPacketMutex);
-            Uint32 waitStartTime = SDL_GetTicks();
-            SDL_Delay(10);
-            Uint32 waitEndTime = SDL_GetTicks();
-            totalWaitTime += (waitEndTime - waitStartTime);
-            waitsPerformed++;
+
+    int epoch = SDL_AtomicGet(&mEpoch);
+    bool drained = false;
+
+    while (SDL_AtomicGet(&mRunning)) {
+        if (!SDL_AtomicGet(&mArmed) || !SDL_AtomicGet(&mAudioOutput)) {
+            SDL_Delay(kIdleDelayMs);
             continue;
         }
-        
-        Uint32 readStartTime = SDL_GetTicks();
-        int ret = av_read_frame(mFormatCtx, pkt);
-        Uint32 readEndTime = SDL_GetTicks();
-        
-        if (ret < 0) {
-            if (ret == AVERROR_EOF) {
-                SDL_AtomicSet(&mReaderReachedEOF, 1);
-            }
-            SDL_UnlockMutex(mPacketMutex);
-            if (ret == AVERROR_EOF) {
-                WHBLogPrintf("[READER] EOF (v=%d a=%d) - waiting for seek or stop", videoPacketsRead, audioPacketsRead);
-                SDL_Delay(50);
+
+        int current = SDL_AtomicGet(&mEpoch);
+        if (current != epoch) {
+            epoch = current;
+            avcodec_flush_buffers(mAudioCodecCtx);
+            SDL_AtomicSet(&mAudioEof, 0);
+            drained = false;
+        }
+
+        if (drained && SDL_AtomicGet(&mAudioEof)) {
+            SDL_Delay(kIdleDelayMs);
+            continue;
+        }
+
+        QueuedPacket qp;
+        bool havePacket = PopPacket(mAudioPackets, qp, false);
+
+        if (havePacket && qp.epoch != epoch) {
+            av_packet_free(&qp.packet);
+            continue;
+        }
+
+        if (havePacket) {
+            int sent = avcodec_send_packet(mAudioCodecCtx, qp.packet);
+            av_packet_free(&qp.packet);
+            drained = false;
+            if (sent < 0 && sent != AVERROR(EAGAIN)) {
                 continue;
-            } else {
-                char errbuf[128];
-                av_strerror(ret, errbuf, sizeof(errbuf));
-                WHBLogPrintf("[READER] Error: %d (%s)", ret, errbuf);
+            }
+        } else if (SDL_AtomicGet(&mDemuxEof) && !drained) {
+            avcodec_send_packet(mAudioCodecCtx, nullptr);
+            drained = true;
+        } else if (!drained) {
+            continue;
+        }
+
+        for (;;) {
+            if (!SDL_AtomicGet(&mRunning) || epoch != SDL_AtomicGet(&mEpoch)) {
                 break;
             }
-        }
-        
-        totalReadTime += (readEndTime - readStartTime);
-        readsPerformed++;
-        
-        if (pkt->stream_index == mVideoStreamIndex) {
-            AVPacket* videoPkt = av_packet_alloc();
-            if (videoPkt && av_packet_ref(videoPkt, pkt) == 0) {
-                mVideoPacketQueue.push_back(videoPkt);
-                videoPacketsRead++;
-            } else {
-                WHBLogPrintf("[READER] WARNING - Failed to queue video packet");
-                av_packet_free(&videoPkt);
+
+            int received = avcodec_receive_frame(mAudioCodecCtx, frame);
+            if (received == AVERROR_EOF) {
+                if (drained && epoch == SDL_AtomicGet(&mEpoch)) {
+                    SDL_AtomicSet(&mAudioEof, 1);
+                }
+                break;
             }
-        } else if (pkt->stream_index == mAudioStreamIndex) {
-            AVPacket* audioPkt = av_packet_alloc();
-            if (audioPkt && av_packet_ref(audioPkt, pkt) == 0) {
-                mAudioPacketQueue.push_back(audioPkt);
-                audioPacketsRead++;
-            } else {
-                WHBLogPrintf("[READER] WARNING - Failed to queue audio packet");
-                av_packet_free(&audioPkt);
+            if (received < 0) {
+                break;
             }
-        }
-        
-        av_packet_unref(pkt);
-        SDL_UnlockMutex(mPacketMutex);
-        
-        Uint32 now = SDL_GetTicks();
-        if ((now - lastLogTime) > 5000) {
-            double avgRead = readsPerformed > 0 ? (double)totalReadTime / readsPerformed : 0;
-            double avgWait = waitsPerformed > 0 ? (double)totalWaitTime / waitsPerformed : 0;
-            
-            WHBLogPrintf("[READER] Read v=%d a=%d dropped=%d (Q: v=%d a=%d)",
-                         videoPacketsRead, audioPacketsRead, videoPacketsDropped, videoQueueSize, audioQueueSize);
-            WHBLogPrintf("[READER] Timing: avgRead=%.1fms avgWait=%.1fms waits=%d", 
-                         avgRead, avgWait, waitsPerformed);
-            
-            lastLogTime = now;
-            videoPacketsRead = 0;
-            audioPacketsRead = 0;
-            videoPacketsDropped = 0;
-            totalReadTime = 0;
-            totalWaitTime = 0;
-            readsPerformed = 0;
-            waitsPerformed = 0;
+
+            int64_t ts = frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+            double pts = mAudioTime;
+            if (ts != AV_NOPTS_VALUE && mAudioStreamIndex >= 0) {
+                pts = ts * av_q2d(mFormatCtx->streams[mAudioStreamIndex]->time_base);
+            }
+
+            int outSamples = (int) av_rescale_rnd(
+                swr_get_delay(mSwrCtx, mAudioCodecCtx->sample_rate) + frame->nb_samples,
+                audio::RATE, mAudioCodecCtx->sample_rate, AV_ROUND_UP);
+            if (outSamples > 0) {
+                pcm.resize((size_t) outSamples * audio::CHANNELS);
+                uint8_t* dst = (uint8_t*) pcm.data();
+                int converted = swr_convert(mSwrCtx, &dst, outSamples,
+                                            (const uint8_t**) frame->extended_data, frame->nb_samples);
+                if (converted > 0) {
+                    mAudioTime = pts;
+
+                    double target;
+                    SDL_LockMutex(mQueueMutex);
+                    target = mSeekTarget;
+                    SDL_UnlockMutex(mQueueMutex);
+
+                    const int16_t* p = pcm.data();
+                    size_t total = (size_t) converted;
+                    if (pts < target - 0.005) {
+                        size_t skip = (size_t) ((target - pts) * audio::RATE);
+                        if (skip >= total) {
+                            av_frame_unref(frame);
+                            continue;
+                        }
+                        p += skip * audio::CHANNELS;
+                        total -= skip;
+                        pts = target;
+                    }
+
+                    SDL_AtomicSet(&mAudioEof, 0);
+
+                    size_t done = 0;
+                    while (done < total && SDL_AtomicGet(&mRunning) &&
+                           SDL_AtomicGet(&mAudioOutput) &&
+                           epoch == SDL_AtomicGet(&mEpoch)) {
+                        size_t written = audio::stream_write(
+                            p + done * audio::CHANNELS, total - done,
+                            pts + (double) done / audio::RATE, (uint32_t) epoch);
+                        if (written == 0) {
+                            SDL_Delay(8);
+                            continue;
+                        }
+                        done += written;
+                    }
+                }
+            }
+
+            av_frame_unref(frame);
         }
     }
-    
-    av_packet_free(&pkt);
-    WHBLogPrintf("[READER] Thread stopped");
+
+    av_frame_free(&frame);
+    WHBLogPrintf("[AUDIO] thread stopped");
+}
+
+void VideoDecoder::StartAudio() {
+    if (mAudioStreamIndex < 0 || !mSwrCtx || SDL_AtomicGet(&mAudioOutput)) {
+        return;
+    }
+
+    if (!audio::init()) {
+        WHBLogPrintf("VideoDecoder::StartAudio: no sound output, the picture runs on the wall clock");
+        return;
+    }
+
+    audio::stream_reset((uint32_t) SDL_AtomicGet(&mEpoch));
+    audio::stream_pause(false);
+    SDL_AtomicSet(&mAudioOutput, 1);
+
+    WHBLogPrintf("VideoDecoder::StartAudio: %d Hz stereo, %d frames a callback", audio::RATE,
+                 audio::CALLBACK_FRAMES);
+}
+
+void VideoDecoder::StopAudio() {
+    if (!SDL_AtomicGet(&mAudioOutput)) {
+        return;
+    }
+    audio::stream_pause(true);
+    audio::stream_clear();
+    SDL_AtomicSet(&mAudioOutput, 0);
+}
+
+void VideoDecoder::SetPlaybackArmed(bool armed) {
+    bool wasArmed = SDL_AtomicGet(&mArmed) != 0;
+    SDL_AtomicSet(&mArmed, armed ? 1 : 0);
+    if (wasArmed != armed && mQueueMutex) {
+        SDL_LockMutex(mQueueMutex);
+        SDL_CondBroadcast(mQueueCond);
+        SDL_UnlockMutex(mQueueMutex);
+    }
+}
+
+VideoDecoder::Present VideoDecoder::PresentFrame(SDL_Texture* texture, double clock, bool first) {
+    if (!mFormatCtx) {
+        return Present::End;
+    }
+
+    mClockNow = clock;
+    mClockRunning = !mPaused;
+
+    int epoch = SDL_AtomicGet(&mEpoch);
+    ReadyFrame frame;
+    bool due = false;
+
+    SDL_LockMutex(mQueueMutex);
+
+    while (!mReady.empty() && mReady.front().epoch != epoch) {
+        ReadyFrame stale = mReady.front();
+        mReady.pop_front();
+        mReadyBytes -= std::min(stale.size, mReadyBytes);
+        if (stale.frame) {
+            ReleaseFrame(stale.frame);
+        }
+        if (stale.pixels) {
+            mFreeBuffers.push_back({stale.pixels, stale.size});
+        }
+    }
+
+    while (mReady.size() >= 2 && mReady[1].pts <= clock) {
+        ReadyFrame late = mReady.front();
+        mReady.pop_front();
+        mReadyBytes -= std::min(late.size, mReadyBytes);
+        if (late.frame) {
+            ReleaseFrame(late.frame);
+        }
+        if (late.pixels) {
+            mFreeBuffers.push_back({late.pixels, late.size});
+        }
+        SDL_AtomicAdd(&mFramesDropped, 1);
+    }
+
+    if (!mReady.empty() && (first || mReady.front().pts <= clock + 0.004)) {
+        frame = mReady.front();
+        mReady.pop_front();
+        mReadyBytes -= std::min(frame.size, mReadyBytes);
+        due = true;
+    }
+
+    SDL_CondBroadcast(mQueueCond);
+    bool ended = mReady.empty() && SDL_AtomicGet(&mVideoEof) != 0;
+    SDL_UnlockMutex(mQueueMutex);
+
+    if (!due) {
+        return ended ? Present::End : Present::Waiting;
+    }
+
+    if (mSeekSync) {
+        mSeekSync = false;
+        if (SDL_AtomicGet(&mAudioOutput) && !mPaused) {
+            audio::stream_pause(false);
+        }
+        WHBLogPrintf("[SYNC] seek settled at %.2f s, the clock starts with the picture",
+                     frame.pts);
+    }
+
+    if (!SDL_AtomicGet(&mAudioOutput) && !mWallRunning) {
+        StartWallClock(frame.pts);
+    }
+
+    mCurrentTime = frame.pts;
+
+    if (texture && frame.frame) {
+        bool bound = false;
+        if (frame.frame->opaque == &s_frameTag) {
+#ifdef SDL_WIIU_YUV_MATRIX
+            bound = SDL_WiiUSetNVTextureMemory(texture, frame.frame->data[0], frame.frame->data[1],
+                                               frame.frame->linesize[0]) == 0;
+#endif
+        }
+
+        AVFrame* keep = nullptr;
+        if (bound) {
+            keep = mBound[2] ? mBound[2] : av_frame_alloc();
+        }
+        if (keep) {
+            av_frame_unref(keep);
+            mBound[2] = mBound[1];
+            mBound[1] = mBound[0];
+            mBound[0] = keep;
+            av_frame_move_ref(keep, frame.frame);
+            av_frame_free(&frame.frame);
+        }
+
+        if (!bound || !keep) {
+            SDL_UpdateNVTexture(texture, nullptr, frame.frame->data[0], frame.frame->linesize[0],
+                                frame.frame->data[1], frame.frame->linesize[1]);
+            SDL_LockMutex(mQueueMutex);
+            ReleaseFrame(frame.frame);
+            SDL_UnlockMutex(mQueueMutex);
+        }
+    } else if (texture && frame.pixels) {
+        SDL_UpdateTexture(texture, nullptr, frame.pixels, frame.pitch);
+    }
+
+    if (frame.pixels) {
+        ReleaseBuffer(frame.pixels, frame.size);
+    }
+    return Present::Showed;
+}
+
+double VideoDecoder::MasterClock() {
+    if (mSeekSync) {
+        mClockNow = mLastClock;
+        mClockRunning = false;
+        return mLastClock;
+    }
+
+    if (mPaused) {
+        mClockRunning = false;
+        return mLastClock;
+    }
+
+    bool audioDone = SDL_AtomicGet(&mAudioEof) != 0 && audio::stream_buffered_seconds() < 0.05;
+    if (SDL_AtomicGet(&mAudioOutput) && !audioDone) {
+        double clock = audio::stream_clock();
+        if (clock >= 0) {
+            mLastClock = clock;
+            mWallBasePts = clock;
+            mWallBaseTime = NowSeconds();
+            mClockNow = clock;
+            mClockRunning = true;
+            return clock;
+        }
+        mClockNow = mLastClock;
+        mClockRunning = false;
+        return mLastClock;
+    }
+
+    if (!mWallRunning && audioDone && SDL_AtomicGet(&mAudioOutput)) {
+        StartWallClock(mLastClock);
+        WHBLogPrintf("[SYNC] sound ended at %.2f s, the picture finishes on the wall clock", mLastClock);
+    }
+
+    if (mWallRunning) {
+        mLastClock = mWallBasePts + (NowSeconds() - mWallBaseTime);
+        mClockNow = mLastClock;
+        mClockRunning = true;
+        return mLastClock;
+    }
+
+    mClockNow = mLastClock;
+    mClockRunning = false;
+    return mLastClock;
+}
+
+void VideoDecoder::StartWallClock(double pts) {
+    mWallBasePts = pts;
+    mWallBaseTime = NowSeconds();
+    mWallRunning = true;
+    mClockNow = pts;
+}
+
+void VideoDecoder::SetPaused(bool paused) {
+    if (mPaused == paused) {
+        return;
+    }
+
+    if (paused) {
+        mLastClock = MasterClock();
+    }
+
+    mPaused = paused;
+    audio::stream_pause(paused || mSeekSync);
+    mClockRunning = !paused;
+
+    if (!paused) {
+        mWallBasePts = mLastClock;
+        mWallBaseTime = NowSeconds();
+        mWallRunning = !SDL_AtomicGet(&mAudioOutput);
+    }
 }

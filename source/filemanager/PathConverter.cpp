@@ -3,6 +3,7 @@
 
 std::map<std::string, std::vector<std::string>> PathConverter::sVirtualDirs;
 std::map<std::string, std::string> PathConverter::sRedirects;
+std::map<std::string, std::string> PathConverter::sPathAliases;
 bool PathConverter::sInitialized = false;
 
 void PathConverter::Initialize() {
@@ -52,6 +53,17 @@ void PathConverter::AddRedirect(const std::string& displayName, const std::strin
     AddRootDirectory(displayName);
 }
 
+void PathConverter::AddPathAlias(const std::string& displayPath, const std::string& realPathPrefix) {
+    if (!sInitialized) Initialize();
+    if (displayPath.empty() || realPathPrefix.empty()) return;
+    sPathAliases[displayPath] = realPathPrefix;
+}
+
+void PathConverter::RemovePathAlias(const std::string& displayPath) {
+    if (!sInitialized) Initialize();
+    sPathAliases.erase(displayPath);
+}
+
 void PathConverter::ClearRootDirectory() {
     if (!sInitialized) Initialize();
     sVirtualDirs["/"].clear();
@@ -65,6 +77,28 @@ std::string PathConverter::ToRealPath(const std::string& displayPath) {
     std::string path = displayPath;
     if (path.back() == '/' && path.length() > 1) {
         path = path.substr(0, path.length() - 1);
+    }
+    
+    const std::string* aliasRealPath = nullptr;
+    size_t aliasLength = 0;
+    for (const auto& [aliasPath, aliasTarget] : sPathAliases) {
+        if (aliasPath.size() < aliasLength) continue;
+        bool matches = (path == aliasPath) ||
+                       (path.size() > aliasPath.size() &&
+                        path.compare(0, aliasPath.size(), aliasPath) == 0 &&
+                        path[aliasPath.size()] == '/');
+        if (matches) {
+            aliasRealPath = &aliasTarget;
+            aliasLength = aliasPath.size();
+        }
+    }
+    if (aliasRealPath) {
+        std::string realPrefix = *aliasRealPath;
+        while (realPrefix.size() > 1 && realPrefix.back() == '/') {
+            realPrefix.pop_back();
+        }
+        std::string suffix = path.substr(aliasLength);
+        return suffix.empty() ? realPrefix + "/" : realPrefix + suffix;
     }
     
     size_t secondSlash = path.find('/', 1);

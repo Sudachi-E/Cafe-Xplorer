@@ -2,22 +2,23 @@
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_system.h>
-#include <string>
+
 #include <cstdio>
-#include <queue>
 #include <deque>
+#include <string>
 #include <vector>
-#include <utility>
+
+#include "../audio/AudioMixer.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
-#include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
-#include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
 #include <libavutil/buffer.h>
 #include <libavutil/dict.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 }
 
@@ -29,9 +30,14 @@ public:
         Software = 2
     };
 
+    enum class OutputFormat {
+        Nv12 = 0,
+        Rgba32 = 1
+    };
+
     VideoDecoder();
     ~VideoDecoder();
-    
+
     bool Open(const std::string& path);
     void Close();
 
@@ -41,10 +47,33 @@ public:
     static DecodeMode GetDecodeMode();
     static void SetDecodeMode(DecodeMode mode);
 
-    bool ReadFrame(SDL_Texture* texture, double targetPts = -1.0);
     bool Seek(double seconds);
+
+    void SetOutputFormat(OutputFormat format) { mOutputFormat = format; }
+    OutputFormat GetOutputFormat() const { return mOutputFormat; }
+
+    bool IsFullRange709() const { return mFullRange709; }
+
+    enum class Present {
+        Showed,
+        Waiting,
+        End
+    };
+    Present PresentFrame(SDL_Texture* texture, double clock, bool first);
+
+    double MasterClock();
+    void StartWallClock(double pts);
+    void SetPaused(bool paused);
+    bool IsPaused() const { return mPaused; }
+
+    int GetGeneration() { return SDL_AtomicGet(&mEpoch); }
+    int TakeFramesDropped() {
+        int dropped = SDL_AtomicGet(&mFramesDropped);
+        SDL_AtomicSet(&mFramesDropped, 0);
+        return dropped;
+    }
     void SetCurrentTime(double time) { mCurrentTime = time; }
-    
+
     int GetWidth() const { return mWidth; }
     int GetHeight() const { return mHeight; }
     double GetDuration() const { return mDuration; }
@@ -52,49 +81,58 @@ public:
     double GetAudioTime() const { return mAudioTime; }
     double GetFrameRate() const;
     bool HasAudio() const { return mAudioStreamIndex >= 0; }
+    bool HasAudioOutput() { return SDL_AtomicGet(&mAudioOutput) != 0; }
     bool HasVideo() const { return mVideoStreamIndex >= 0; }
-    bool HasReadyFrame() const;
     bool IsRawVideo() const { return mVideoCodecCtx && mVideoCodecCtx->codec_id == AV_CODEC_ID_RAWVIDEO; }
     bool IsHardwareDecoding() const { return mDecodeMode != DecodeMode::Software; }
-    bool IsNV12Output() const {
-        return mVideoCodecCtx && mVideoCodecCtx->pix_fmt == AV_PIX_FMT_NV12;
-    }
-    bool IsPresentingNV12() const { return mUseNV12; }
-    void SetPresentingNV12(bool presenting) { mUseNV12 = presenting; }
     DecodeMode GetActiveDecodeMode() const { return mDecodeMode; }
     AVCodecID GetVideoCodecID() const { return mVideoCodecCtx ? mVideoCodecCtx->codec_id : AV_CODEC_ID_NONE; }
     const std::string& GetFailedCodecName() const { return mFailedCodecName; }
-    
+
     void StartAudio();
     void StopAudio();
-    void PauseAudio(bool pause);
     void SetPlaybackArmed(bool armed);
-    bool IsPlaybackArmed() { return SDL_AtomicGet(&mPlaybackArmed) != 0; }
-    bool IsAudioPlaying() const { return mAudioDevice > 0; }
-    
-    friend void AudioCallback(void* userdata, Uint8* stream, int len);
-    
+    bool IsPlaybackArmed() { return SDL_AtomicGet(&mArmed) != 0; }
+
 private:
-    struct DecodedVideoFrame {
-        uint8_t* pixels;
-        size_t size;
-        int pitch;
-        uint8_t* y;
-        uint8_t* uv;
-        AVBufferRef* hold;
-        double pts;
-        int epoch;
+    struct QueuedPacket {
+        AVPacket* packet = nullptr;
+        int epoch = 0;
+        int cut = 0;
     };
 
-    static constexpr size_t kMaxReadyFrames = 8;
-    static constexpr size_t kMaxReadyBytes = 12 * 1024 * 1024;
-    static constexpr size_t kMaxVideoPacketQueue = 60;
-    static constexpr Uint32 kFrameWorkerIdleDelayMs = 2;
-    static constexpr Uint32 kReaderIdleDelayMs = 50;
-    static constexpr Uint32 kReadyQueueBackpressureDelayMs = 5;
-    static constexpr double kDecodeAheadSeconds = 0.30;
-    static constexpr Uint32 kSeekEpochStep = 1;
+    struct ReadyFrame {
+        AVFrame* frame = nullptr;
+        uint8_t* pixels = nullptr;
+        size_t size = 0;
+        int pitch = 0;
+        double pts = 0.0;
+        int epoch = 0;
+    };
+
+    struct FrameBuffer {
+        uint8_t* data = nullptr;
+        size_t size = 0;
+    };
+
+    int MaxReadyFrames() const {
+        if (mWidth * mHeight <= 1280 * 720) {
+            return 5;
+        }
+        return (IsHardwareDecoding() && GetFrameRate() > 31.0) ? 12 : 3;
+    }
+
+    static constexpr int kVideoQueuePackets = 240;
+    static constexpr size_t kVideoQueueBytes = 8u << 20;
+    static constexpr size_t kVideoQueueHardBytes = 24u << 20;
+    static constexpr int kAudioQueuePackets = 512;
+    static constexpr int kAudioLowWaterPackets = 48;
+    static constexpr size_t kMaxBufferBytes = 40u << 20;
+    static constexpr int kLateMs = 100;
+    static constexpr int kLateTailMs = 200;
     static constexpr int kHardwareWatchdogPackets = 120;
+    static constexpr Uint32 kQueueWaitMs = 40;
+    static constexpr Uint32 kIdleDelayMs = 5;
 
     bool OpenVideoDecoder(DecodeMode mode);
     bool ReopenVideoDecoder();
@@ -102,20 +140,36 @@ private:
     static DecodeMode DemoteDecodeMode(DecodeMode mode);
     static void DemoteToNextMode();
 
-    bool PopReadyFrame(DecodedVideoFrame& frame, double targetPts = -1.0);
-    bool QueueReadyFrame(DecodedVideoFrame&& frame);
-    void ClearReadyFrames();
-    void ReleaseReadyFrame(DecodedVideoFrame& frame);
-    bool HasReadyFrameRoom() const;
-    size_t ReadyFrameBytes() const;
-    uint8_t* AcquireFrameBuffer(size_t size);
-    void RecycleFrameBuffer(uint8_t* pixels);
-    void FreeFrameBuffers();
-    void HoldForGpu(AVBufferRef* hold);
-    void ReleaseGpuFrames();
+    void DemuxLoop();
+    void VideoLoop();
+    void AudioLoop();
+    static int DemuxThreadFunc(void* data);
+    static int VideoThreadFunc(void* data);
+    static int AudioThreadFunc(void* data);
+
+    void PerformSeek();
+    bool PopPacket(std::deque<QueuedPacket>& queue, QueuedPacket& out, bool isVideo);
+    void FreeQueuedPackets();
+    void ClearVideoPacketsLocked();
+    void ClearReadyLocked();
+    void ReleaseBoundFrames();
+    bool HasReadyRoomLocked() const;
+    bool HasVideoRoomLocked() const;
+    bool WaitForReadyRoom(int epoch);
+    AVFrame* AcquireFrame();
+    void ReleaseFrame(AVFrame* frame);
+    bool QueuePicture(AVFrame* frame, double pts, int epoch);
+    bool TooLate(double pts);
+    bool NextKeyframe(int epoch, int64_t& pts, bool& idr);
+    double DueIn(int64_t pts) const;
+    uint8_t* AcquireBuffer(size_t size);
+    void ReleaseBuffer(uint8_t* data, size_t size);
+    void FreeBuffersLocked();
+    double FrameTime(const AVFrame* frame) const;
+    void ReportFrameWorkerStats(bool finalReport);
 
     static int ReadPacket(void* opaque, uint8_t* buf, int buf_size);
-    static int64_t Seek(void* opaque, int64_t offset, int whence);
+    static int64_t SeekIO(void* opaque, int64_t offset, int whence);
 
     AVFormatContext* mFormatCtx;
     AVCodecContext* mVideoCodecCtx;
@@ -125,15 +179,11 @@ private:
     AVIOContext* mAvioCtx;
 
     DecodeMode mDecodeMode;
+    AVDiscard mBaseSkipFrame;
     int mVideoPacketsDecoded;
     int mVideoPicturesDecoded;
-
-    bool mUseNV12;
-
-    AVFrame* mFrame;
-    AVFrame* mFrameRGB;
-    AVFrame* mAudioFrame;
-    AVPacket* mPacket;
+    OutputFormat mOutputFormat;
+    bool mFullRange709;
 
     int mVideoStreamIndex;
     int mAudioStreamIndex;
@@ -145,59 +195,68 @@ private:
 
     uint8_t* mBuffer;
     uint8_t* mAvioBuffer;
-    uint8_t* mAudioBuffer;
-    int mAudioBufferSize;
-    int mAudioBufferIndex;
-
     int mSwsWidth;
     int mSwsHeight;
 
-    struct FrameBuffer {        uint8_t* data;
-        size_t size;
-    };
-    std::vector<FrameBuffer> mFrameBufferPool;
-    std::vector<FrameBuffer> mFrameBuffersInUse;
+    SDL_mutex* mQueueMutex;
+    SDL_cond* mQueueCond;
+    std::deque<QueuedPacket> mVideoPackets;
+    std::deque<QueuedPacket> mAudioPackets;
+    std::deque<ReadyFrame> mReady;
+    std::vector<AVFrame*> mSpareFrames;
+    AVFrame* mBound[3];
+    std::vector<FrameBuffer> mFreeBuffers;
+    size_t mVideoQueuedBytes;
+    size_t mReadyBytes;
+    size_t mBufferBytes;
+    bool mSeekRequest;
+    double mSeekTarget;
+    bool mSeekSync;
 
-    static constexpr size_t kGpuHeldFrames = 3;
-    AVBufferRef* mGpuHeldFrames[kGpuHeldFrames] = {};
-    size_t mGpuHeldIndex = 0;
+    SDL_Thread* mDemuxThread;
+    SDL_Thread* mVideoThread;
+    SDL_Thread* mAudioThread;
+    SDL_atomic_t mRunning;
+    SDL_atomic_t mArmed;
+    SDL_atomic_t mEpoch;
+    SDL_atomic_t mDemuxEof;
+    SDL_atomic_t mVideoEof;
+    SDL_atomic_t mAudioEof;
+    SDL_atomic_t mAudioOutput;
+    SDL_atomic_t mVideoCut;
+
+    bool mPaused;
+    SDL_atomic_t mFramesDropped;
+    double mLastClock;
+    double mWallBasePts;
+    double mWallBaseTime;
+    bool mWallRunning;
+    double mClockNow;
+    bool mClockRunning;
+    int mDroppedInRow;
+    double mCatchUpUntil;
+    double mCost;
+    double mCostSlow;
+    int mCostCount;
+    double mCredit;
+    double mUnrefShare;
+    double mUnrefSlow;
+    int mUnrefCount;
+    int mThinPackets;
+    double mFps;
+    int mLengthSize;
+    bool mThin;
+    bool mTailsOn;
+    double mLead;
+    bool mKeyframeSeen;
 
     Uint64 mStatWindowStart;
     Uint64 mStatDecodeUs;
     Uint64 mStatScaleUs;
-    Uint64 mStatWaitUs;
     int mStatFrames;
-    Uint64 mStatLastDecodeStart;
-    void ReportFrameWorkerStats(bool finalReport);
-
-    void* mPresentedTexture;
-    int mPresentedUseNV12;
-    uintptr_t mPresentedY;
-    uintptr_t mPresentedUV;
-    int mPresentedPitch;
-    int mPresentedCount;
-
-    SDL_AudioDeviceID mAudioDevice;
-    SDL_mutex* mPacketMutex;
-    SDL_mutex* mVideoDecodeMutex;
-    AVPacket* mAudioPacket;
-    std::deque<AVPacket*> mAudioPacketQueue;
-    std::deque<AVPacket*> mVideoPacketQueue;
-    std::deque<DecodedVideoFrame> mReadyFrameQueue;
-
-    SDL_Thread* mPacketReaderThread;
-    SDL_atomic_t mReaderThreadRunning;
-    SDL_atomic_t mReaderReachedEOF;
-    SDL_Thread* mFrameWorkerThread;
-    SDL_atomic_t mFrameWorkerRunning;
-    SDL_atomic_t mPlaybackArmed;
-    SDL_atomic_t mDecodeEpoch;
-    static int PacketReaderThreadFunc(void* data);
-    static int FrameWorkerThreadFunc(void* data);
-    void PacketReaderLoop();
-    void FrameWorkerLoop();
+    int mStatErrors;
+    int mStatDropped;
 
     std::string mFailedCodecName;
-
     FILE* mFile;
 };

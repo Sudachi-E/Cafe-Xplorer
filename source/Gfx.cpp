@@ -207,7 +207,7 @@ namespace Gfx {
 
     static constexpr int ICON_SS = 4;
 
-    enum class ShapeKind { Folder, File, Disc, Music, Play };
+    enum class ShapeKind { Folder, File, Disc, Music, Play, Reel };
 
     static bool InRect(float u, float v, float x0, float y0, float x1, float y1) {
         return u >= x0 && u <= x1 && v >= y0 && v <= y1;
@@ -267,6 +267,23 @@ namespace Gfx {
         return v >= TIP_Y - halfHeight && v <= TIP_Y + halfHeight;
     }
 
+    static bool ReelShape(float u, float v) {
+        const float dx = u - 0.5f;
+        const float dy = v - 0.5f;
+        const float radius = std::sqrt(dx * dx + dy * dy);
+        if (radius > 0.47f) return false;
+        if (radius < 0.09f) return false;
+        static constexpr float HOLE_DIST = 0.265f;
+        static constexpr float HOLE_RADIUS = 0.10f;
+        static constexpr float HOLE_ANGLES[4] = { 0.0f, 1.5707963f, 3.1415927f, 4.7123890f };
+        for (float angle : HOLE_ANGLES) {
+            const float hdx = u - (0.5f + HOLE_DIST * std::cos(angle));
+            const float hdy = v - (0.5f + HOLE_DIST * std::sin(angle));
+            if (hdx * hdx + hdy * hdy <= HOLE_RADIUS * HOLE_RADIUS) return false;
+        }
+        return true;
+    }
+
     static bool ShapeContains(ShapeKind kind, float u, float v) {
         switch (kind) {
             case ShapeKind::Folder: return FolderShape(u, v);
@@ -274,6 +291,7 @@ namespace Gfx {
             case ShapeKind::Disc:   return DiscShape(u, v);
             case ShapeKind::Music:  return MusicShape(u, v);
             case ShapeKind::Play:   return PlayShape(u, v);
+            case ShapeKind::Reel:   return ReelShape(u, v);
         }
         return false;
     }
@@ -359,6 +377,10 @@ namespace Gfx {
 
     void DrawPlayIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {
         DrawShapeIcon(x, y, size, color, ShapeKind::Play, align);
+    }
+
+    void DrawReelIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {
+        DrawShapeIcon(x, y, size, color, ShapeKind::Reel, align);
     }
 
     void DrawPanel(int x, int y, int w, int h, int radius, int borderWidth) {

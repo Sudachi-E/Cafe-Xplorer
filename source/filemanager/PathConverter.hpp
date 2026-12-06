@@ -21,10 +21,15 @@ public:
     
     static void AddRedirect(const std::string& displayName, const std::string& devoptabPath);
     
+    static void AddPathAlias(const std::string& displayPath, const std::string& realPathPrefix);
+    
+    static void RemovePathAlias(const std::string& displayPath);
+    
     static void ClearRootDirectory();
     
 private:
     static std::map<std::string, std::vector<std::string>> sVirtualDirs;
     static std::map<std::string, std::string> sRedirects;
+    static std::map<std::string, std::string> sPathAliases;
     static bool sInitialized;
 };
