@@ -80,9 +80,9 @@ namespace {
     const char* const kDigits      = "1234567890";
     const char* const kDigitsShift = "!@#$%^&*()";
     const char* const kSymbolRows[] = {
-        "._-+=/\\|@",
-        "()[]{}<>!?%",
-        "#$%^&*~;'\"`",
+        ".,_-+=/\\|@",
+        "()[]{}<>!?:%",
+        "#$^&*~;'\"`",
     };
     constexpr int kSymbolRowCount = static_cast<int>(sizeof(kSymbolRows) / sizeof(kSymbolRows[0]));
 
