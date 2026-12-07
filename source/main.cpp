@@ -64,7 +64,7 @@ int main(int argc, char const *argv[]) {
         WHBLogPrintf("No audio output, UI sounds disabled");
     } else {
         sfx::set_enabled(Settings::GetSfxEnabled());
-        bgm::start();
+        bgm::set_enabled(Settings::GetBgmEnabled());
         WHBLogPrintf("Audio enabled: sfx=%d bgm=%d", Settings::GetSfxEnabled(), bgm::active());
     }
 

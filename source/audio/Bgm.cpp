@@ -37,6 +37,7 @@ size_t g_read = 0;
 
 SDL_Thread* g_thread = nullptr;
 std::atomic<bool> g_running{false};
+std::atomic<bool> g_enabled{true};
 bool g_started = false;
 
 struct Decoder {
@@ -272,17 +273,35 @@ int producer(void*) {
 
 }
 
+bool available() {
+    FILE* probe = fopen(TRACK_PATH, "rb");
+    if (!probe) {
+        return false;
+    }
+    fclose(probe);
+    return true;
+}
+
+bool enabled() {
+    return g_enabled.load();
+}
+
+void set_enabled(bool on) {
+    g_enabled.store(on);
+    if (on) {
+        start();
+    }
+}
+
 bool start() {
     if (g_started) {
         return true;
     }
 
-    FILE* probe = fopen(TRACK_PATH, "rb");
-    if (!probe) {
+    if (!available()) {
         WHBLogPrintf("[BGM] No background music at %s", TRACK_PATH);
         return false;
     }
-    fclose(probe);
 
     {
         std::lock_guard<std::mutex> lk(g_m);
@@ -326,7 +345,7 @@ bool active() {
 }
 
 void render(int16_t* out, int frames) {
-    if (!g_started) {
+    if (!g_started || !g_enabled.load()) {
         return;
     }
 

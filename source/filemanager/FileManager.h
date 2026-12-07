@@ -45,6 +45,15 @@ public:
     void ApproveOverwrite(const std::string& path);
     void ClearApprovedOverwrites();
 
+    static std::string BrickSensitiveRoot(const std::string& displayPath);
+    static bool IsBrickSensitivePath(const std::string& displayPath);
+
+    void ApproveBrickDelete(const std::string& path);
+    void ClearApprovedBrickDeletes();
+
+    void ApproveBrickRename(const std::string& path);
+    void ClearApprovedBrickRenames();
+
     static bool PathExists(const std::string& path, bool* isDirectory = nullptr);
 
     static std::string JoinPath(const std::string& dir, const std::string& name);
@@ -68,6 +77,11 @@ private:
     std::function<void()> mProgressCallback;
     CopyProgressCallback mCopyProgressCallback;
     std::vector<std::string> mApprovedOverwrites;
+    std::vector<std::string> mApprovedBrickDeletes;
+    std::vector<std::string> mApprovedBrickRenames;
+
+    bool IsBrickDeleteApproved(const std::string& path) const;
+    bool IsBrickRenameApproved(const std::string& path) const;
 
     OpResult PasteEntryInternal(const std::string& sourcePath, const std::string& destDir,
                                 bool isDirectory, uint64_t& bytesCopied, uint64_t totalBytes);

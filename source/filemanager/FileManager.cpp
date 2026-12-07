@@ -236,8 +236,78 @@ bool FileManager::NavigateUp() {
     return ScanDirectory(mCurrentPath);
 }
 
+std::string FileManager::BrickSensitiveRoot(const std::string& displayPath) {
+    static const char* kProtectedRoots[] = { "slccmpt01", "storage_slc", "storage_mlc" };
+    if (displayPath.size() < 2 || displayPath[0] != '/') {
+        return "";
+    }
+    size_t nextSlash = displayPath.find('/', 1);
+    std::string root = displayPath.substr(1, nextSlash == std::string::npos ? std::string::npos : nextSlash - 1);
+    for (const char* protectedRoot : kProtectedRoots) {
+        if (root == protectedRoot) {
+            return root;
+        }
+    }
+    return "";
+}
+
+bool FileManager::IsBrickSensitivePath(const std::string& displayPath) {
+    return !BrickSensitiveRoot(displayPath).empty();
+}
+
+void FileManager::ApproveBrickDelete(const std::string& path) {
+    if (std::find(mApprovedBrickDeletes.begin(), mApprovedBrickDeletes.end(), path) ==
+        mApprovedBrickDeletes.end()) {
+        mApprovedBrickDeletes.push_back(path);
+    }
+}
+
+void FileManager::ClearApprovedBrickDeletes() {
+    mApprovedBrickDeletes.clear();
+}
+
+static bool IsPathOrChildApproved(const std::vector<std::string>& approvals, const std::string& path) {
+    for (const auto& approved : approvals) {
+        if (path == approved) {
+            return true;
+        }
+        if (path.size() > approved.size() &&
+            path.compare(0, approved.size(), approved) == 0 &&
+            path[approved.size()] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FileManager::IsBrickDeleteApproved(const std::string& path) const {
+    return IsPathOrChildApproved(mApprovedBrickDeletes, path);
+}
+
+void FileManager::ApproveBrickRename(const std::string& path) {
+    if (std::find(mApprovedBrickRenames.begin(), mApprovedBrickRenames.end(), path) ==
+        mApprovedBrickRenames.end()) {
+        mApprovedBrickRenames.push_back(path);
+    }
+}
+
+void FileManager::ClearApprovedBrickRenames() {
+    mApprovedBrickRenames.clear();
+}
+
+bool FileManager::IsBrickRenameApproved(const std::string& path) const {
+    return IsPathOrChildApproved(mApprovedBrickRenames, path);
+}
+
 bool FileManager::DeleteEntry(const std::string& path, bool isDirectory) {
     WHBLogPrintf("Attempting to delete: %s (isDir: %d)", path.c_str(), isDirectory);
+
+    std::string brickRoot = BrickSensitiveRoot(path);
+    if (!brickRoot.empty() && !IsBrickDeleteApproved(path)) {
+        WHBLogPrintf("Refusing delete inside %s without confirmation: %s",
+                     brickRoot.c_str(), path.c_str());
+        return false;
+    }
 
     std::string realPath = PathConverter::ToRealPath(path);
     WHBLogPrintf("Real path for deletion: %s", realPath.c_str());
@@ -378,10 +448,12 @@ std::string FileManager::ResolveDestinationPath(const std::string& sourcePath, c
 
 void FileManager::ApproveOverwrite(const std::string& path) {
     mApprovedOverwrites.push_back(path);
+    ApproveBrickDelete(path);
 }
 
 void FileManager::ClearApprovedOverwrites() {
     mApprovedOverwrites.clear();
+    mApprovedBrickDeletes.clear();
 }
 
 FileManager::OpResult FileManager::ResolveDestinationConflict(const std::string& destPath,
@@ -663,6 +735,11 @@ bool FileManager::RenameEntry(const std::string& oldPath, const std::string& new
 
     std::string directory = oldPath.substr(0, lastSlash);
 
+    if (directory.empty() || directory == "/") {
+        WHBLogPrintf("Refusing to rename a top-level volume: %s", oldPath.c_str());
+        return false;
+    }
+
     std::string newPath = directory;
     if (newPath.back() != '/') {
         newPath += "/";
@@ -671,6 +748,16 @@ bool FileManager::RenameEntry(const std::string& oldPath, const std::string& new
 
     if (oldPath == newPath) {
         WHBLogPrintf("Source and destination are the same, skipping");
+        return false;
+    }
+
+    std::string brickRoot = BrickSensitiveRoot(oldPath);
+    if (brickRoot.empty()) {
+        brickRoot = BrickSensitiveRoot(newPath);
+    }
+    if (!brickRoot.empty() && !IsBrickRenameApproved(oldPath) && !IsBrickRenameApproved(newPath)) {
+        WHBLogPrintf("Refusing rename inside %s without confirmation: %s to %s",
+                     brickRoot.c_str(), oldPath.c_str(), newPath.c_str());
         return false;
     }
 

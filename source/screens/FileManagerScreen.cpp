@@ -42,11 +42,63 @@ static std::string BaseName(const std::string& path) {
     return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
 }
 
+static std::string BrickSensitiveRoot(const std::string& path) {
+    return FileManager::BrickSensitiveRoot(path);
+}
+
+static bool IsBrickSensitivePath(const std::string& path) {
+    return !BrickSensitiveRoot(path).empty();
+}
+
+static bool IsCreationRestrictedVolume(const std::string& path) {
+    static const char* kRestrictedRoots[] = {
+        "slccmpt01", "storage_slc", "storage_mlc",
+        "storage_odd_tickets", "storage_odd_updates", "storage_odd_content",
+        "storage_odd_content2", "storage_usb"
+    };
+    if (path.size() < 2 || path[0] != '/') {
+        return false;
+    }
+    size_t nextSlash = path.find('/', 1);
+    std::string root = path.substr(1, nextSlash == std::string::npos ? std::string::npos : nextSlash - 1);
+    for (const char* restrictedRoot : kRestrictedRoots) {
+        if (root == restrictedRoot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsPathOrChild(const std::string& path, const std::string& prefix) {
+    if (path == prefix) {
+        return true;
+    }
+    return path.size() > prefix.size() &&
+           path.compare(0, prefix.size(), prefix) == 0 &&
+           path[prefix.size()] == '/';
+}
+
+static bool IsEntryRestrictedPath(const std::string& path) {
+    static const char* kExemptPaths[] = {"/fs/vol/external01"};
+    static const char* kRestrictedPaths[] = {"/fs"};
+    for (const char* exemptPath : kExemptPaths) {
+        if (IsPathOrChild(path, exemptPath)) {
+            return false;
+        }
+    }
+    for (const char* restrictedPath : kRestrictedPaths) {
+        if (IsPathOrChild(path, restrictedPath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static constexpr int DATE_COLUMN_X = 1480;
 static constexpr int NAME_FONT_SIZE = 28;
 static constexpr int DATE_FONT_SIZE = 26;
 
-FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false) {
+FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false) {
     Settings::Initialize();
     
     mFileManager.ScanDirectory("/");
@@ -189,6 +241,10 @@ void FileManagerScreen::Draw() {
         DrawDeleteConfirmModal();
     }
     
+    if (mShowBrickWarningModal) {
+        DrawBrickWarningModal();
+    }
+    
     if (mShowOverwriteModal) {
         DrawOverwriteModal();
     }
@@ -247,6 +303,31 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
+    if (mShowBrickWarningModal) {
+        if (input.data.buttons_d & Input::BUTTON_LEFT || input.data.buttons_d & Input::BUTTON_RIGHT) {
+            mBrickWarningSelection = 1 - mBrickWarningSelection;
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            mShowBrickWarningModal = false;
+            if (mBrickWarningSelection == 1) {
+                if (mBrickWarningAction == BrickWarningAction::Rename) {
+                    PerformRename(mPendingRenamePath, mPendingRenameName);
+                } else {
+                    PerformPendingDelete();
+                }
+            } else {
+                CancelPendingBrickAction();
+            }
+            mBrickWarningSelection = 0;
+        }
+        if (input.data.buttons_d & Input::BUTTON_B) {
+            mShowBrickWarningModal = false;
+            mBrickWarningSelection = 0;
+            CancelPendingBrickAction();
+        }
+        return true;
+    }
+    
     if (mShowDeleteConfirmModal) {
         if (input.data.buttons_d & Input::BUTTON_LEFT || input.data.buttons_d & Input::BUTTON_RIGHT) {
             mDeleteConfirmSelection = 1 - mDeleteConfirmSelection;
@@ -254,25 +335,20 @@ bool FileManagerScreen::Update(Input &input) {
         if (input.data.buttons_d & Input::BUTTON_A) {
             mShowDeleteConfirmModal = false;
             if (mDeleteConfirmSelection == 1) {
-                for (size_t i = 0; i < mPendingDeletePaths.size(); i++) {
-                    mDeletionFileName = mPendingDeleteFileNames[i];
-                    mShowDeletionModal = true;
-                    Draw();
-                    Gfx::Render();
-                    mFileManager.DeleteEntry(mPendingDeletePaths[i], mPendingDeleteIsDirectories[i]);
-                    mShowDeletionModal = false;
+                if (Settings::GetBrickWarningEnabled() && PendingDeleteTargetsCriticalStorage()) {
+                    mBrickWarningAction = BrickWarningAction::Delete;
+                    mShowBrickWarningModal = true;
+                    mBrickWarningSelection = 0;
+                    return true;
                 }
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+                PerformPendingDelete();
+            } else {
+                ClearPendingDelete();
             }
-            mPendingDeletePaths.clear();
-            mPendingDeleteIsDirectories.clear();
-            mPendingDeleteFileNames.clear();
         }
         if (input.data.buttons_d & Input::BUTTON_B) {
             mShowDeleteConfirmModal = false;
-            mPendingDeletePaths.clear();
-            mPendingDeleteIsDirectories.clear();
-            mPendingDeleteFileNames.clear();
+            ClearPendingDelete();
         }
         return true;
     }
@@ -474,7 +550,7 @@ bool FileManagerScreen::Update(Input &input) {
                     mMultiClipboardIsMove = true;
                     mSelectionMode = false;
                     mSelectedIndices.clear();
-                } else if (mContextMenuSelection == 2) {
+                } else if (mContextMenuSelection == 2 && CanDeleteInCurrentPath()) {
                     // Delete Selected
                     mPendingDeletePaths.clear();
                     mPendingDeleteIsDirectories.clear();
@@ -508,19 +584,19 @@ bool FileManagerScreen::Update(Input &input) {
                     mSelectedIndices.clear();
                 }
             } else {
-                if (mContextMenuSelection == 0) {
+                if (mContextMenuSelection == 0 && CanCreateInCurrentPath()) {
                     Keyboard::RequestKeyboard("", "Enter filename", [this](bool confirmed, const std::string& text) {
                         if (confirmed && !text.empty()) {
                             CreateNewFile(text);
                         }
                     });
-                } else if (mContextMenuSelection == 1) {
+                } else if (mContextMenuSelection == 1 && CanCreateInCurrentPath()) {
                     Keyboard::RequestKeyboard("", "Enter folder name", [this](bool confirmed, const std::string& text) {
                         if (confirmed && !text.empty()) {
                             CreateNewFolder(text);
                         }
                     });
-                } else if (mContextMenuSelection == 2) {
+                } else if (mContextMenuSelection == 2 && CanSelectInCurrentPath()) {
                     // Select — enter selection mode and highlighted entry selected
                     mSelectionMode = true;
                     mSelectedIndices.clear();
@@ -528,7 +604,7 @@ bool FileManagerScreen::Update(Input &input) {
                     if (!entries.empty() && mSelectedIndex < entries.size()) {
                         mSelectedIndices.insert(mSelectedIndex);
                     }
-                } else if (mContextMenuSelection == 3) {
+                } else if (mContextMenuSelection == 3 && CanSelectInCurrentPath()) {
                     const auto& entries = mFileManager.GetEntries();
                     if (!entries.empty() && mSelectedIndex < entries.size()) {
                         const auto& entry = entries[mSelectedIndex];
@@ -536,7 +612,7 @@ bool FileManagerScreen::Update(Input &input) {
                         mClipboardIsDirectory = entry.isDirectory;
                         mClipboardIsMove = false;
                     }
-                } else if (mContextMenuSelection == 4) {
+                } else if (mContextMenuSelection == 4 && CanSelectInCurrentPath()) {
                     const auto& entries = mFileManager.GetEntries();
                     if (!entries.empty() && mSelectedIndex < entries.size()) {
                         const auto& entry = entries[mSelectedIndex];
@@ -544,9 +620,9 @@ bool FileManagerScreen::Update(Input &input) {
                         mClipboardIsDirectory = entry.isDirectory;
                         mClipboardIsMove = true;
                     }
-                } else if (mContextMenuSelection == 5) {
+                } else if (mContextMenuSelection == 5 && CanPasteInCurrentPath()) {
                     StartPaste();
-                } else if (mContextMenuSelection == 6) {
+                } else if (mContextMenuSelection == 6 && CanRenameInCurrentPath()) {
                     const auto& entries = mFileManager.GetEntries();
                     if (!entries.empty() && mSelectedIndex < entries.size()) {
                         const auto& entry = entries[mSelectedIndex];
@@ -567,12 +643,10 @@ bool FileManagerScreen::Update(Input &input) {
                                 return;
                             }
                             
-                            if (mFileManager.RenameEntry(entry.path, text)) {
-                                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
-                            }
+                            RequestRename(entry.path, text);
                         });
                     }
-                } else if (mContextMenuSelection == 7) {
+                } else if (mContextMenuSelection == 7 && CanDeleteInCurrentPath()) {
                     const auto& entries = mFileManager.GetEntries();
                     if (!entries.empty() && mSelectedIndex < entries.size()) {
                         const auto& entry = entries[mSelectedIndex];
@@ -862,6 +936,46 @@ bool FileManagerScreen::CanExtractSelectedEntry() const {
     return !entry.isDirectory && ArchiveExtractor::IsArchive(entry.name);
 }
 
+bool FileManagerScreen::CanDeleteInCurrentPath() const {
+    const std::string& path = mFileManager.GetCurrentPath();
+    if (IsEntryRestrictedPath(path)) {
+        return false;
+    }
+    return !path.empty() && path != "/";
+}
+
+bool FileManagerScreen::CanRenameInCurrentPath() const {
+    const std::string& path = mFileManager.GetCurrentPath();
+    if (IsEntryRestrictedPath(path)) {
+        return false;
+    }
+    return !path.empty() && path != "/";
+}
+
+bool FileManagerScreen::CanSelectInCurrentPath() const {
+    const std::string& path = mFileManager.GetCurrentPath();
+    if (IsEntryRestrictedPath(path)) {
+        return false;
+    }
+    return !path.empty() && path != "/";
+}
+
+bool FileManagerScreen::CanPasteInCurrentPath() const {
+    const std::string& path = mFileManager.GetCurrentPath();
+    if (IsEntryRestrictedPath(path)) {
+        return false;
+    }
+    return !path.empty() && path != "/";
+}
+
+bool FileManagerScreen::CanCreateInCurrentPath() const {
+    const std::string& path = mFileManager.GetCurrentPath();
+    if (IsEntryRestrictedPath(path)) {
+        return false;
+    }
+    return !path.empty() && path != "/" && !IsCreationRestrictedVolume(path);
+}
+
 void FileManagerScreen::DrawContextMenu() {
     int menuWidth = 400;
     bool canExtract = CanExtractSelectedEntry();
@@ -881,7 +995,20 @@ void FileManagerScreen::DrawContextMenu() {
                            "Delete"};
     const int pasteItemIndex = 5;
     const int extractItemIndex = 8;
-    bool canPaste = !mClipboardPath.empty() || !mMultiClipboardPaths.empty();
+    bool canPaste = (!mClipboardPath.empty() || !mMultiClipboardPaths.empty()) &&
+                     CanPasteInCurrentPath();
+    bool canDelete = CanDeleteInCurrentPath();
+    bool canCreate = CanCreateInCurrentPath();
+    bool canRename = CanRenameInCurrentPath();
+    bool canSelect = CanSelectInCurrentPath();
+    const int newFileItemIndex = 0;
+    const int newFolderItemIndex = 1;
+    const int selectItemIndex = 2;
+    const int copyItemIndex = 3;
+    const int moveItemIndex = 4;
+    const int renameItemIndex = 6;
+    const int deleteItemIndex = 7;
+    const int selectionDeleteItemIndex = 2;
     
     std::string extractLabel;
     if (canExtract) {
@@ -905,8 +1032,16 @@ void FileManagerScreen::DrawContextMenu() {
         }
         bool selected = (mContextMenuSelection == i);
         bool enabled = true;
-        if (!mSelectionMode && i == pasteItemIndex) {
+        if (!mSelectionMode && (i == newFileItemIndex || i == newFolderItemIndex)) {
+            enabled = canCreate;
+        } else if (!mSelectionMode && i == pasteItemIndex) {
             enabled = canPaste;
+        } else if (!mSelectionMode && (i == selectItemIndex || i == copyItemIndex || i == moveItemIndex)) {
+            enabled = canSelect;
+        } else if (!mSelectionMode && i == renameItemIndex) {
+            enabled = canRename;
+        } else if (i == (mSelectionMode ? selectionDeleteItemIndex : deleteItemIndex)) {
+            enabled = canDelete;
         }
         
         if (selected) {
@@ -985,9 +1120,7 @@ void FileManagerScreen::RunPendingAction(PendingAction action, const std::string
                                          const std::string& targetName) {
     switch (action) {
         case PendingAction::Rename:
-            if (mFileManager.RenameEntry(targetPath, targetName)) {
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
-            }
+            RequestRename(targetPath, targetName);
             break;
         case PendingAction::CreateFile:
             if (mFileManager.CreateFile(targetPath)) {
@@ -1189,6 +1322,186 @@ void FileManagerScreen::DrawDeleteConfirmModal() {
                Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
     Gfx::Print(deleteX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Delete", Gfx::ALIGN_CENTER);
+}
+
+bool FileManagerScreen::PendingDeleteTargetsCriticalStorage() const {
+    for (const auto& path : mPendingDeletePaths) {
+        if (IsBrickSensitivePath(path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void FileManagerScreen::ClearPendingDelete() {
+    mPendingDeletePaths.clear();
+    mPendingDeleteIsDirectories.clear();
+    mPendingDeleteFileNames.clear();
+}
+
+void FileManagerScreen::PerformPendingDelete() {
+    for (const auto& path : mPendingDeletePaths) {
+        mFileManager.ApproveBrickDelete(path);
+    }
+    for (size_t i = 0; i < mPendingDeletePaths.size(); i++) {
+        mDeletionFileName = mPendingDeleteFileNames[i];
+        mShowDeletionModal = true;
+        Draw();
+        Gfx::Render();
+        if (!mFileManager.DeleteEntry(mPendingDeletePaths[i], mPendingDeleteIsDirectories[i])) {
+            WHBLogPrintf("Delete failed: %s", mPendingDeletePaths[i].c_str());
+        }
+        mShowDeletionModal = false;
+    }
+    mFileManager.ClearApprovedBrickDeletes();
+    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+    ClearPendingDelete();
+}
+
+std::string FileManagerScreen::PendingDeleteVolumeText() const {
+    std::vector<std::string> roots;
+    for (const auto& path : mPendingDeletePaths) {
+        std::string root = BrickSensitiveRoot(path);
+        if (root.empty()) continue;
+        if (std::find(roots.begin(), roots.end(), root) == roots.end()) {
+            roots.push_back(root);
+        }
+    }
+    if (roots.empty()) {
+        return "system storage";
+    }
+    std::string text;
+    for (size_t i = 0; i < roots.size(); i++) {
+        if (i > 0) text += (i + 1 == roots.size()) ? " and " : ", ";
+        text += roots[i];
+    }
+    return text;
+}
+
+std::string FileManagerScreen::PendingBrickVolumeText() const {
+    if (mBrickWarningAction == BrickWarningAction::Rename) {
+        std::string root = BrickSensitiveRoot(mPendingRenamePath);
+        return root.empty() ? std::string("system storage") : root;
+    }
+    return PendingDeleteVolumeText();
+}
+
+std::string FileManagerScreen::BrickWarningSubject() const {
+    if (mBrickWarningAction == BrickWarningAction::Rename) {
+        if (mPendingRenamePath.empty()) {
+            return "";
+        }
+        return BaseName(mPendingRenamePath) + "  ->  " + mPendingRenameName;
+    }
+    if (mPendingDeleteFileNames.empty()) {
+        return "";
+    }
+    return mPendingDeletePaths.size() > 1
+        ? mPendingDeleteFileNames[0] + " (and " + std::to_string(mPendingDeleteFileNames.size() - 1) + " more)"
+        : mPendingDeleteFileNames[0];
+}
+
+void FileManagerScreen::CancelPendingBrickAction() {
+    if (mBrickWarningAction == BrickWarningAction::Rename) {
+        mPendingRenamePath.clear();
+        mPendingRenameName.clear();
+        mFileManager.ClearApprovedOverwrites();
+    } else {
+        ClearPendingDelete();
+    }
+    mBrickWarningAction = BrickWarningAction::Delete;
+}
+
+void FileManagerScreen::RequestRename(const std::string& oldPath, const std::string& newName) {
+    if (Settings::GetBrickWarningEnabled() && IsBrickSensitivePath(oldPath)) {
+        mPendingRenamePath = oldPath;
+        mPendingRenameName = newName;
+        mBrickWarningAction = BrickWarningAction::Rename;
+        mShowBrickWarningModal = true;
+        mBrickWarningSelection = 0;
+        return;
+    }
+    PerformRename(oldPath, newName);
+}
+
+void FileManagerScreen::PerformRename(const std::string& oldPath, const std::string& newName) {
+    if (IsBrickSensitivePath(oldPath)) {
+        mFileManager.ApproveBrickRename(oldPath);
+    }
+    bool renamed = mFileManager.RenameEntry(oldPath, newName);
+    mFileManager.ClearApprovedBrickRenames();
+    mFileManager.ClearApprovedOverwrites();
+    mPendingRenamePath.clear();
+    mPendingRenameName.clear();
+    mBrickWarningAction = BrickWarningAction::Delete;
+    if (!renamed) {
+        WHBLogPrintf("Rename failed: %s", oldPath.c_str());
+        return;
+    }
+    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+}
+
+void FileManagerScreen::DrawBrickWarningModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+    
+    int modalWidth = 1000;
+    int modalHeight = 360;
+    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
+    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+    
+    Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
+    
+    const bool renaming = (mBrickWarningAction == BrickWarningAction::Rename);
+    const std::string brickLine = renaming
+        ? std::string("You are renaming an entry inside ") + PendingBrickVolumeText() + "."
+        : std::string("You are deleting from ") + PendingBrickVolumeText() + ".";
+    const std::string brickConsequence = renaming
+        ? "Renaming the wrong entries here can brick your console permanently."
+        : "Removing the wrong files here can brick your console permanently.";
+    const std::string brickQuestion = renaming
+        ? "Are you sure you want to rename this?"
+        : "Are you sure you want to delete this?";
+    
+    const SDL_Color warningColor = {0xff, 0x50, 0x50, 0xff};
+    
+    Gfx::Print(modalX + modalWidth / 2, modalY + 40, 30,
+               warningColor, "WARNING: Console brick risk", Gfx::ALIGN_CENTER);
+    
+    Gfx::Print(modalX + modalWidth / 2, modalY + 90, 26,
+               Gfx::COLOR_WHITE, brickLine, Gfx::ALIGN_CENTER);
+    
+    Gfx::Print(modalX + modalWidth / 2, modalY + 130, 26,
+               Gfx::COLOR_WHITE, brickConsequence, Gfx::ALIGN_CENTER);
+    
+    Gfx::Print(modalX + modalWidth / 2, modalY + 170, 26,
+               Gfx::COLOR_WHITE, brickQuestion, Gfx::ALIGN_CENTER);
+    
+    std::string name = BrickWarningSubject();
+    if (!name.empty()) {
+        Gfx::Print(modalX + modalWidth / 2, modalY + 210, 28,
+                   Gfx::COLOR_ALT_TEXT,
+                   Gfx::TruncateToWidth(name, 28, modalWidth - 80),
+                   Gfx::ALIGN_CENTER);
+    }
+    
+    int buttonY = modalY + 265;
+    int buttonWidth = 260;
+    int buttonHeight = 60;
+    int buttonSpacing = 50;
+    int cancelX = modalX + (modalWidth / 2) - buttonWidth - (buttonSpacing / 2);
+    int deleteX = modalX + (modalWidth / 2) + (buttonSpacing / 2);
+    
+    if (mBrickWarningSelection == 0) {
+        Gfx::DrawRectFilled(cancelX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
+        Gfx::DrawRectFilled(deleteX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
+    } else {
+        Gfx::DrawRectFilled(cancelX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
+        Gfx::DrawRectFilled(deleteX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
+    }
+    Gfx::Print(cancelX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 26,
+               Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
+    Gfx::Print(deleteX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 26,
+               Gfx::COLOR_WHITE, renaming ? "Rename Anyway" : "Delete Anyway", Gfx::ALIGN_CENTER);
 }
 
 void FileManagerScreen::DrawOverwriteModal() {

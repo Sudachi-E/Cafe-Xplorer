@@ -4,6 +4,11 @@
 
 namespace bgm {
 
+bool available();
+
+bool enabled();
+void set_enabled(bool on);
+
 bool start();
 void stop();
 bool active();

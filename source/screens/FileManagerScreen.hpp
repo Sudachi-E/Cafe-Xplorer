@@ -31,6 +31,11 @@ private:
         CreateFolder
     };
 
+    enum class BrickWarningAction {
+        Delete,
+        Rename
+    };
+
     FileManager mFileManager;
     size_t mSelectedIndex;
     size_t mScrollOffset;
@@ -74,6 +79,12 @@ private:
     std::vector<bool> mPendingDeleteIsDirectories;
     std::vector<std::string> mPendingDeleteFileNames;
 
+    bool mShowBrickWarningModal;
+    int mBrickWarningSelection;
+    BrickWarningAction mBrickWarningAction;
+    std::string mPendingRenamePath;
+    std::string mPendingRenameName;
+
     bool mShowOverwriteModal;
     int mOverwriteSelection;
     std::vector<std::string> mPendingOverwritePaths;
@@ -109,8 +120,23 @@ private:
     static void DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color);
     void DrawContextMenu();
     bool CanExtractSelectedEntry() const;
+    bool CanDeleteInCurrentPath() const;
+    bool CanRenameInCurrentPath() const;
+    bool CanSelectInCurrentPath() const;
+    bool CanPasteInCurrentPath() const;
+    bool CanCreateInCurrentPath() const;
     void DrawDeletionModal();
     void DrawDeleteConfirmModal();
+    void DrawBrickWarningModal();
+    bool PendingDeleteTargetsCriticalStorage() const;
+    std::string PendingDeleteVolumeText() const;
+    std::string PendingBrickVolumeText() const;
+    std::string BrickWarningSubject() const;
+    void CancelPendingBrickAction();
+    void RequestRename(const std::string& oldPath, const std::string& newName);
+    void PerformRename(const std::string& oldPath, const std::string& newName);
+    void PerformPendingDelete();
+    void ClearPendingDelete();
     void DrawOverwriteModal();
     void DrawLoadingModal();
     void DrawLaunchConfirmModal();

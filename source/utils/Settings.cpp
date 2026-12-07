@@ -10,6 +10,8 @@ bool Settings::sShowHiddenFiles = false;
 DateFormat Settings::sDateFormat = DateFormat::DayMonthYear;
 KeyboardType Settings::sKeyboardType = KeyboardType::System;
 bool Settings::sSfxEnabled = true;
+bool Settings::sBgmEnabled = true;
+bool Settings::sBrickWarningEnabled = true;
 bool Settings::sInitialized = false;
 
 std::string Settings::GetSettingsPath() {
@@ -38,6 +40,8 @@ void Settings::Load() {
         sDateFormat = DateFormat::DayMonthYear;
         sKeyboardType = KeyboardType::System;
         sSfxEnabled = true;
+        sBgmEnabled = true;
+        sBrickWarningEnabled = true;
         return;
     }
     
@@ -73,6 +77,14 @@ void Settings::Load() {
             std::string value = line.substr(12);
             sSfxEnabled = (value == "1" || value == "true");
             WHBLogPrintf("Loaded setting: sfx_enabled = %d", sSfxEnabled);
+        } else if (line.find("bgm_enabled=") == 0) {
+            std::string value = line.substr(12);
+            sBgmEnabled = (value == "1" || value == "true");
+            WHBLogPrintf("Loaded setting: bgm_enabled = %d", sBgmEnabled);
+        } else if (line.find("brick_warning_enabled=") == 0) {
+            std::string value = line.substr(22);
+            sBrickWarningEnabled = (value == "1" || value == "true");
+            WHBLogPrintf("Loaded setting: brick_warning_enabled = %d", sBrickWarningEnabled);
         }
     }
     
@@ -94,6 +106,8 @@ void Settings::Save() {
     file << "date_format=" << (sDateFormat == DateFormat::DayMonthYear ? "1" : "0") << std::endl;
     file << "keyboard_type=" << (sKeyboardType == KeyboardType::Custom ? "1" : "0") << std::endl;
     file << "sfx_enabled=" << (sSfxEnabled ? "1" : "0") << std::endl;
+    file << "bgm_enabled=" << (sBgmEnabled ? "1" : "0") << std::endl;
+    file << "brick_warning_enabled=" << (sBrickWarningEnabled ? "1" : "0") << std::endl;
     file.close();
 
     WHBLogPrintf("Settings saved successfully to: %s", settingsPath.c_str());
@@ -105,6 +119,8 @@ void Settings::Save() {
     WHBLogPrintf("  keyboard_type = %s",
                  sKeyboardType == KeyboardType::Custom ? "Custom" : "System");
     WHBLogPrintf("  sfx_enabled = %d", sSfxEnabled);
+    WHBLogPrintf("  bgm_enabled = %d", sBgmEnabled);
+    WHBLogPrintf("  brick_warning_enabled = %d", sBrickWarningEnabled);
 }
 
 bool Settings::GetFullFilesystemAccess() {
@@ -159,4 +175,22 @@ bool Settings::GetSfxEnabled() {
 
 void Settings::SetSfxEnabled(bool enabled) {
     sSfxEnabled = enabled;
+}
+
+bool Settings::GetBgmEnabled() {
+    if (!sInitialized) Initialize();
+    return sBgmEnabled;
+}
+
+void Settings::SetBgmEnabled(bool enabled) {
+    sBgmEnabled = enabled;
+}
+
+bool Settings::GetBrickWarningEnabled() {
+    if (!sInitialized) Initialize();
+    return sBrickWarningEnabled;
+}
+
+void Settings::SetBrickWarningEnabled(bool enabled) {
+    sBrickWarningEnabled = enabled;
 }

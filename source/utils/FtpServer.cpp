@@ -1,5 +1,7 @@
 #include "FtpServer.hpp"
 #include "../filemanager/PathConverter.hpp"
+#include "../filemanager/FileManager.h"
+#include "Settings.hpp"
 #include <coreinit/time.h>
 #include <nn/acp.h>
 #include <whb/log.h>
@@ -235,6 +237,18 @@ static std::string FtpResolvePath(const std::string& displayPath) {
     return real;
 }
 
+static std::string FtpBrickSensitiveRoot(const std::string& displayPath) {
+    return FileManager::BrickSensitiveRoot(displayPath);
+}
+
+static std::string FtpRenameBrickRoot(const std::string& sourcePath, const std::string& destPath) {
+    std::string root = FileManager::BrickSensitiveRoot(sourcePath);
+    if (root.empty()) {
+        root = FileManager::BrickSensitiveRoot(destPath);
+    }
+    return root;
+}
+
 void FtpServer::HandleClient(int clientSock, const char* clientIP) {
     WHBLogPrintf("[FTP] Client connected from %s", clientIP);
     ACPTurnOnDrcLed(0, 3);
@@ -243,6 +257,9 @@ void FtpServer::HandleClient(int clientSock, const char* clientIP) {
 
     int dataListenSock = -1;
     std::string renamePath;
+    std::string brickPendingCmd;
+    std::string brickPendingArg;
+    std::string brickPendingCwd;
 
     SendReply(clientSock, 220, "Cafe-Xplorer FTP ready");
 
@@ -265,6 +282,16 @@ void FtpServer::HandleClient(int clientSock, const char* clientIP) {
         for (auto& c : cmd) c = toupper((unsigned char)c);
 
         WHBLogPrintf("[FTP] CMD: %s ARG: '%s' CWD: '%s'", cmd.c_str(), arg.c_str(), cwd.c_str());
+
+        bool brickDeleteConfirmed = !brickPendingCmd.empty() &&
+                                    brickPendingCmd == cmd &&
+                                    brickPendingArg == arg &&
+                                    brickPendingCwd == cwd;
+        if (!brickPendingCmd.empty() && !brickDeleteConfirmed) {
+            brickPendingCmd.clear();
+            brickPendingArg.clear();
+            brickPendingCwd.clear();
+        }
 
         if (cmd == "USER" || cmd == "PASS") {
             SendReply(clientSock, 230, "Login successful");
@@ -564,9 +591,24 @@ void FtpServer::HandleClient(int clientSock, const char* clientIP) {
                 if (cwd != "/") path = cwd + "/" + path;
                 else path = "/" + path;
             }
-            if (remove(FtpResolvePath(path).c_str()) == 0) {
+            std::string brickRoot = FtpBrickSensitiveRoot(path);
+            if (!brickDeleteConfirmed && Settings::GetBrickWarningEnabled() && !brickRoot.empty()) {
+                brickPendingCmd = cmd;
+                brickPendingArg = arg;
+                brickPendingCwd = cwd;
+                WHBLogPrintf("[FTP] Brick-sensitive delete refused once: %s", path.c_str());
+                SendReply(clientSock, 450, "Brick risk: this path is inside " + brickRoot + ". "
+                                          "Deleting the wrong files here can brick this console permanently. "
+                                          "Send the same DELE command again to confirm.");
+            } else if (remove(FtpResolvePath(path).c_str()) == 0) {
+                brickPendingCmd.clear();
+                brickPendingArg.clear();
+                brickPendingCwd.clear();
                 SendReply(clientSock, 250, "Delete successful");
             } else {
+                brickPendingCmd.clear();
+                brickPendingArg.clear();
+                brickPendingCwd.clear();
                 SendReply(clientSock, 550, "Delete failed");
             }
         } else if (cmd == "RMD") {
@@ -576,9 +618,24 @@ void FtpServer::HandleClient(int clientSock, const char* clientIP) {
                 if (cwd != "/") path = cwd + "/" + path;
                 else path = "/" + path;
             }
-            if (rmdir(FtpResolvePath(path).c_str()) == 0) {
+            std::string brickRoot = FtpBrickSensitiveRoot(path);
+            if (!brickDeleteConfirmed && Settings::GetBrickWarningEnabled() && !brickRoot.empty()) {
+                brickPendingCmd = cmd;
+                brickPendingArg = arg;
+                brickPendingCwd = cwd;
+                WHBLogPrintf("[FTP] Brick-sensitive RMD refused once: %s", path.c_str());
+                SendReply(clientSock, 450, "Brick risk: this path is inside " + brickRoot + ". "
+                                          "Deleting the wrong files here can brick the console permanently. "
+                                          "Send the same RMD command again to confirm.");
+            } else if (rmdir(FtpResolvePath(path).c_str()) == 0) {
+                brickPendingCmd.clear();
+                brickPendingArg.clear();
+                brickPendingCwd.clear();
                 SendReply(clientSock, 250, "RMD successful");
             } else {
+                brickPendingCmd.clear();
+                brickPendingArg.clear();
+                brickPendingCwd.clear();
                 SendReply(clientSock, 550, "RMD failed");
             }
         } else if (cmd == "MKD") {
@@ -601,10 +658,13 @@ void FtpServer::HandleClient(int clientSock, const char* clientIP) {
                 if (cwd != "/") renamePath = cwd + "/" + renamePath;
                 else renamePath = "/" + renamePath;
             }
-            std::string resolvedSrc = FtpResolvePath(renamePath);
+            if (renamePath.find('/', 1) == std::string::npos) {
+                renamePath.clear();
+                SendReply(clientSock, 550, "Cannot rename a volume root");
+                continue;
+            }
             struct stat st;
-            if (stat(resolvedSrc.c_str(), &st) == 0) {
-                renamePath = resolvedSrc;
+            if (stat(FtpResolvePath(renamePath).c_str(), &st) == 0) {
                 SendReply(clientSock, 350, "RNFR accepted");
             } else {
                 renamePath.clear();
@@ -621,13 +681,29 @@ void FtpServer::HandleClient(int clientSock, const char* clientIP) {
                 if (cwd != "/") newPath = cwd + "/" + newPath;
                 else newPath = "/" + newPath;
             }
-            std::string resolvedDst = FtpResolvePath(newPath);
-            if (rename(renamePath.c_str(), resolvedDst.c_str()) == 0) {
+            std::string brickRoot = FtpRenameBrickRoot(renamePath, newPath);
+            if (!brickDeleteConfirmed && Settings::GetBrickWarningEnabled() && !brickRoot.empty()) {
+                brickPendingCmd = cmd;
+                brickPendingArg = arg;
+                brickPendingCwd = cwd;
+                WHBLogPrintf("[FTP] Brick-sensitive RNTO refused once: %s -> %s",
+                             renamePath.c_str(), newPath.c_str());
+                SendReply(clientSock, 450, "Brick risk: this rename touches " + brickRoot + ". "
+                                          "Renaming the wrong entries here can brick the console permanently. "
+                                          "Send the same RNTO command again to confirm.");
+            } else if (rename(FtpResolvePath(renamePath).c_str(), FtpResolvePath(newPath).c_str()) == 0) {
+                brickPendingCmd.clear();
+                brickPendingArg.clear();
+                brickPendingCwd.clear();
                 SendReply(clientSock, 250, "Rename successful");
+                renamePath.clear();
             } else {
+                brickPendingCmd.clear();
+                brickPendingArg.clear();
+                brickPendingCwd.clear();
                 SendReply(clientSock, 550, "Rename failed");
+                renamePath.clear();
             }
-            renamePath.clear();
         } else if (cmd == "MDTM") {
             std::string path = arg;
             if (path.empty()) { SendReply(clientSock, 501, "No path"); continue; }
