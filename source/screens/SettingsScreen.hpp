@@ -24,6 +24,7 @@ private:
     bool mShowHiddenFiles;
     DateFormat mDateFormat;
     KeyboardType mKeyboardType;
+    bool mSfxEnabled;
     bool mShowFtpResult;
     int mFtpModalOption;
     std::string mFtpResultIP;
@@ -33,6 +34,7 @@ private:
     void ToggleShowHiddenFiles();
     void ToggleDateFormat();
     void ToggleKeyboardType();
+    void ToggleSfx();
     void SaveSettings();
     void LoadSettings();
 };

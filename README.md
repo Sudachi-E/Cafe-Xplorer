@@ -59,6 +59,9 @@ A multi-purpose file manager for the Nintendo Wii U.
 - Seek forward/backward (10 seconds)
 - Progress bar with time display
 
+### Background Music
+- Drop a file named `backgroundmusic.mp3` into `sd:/wiiu/apps/Cafe-Xplorer/`
+
 ## Screenshots
 
 ### File Browser

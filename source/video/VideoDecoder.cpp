@@ -898,9 +898,7 @@ void VideoDecoder::Close() {
         SDL_WaitThread(mAudioThread, nullptr);
         mAudioThread = nullptr;
     }
-
-    audio::shutdown();
-
+    
     ReleaseBoundFrames();
 
     if (mQueueMutex) {

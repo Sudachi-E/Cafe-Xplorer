@@ -1,5 +1,8 @@
 #include "Gfx.hpp"
 #include "Screen.hpp"
+#include "audio/AudioMixer.hpp"
+#include "audio/Bgm.hpp"
+#include "audio/Sfx.hpp"
 #include "input/CombinedInput.h"
 #include "input/VPADInput.h"
 #include "input/WPADInput.h"
@@ -56,6 +59,14 @@ int main(int argc, char const *argv[]) {
     }
     
     WHBLogPrintf("Graphics initialized");
+
+    if (!audio::init()) {
+        WHBLogPrintf("No audio output, UI sounds disabled");
+    } else {
+        sfx::set_enabled(Settings::GetSfxEnabled());
+        bgm::start();
+        WHBLogPrintf("Audio enabled: sfx=%d bgm=%d", Settings::GetSfxEnabled(), bgm::active());
+    }
 
     Keyboard::Init();
     WHBLogPrintf("Keyboard initialized");
@@ -136,6 +147,10 @@ int main(int argc, char const *argv[]) {
     
     Keyboard::Shutdown();
     WHBLogPrintf("Keyboard shutdown complete");
+
+    bgm::stop();
+    audio::shutdown();
+    WHBLogPrintf("Audio shutdown complete");
     
     Gfx::Shutdown();
     WHBLogPrintf("Graphics shutdown complete");

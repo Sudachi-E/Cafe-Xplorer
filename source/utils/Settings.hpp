@@ -27,6 +27,8 @@ public:
     static void SetDateFormat(DateFormat format);
     static KeyboardType GetKeyboardType();
     static void SetKeyboardType(KeyboardType type);
+    static bool GetSfxEnabled();
+    static void SetSfxEnabled(bool enabled);
     
 private:
     static bool sFullFilesystemAccess;
@@ -34,6 +36,7 @@ private:
     static bool sShowHiddenFiles;
     static DateFormat sDateFormat;
     static KeyboardType sKeyboardType;
+    static bool sSfxEnabled;
     static bool sInitialized;
     static std::string GetSettingsPath();
     static std::string GetSavePath();

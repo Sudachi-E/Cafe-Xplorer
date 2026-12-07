@@ -1,11 +1,12 @@
 #include "SettingsScreen.hpp"
 #include "../Gfx.hpp"
+#include "../audio/Sfx.hpp"
 #include "../utils/Settings.hpp"
 #include "../utils/FtpServer.hpp"
 #include <whb/log.h>
 
 static constexpr int CARD_W       = 860;
-static constexpr int CARD_H       = 610;
+static constexpr int CARD_H       = 810;
 static constexpr int CARD_RADIUS  = 20;
 static constexpr int ROW_H        = 90;
 static constexpr int ROW_RADIUS   = 12;
@@ -37,6 +38,7 @@ SettingsScreen::SettingsScreen()
     , mShowHiddenFiles(false)
     , mDateFormat(DateFormat::DayMonthYear)
     , mKeyboardType(KeyboardType::System)
+    , mSfxEnabled(true)
     , mShowFtpResult(false)
     , mFtpModalOption(0)
 {
@@ -49,6 +51,7 @@ void SettingsScreen::LoadSettings() {
     mShowHiddenFiles = Settings::GetShowHiddenFiles();
     mDateFormat = Settings::GetDateFormat();
     mKeyboardType = Settings::GetKeyboardType();
+    mSfxEnabled = Settings::GetSfxEnabled();
 }
 
 void SettingsScreen::SaveSettings() {
@@ -57,12 +60,16 @@ void SettingsScreen::SaveSettings() {
     Settings::SetShowHiddenFiles(mShowHiddenFiles);
     Settings::SetDateFormat(mDateFormat);
     Settings::SetKeyboardType(mKeyboardType);
+    Settings::SetSfxEnabled(mSfxEnabled);
     Settings::Save();
+    
+    sfx::set_enabled(mSfxEnabled);
     mSettingsChanged = true;
-    WHBLogPrintf("Settings saved: full_filesystem_access=%d ftp_server_enabled=%d show_hidden_files=%d date_format=%s keyboard_type=%s",
+    WHBLogPrintf("Settings saved: full_filesystem_access=%d ftp_server_enabled=%d show_hidden_files=%d date_format=%s keyboard_type=%s sfx=%d",
                  mFullFilesystemAccess, mFtpServerEnabled, mShowHiddenFiles,
                  mDateFormat == DateFormat::DayMonthYear ? "DD/MM/YYYY" : "MM/DD/YYYY",
-                 mKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+                 mKeyboardType == KeyboardType::Custom ? "Custom" : "System",
+                 mSfxEnabled);
 }
 
 void SettingsScreen::ToggleFullFilesystemAccess() {
@@ -92,6 +99,12 @@ void SettingsScreen::ToggleKeyboardType() {
                       : KeyboardType::System;
     WHBLogPrintf("Toggled keyboard type: %s",
                  mKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+    SaveSettings();
+}
+
+void SettingsScreen::ToggleSfx() {
+    mSfxEnabled = !mSfxEnabled;
+    WHBLogPrintf("Toggled sound effects: %d", mSfxEnabled);
     SaveSettings();
 }
 
@@ -181,6 +194,7 @@ void SettingsScreen::Draw() {
           mKeyboardType == KeyboardType::Custom,
           "",
           mKeyboardType == KeyboardType::Custom ? "Custom" : "System" },
+        { "Sound Effects", "Blips for moving and selecting", mSfxEnabled, "", nullptr },
     };
     const int rowCount = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
 
@@ -292,7 +306,7 @@ bool SettingsScreen::Update(Input& input) {
         return true;
     }
 
-    constexpr int OPTION_COUNT = 5;
+    constexpr int OPTION_COUNT = 6;
 
     if (input.data.buttons_d & Input::BUTTON_DOWN) {
         mSelectedOption = (mSelectedOption + 1) % OPTION_COUNT;
@@ -312,6 +326,8 @@ bool SettingsScreen::Update(Input& input) {
             ToggleDateFormat();
         } else if (mSelectedOption == 4) {
             ToggleKeyboardType();
+        } else if (mSelectedOption == 5) {
+            ToggleSfx();
         }
     }
 

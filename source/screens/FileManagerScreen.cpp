@@ -13,6 +13,7 @@
 #include "../utils/FilesystemManager.hpp"
 #include "../utils/ArchiveExtractor.hpp"
 #include "../filemanager/PathConverter.hpp"
+#include "../audio/Sfx.hpp"
 #include <whb/log.h>
 #include <dirent.h>
 #include <sstream>
@@ -423,6 +424,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (input.data.buttons_d & (Input::BUTTON_X | Input::BUTTON_PLUS)) {
         mShowContextMenu = !mShowContextMenu;
         mContextMenuSelection = 0;
+        sfx::play(mShowContextMenu ? sfx::Id::Select : sfx::Id::Back);
         return true;
     }
     
@@ -431,13 +433,16 @@ bool FileManagerScreen::Update(Input &input) {
     if (mShowContextMenu) {
         if (input.data.buttons_d & Input::BUTTON_DOWN) {
             mContextMenuSelection = (mContextMenuSelection + 1) % contextMenuOptionCount;
+            sfx::play(sfx::Id::Move);
         }
         if (input.data.buttons_d & Input::BUTTON_UP) {
             mContextMenuSelection = (mContextMenuSelection - 1 + contextMenuOptionCount) % contextMenuOptionCount;
+            sfx::play(sfx::Id::Move);
         }
         
         if (input.data.buttons_d & Input::BUTTON_A) {
             mShowContextMenu = false;
+            sfx::play(sfx::Id::Select);
             
             if (mSelectionMode) {
                 const auto& selEntries = mFileManager.GetEntries();
@@ -588,6 +593,7 @@ bool FileManagerScreen::Update(Input &input) {
         
         if (input.data.buttons_d & Input::BUTTON_B) {
             mShowContextMenu = false;
+            sfx::play(sfx::Id::Back);
         }
         return true;
     }
@@ -629,6 +635,7 @@ bool FileManagerScreen::Update(Input &input) {
         }
 
         if (navDelta != 0) {
+            sfx::play(sfx::Id::Move);
             int steps = std::min(std::abs(navDelta), (int)entries.size());
             int dir   = (navDelta > 0) ? 1 : -1;
             for (int s = 0; s < steps; s++) {
@@ -644,6 +651,7 @@ bool FileManagerScreen::Update(Input &input) {
     
     if (input.data.buttons_d & Input::BUTTON_A) {
         if (!entries.empty() && mSelectedIndex < entries.size()) {
+            sfx::play(sfx::Id::Select);
             if (mSelectionMode) {
                 size_t idx = mSelectedIndex;
                 if (mSelectedIndices.count(idx)) {
@@ -708,10 +716,12 @@ bool FileManagerScreen::Update(Input &input) {
         if (mSelectionMode) {
             mSelectionMode = false;
             mSelectedIndices.clear();
+            sfx::play(sfx::Id::Back);
             return true;
         }
         std::string currentPath = mFileManager.GetCurrentPath();
         if (currentPath != "/" && !currentPath.empty()) {
+            sfx::play(sfx::Id::Back);
             mLoadingPath = "..";
             mLoadingStartTime = OSGetSystemTime();
             mShowLoadingModal = false;

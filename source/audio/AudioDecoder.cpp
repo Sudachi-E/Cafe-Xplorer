@@ -1,4 +1,5 @@
 #include "AudioDecoder.hpp"
+#include "AudioMixer.hpp"
 #include <whb/log.h>
 #include <cstring>
 #include <algorithm>
@@ -322,6 +323,8 @@ bool AudioDecoder::Seek(double seconds) {
 void AudioDecoder::StartAudio() {
     if (mAudioDevice > 0) return;
 
+    audio::shutdown();
+
     SDL_AudioSpec want{}, got{};
     want.freq     = 44100;
     want.format   = AUDIO_S16SYS;
@@ -333,6 +336,7 @@ void AudioDecoder::StartAudio() {
     mAudioDevice = SDL_OpenAudioDevice(nullptr, 0, &want, &got, 0);
     if (mAudioDevice == 0) {
         WHBLogPrintf("AudioDecoder::StartAudio: SDL_OpenAudioDevice failed: %s", SDL_GetError());
+        audio::init();
         return;
     }
 
@@ -346,6 +350,7 @@ void AudioDecoder::StopAudio() {
     if (mAudioDevice > 0) {
         SDL_CloseAudioDevice(mAudioDevice);
         mAudioDevice = 0;
+        audio::init();
         WHBLogPrintf("AudioDecoder::StopAudio: Device closed");
     }
     mPaused = false;

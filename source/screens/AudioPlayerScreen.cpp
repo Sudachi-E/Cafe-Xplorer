@@ -1,6 +1,7 @@
 #include "AudioPlayerScreen.hpp"
 #include "../Gfx.hpp"
 #include "../filemanager/PathConverter.hpp"
+#include "../audio/AudioMixer.hpp"
 #include <whb/log.h>
 #include <SDL2/SDL_mixer.h>
 #include <algorithm>
@@ -14,10 +15,12 @@ AudioPlayerScreen::AudioPlayerScreen(const std::string& audioPath)
 
     if (!UseFFmpeg()) {
         WHBLogPrintf("AudioPlayerScreen: Initializing SDL_mixer");
+        audio::shutdown();
         if (Mix_OpenAudio(44100, MIX_DEFAULT_FORMAT, 2, 2048) < 0) {
             WHBLogPrintf("AudioPlayerScreen: SDL_mixer init failed: %s", Mix_GetError());
             mLoadError    = true;
             mErrorMessage = std::string("Failed to open audio device: ") + Mix_GetError();
+            audio::init();
         } else {
             WHBLogPrintf("AudioPlayerScreen: SDL_mixer initialized");
         }
@@ -39,6 +42,7 @@ AudioPlayerScreen::~AudioPlayerScreen() {
     if (!UseFFmpeg()) {
         Mix_CloseAudio();
         WHBLogPrintf("AudioPlayerScreen: Closed SDL_mixer");
+        audio::init();
     }
 }
 

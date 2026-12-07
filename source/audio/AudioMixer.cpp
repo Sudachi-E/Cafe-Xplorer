@@ -1,4 +1,6 @@
 #include "AudioMixer.hpp"
+#include "Sfx.hpp"
+#include "Bgm.hpp"
 
 #include <SDL2/SDL.h>
 #include <whb/log.h>
@@ -34,6 +36,11 @@ uint64_t g_cb_read_start = 0;
 Uint64 g_cb_time = 0;
 bool g_clock_valid = false;
 
+int16_t mix_saturate(int16_t a, int16_t b) {
+    int sum = (int) a + (int) b;
+    return (int16_t) std::clamp(sum, -32768, 32767);
+}
+
 const Marker* marker_at(uint64_t frame) {
     for (auto it = g_markers.rbegin(); it != g_markers.rend(); ++it) {
         if (it->frame <= frame) {
@@ -48,6 +55,14 @@ void callback(void*, Uint8* out_bytes, int len) {
     int frames = len / (int) (sizeof(int16_t) * CHANNELS);
     std::fill(out, out + frames * CHANNELS, 0);
 
+    // UI sounds are mixed over the stream, even while it is paused
+    sfx::render(out, frames);
+
+    // background music loops steps aside while a stream plays
+    if (stream_paused()) {
+        bgm::render(out, frames);
+    }
+
     std::lock_guard<std::mutex> lk(g_m);
 
     g_cb_read_start = g_read;
@@ -61,8 +76,8 @@ void callback(void*, Uint8* out_bytes, int len) {
     int n = (int) std::min<uint64_t>(avail, frames);
     for (int i = 0; i < n; i++) {
         size_t idx = (size_t) ((g_read + i) % RING_FRAMES) * CHANNELS;
-        out[i * 2] = g_ring[idx];
-        out[i * 2 + 1] = g_ring[idx + 1];
+        out[i * 2] = mix_saturate(out[i * 2], g_ring[idx]);
+        out[i * 2 + 1] = mix_saturate(out[i * 2 + 1], g_ring[idx + 1]);
     }
     if (n > 0) {
         g_read += n;
@@ -100,6 +115,9 @@ bool init() {
     if (have.freq != RATE || have.channels != CHANNELS || have.format != AUDIO_S16SYS) {
         WHBLogPrintf("[AUDIO] Got %d Hz, %d ch, fmt %x", have.freq, have.channels, have.format);
     }
+
+    // Drop anything queued before there's an output to play it on
+    sfx::stop_all();
 
     SDL_PauseAudioDevice(g_dev, 0);
     WHBLogPrintf("[AUDIO] Output %d Hz, %d frames a callback", have.freq, have.samples);

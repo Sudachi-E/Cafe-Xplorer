@@ -9,6 +9,7 @@ bool Settings::sFtpServerEnabled = false;
 bool Settings::sShowHiddenFiles = false;
 DateFormat Settings::sDateFormat = DateFormat::DayMonthYear;
 KeyboardType Settings::sKeyboardType = KeyboardType::System;
+bool Settings::sSfxEnabled = true;
 bool Settings::sInitialized = false;
 
 std::string Settings::GetSettingsPath() {
@@ -36,6 +37,7 @@ void Settings::Load() {
         sShowHiddenFiles = false;
         sDateFormat = DateFormat::DayMonthYear;
         sKeyboardType = KeyboardType::System;
+        sSfxEnabled = true;
         return;
     }
     
@@ -67,6 +69,10 @@ void Settings::Load() {
                               : KeyboardType::System;
             WHBLogPrintf("Loaded setting: keyboard_type = %s",
                          sKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+        } else if (line.find("sfx_enabled=") == 0) {
+            std::string value = line.substr(12);
+            sSfxEnabled = (value == "1" || value == "true");
+            WHBLogPrintf("Loaded setting: sfx_enabled = %d", sSfxEnabled);
         }
     }
     
@@ -87,6 +93,7 @@ void Settings::Save() {
     file << "show_hidden_files=" << (sShowHiddenFiles ? "1" : "0") << std::endl;
     file << "date_format=" << (sDateFormat == DateFormat::DayMonthYear ? "1" : "0") << std::endl;
     file << "keyboard_type=" << (sKeyboardType == KeyboardType::Custom ? "1" : "0") << std::endl;
+    file << "sfx_enabled=" << (sSfxEnabled ? "1" : "0") << std::endl;
     file.close();
 
     WHBLogPrintf("Settings saved successfully to: %s", settingsPath.c_str());
@@ -97,6 +104,7 @@ void Settings::Save() {
                  sDateFormat == DateFormat::DayMonthYear ? "DD/MM/YYYY" : "MM/DD/YYYY");
     WHBLogPrintf("  keyboard_type = %s",
                  sKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+    WHBLogPrintf("  sfx_enabled = %d", sSfxEnabled);
 }
 
 bool Settings::GetFullFilesystemAccess() {
@@ -142,4 +150,13 @@ KeyboardType Settings::GetKeyboardType() {
 
 void Settings::SetKeyboardType(KeyboardType type) {
     sKeyboardType = type;
+}
+
+bool Settings::GetSfxEnabled() {
+    if (!sInitialized) Initialize();
+    return sSfxEnabled;
+}
+
+void Settings::SetSfxEnabled(bool enabled) {
+    sSfxEnabled = enabled;
 }
