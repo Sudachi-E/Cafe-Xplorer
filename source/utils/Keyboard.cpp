@@ -220,7 +220,8 @@ void Keyboard::Shutdown() {
 bool Keyboard::RequestKeyboard(const std::string& initialText,
                                const std::string& hint,
                                std::function<void(bool, const std::string&)> callback,
-                               SDL_WiiUSWKBDKeyboardMode mode) {
+                               SDL_WiiUSWKBDKeyboardMode mode,
+                               std::function<void(const std::string&)> onChange) {
     if (sState != State::Idle) {
         return false;
     }
@@ -238,7 +239,7 @@ bool Keyboard::RequestKeyboard(const std::string& initialText,
         sCustomPrimed = false;
         CustomKeyboard::Open(initialText, hint,
                              mode == SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED,
-                             std::move(callback));
+                             std::move(callback), std::move(onChange));
         sState = State::Visible;
         WHBLogPrintf("Keyboard::RequestKeyboard: custom keyboard");
         return true;
@@ -399,6 +400,14 @@ void Keyboard::Draw() {
     if (sUsingCustom) {
         CustomKeyboard::Draw();
     }
+}
+
+int Keyboard::PanelTop() {
+    return CustomKeyboard::Top();
+}
+
+std::size_t Keyboard::EditCursor() {
+    return CustomKeyboard::CursorIndex();
 }
 
 Keyboard::State Keyboard::GetState() { return sState; }

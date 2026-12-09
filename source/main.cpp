@@ -156,6 +156,10 @@ int main(int argc, char const *argv[]) {
         UpdateChecker::DrawBanner();
         Keyboard::Draw();
 
+        if (!Keyboard::IsActive() && baseInput.data.touched) {
+            Gfx::DrawPointerCursor(baseInput.data.touchX, baseInput.data.touchY, 0.0f);
+        }
+
         if (!WHBProcIsRunning()) break;
 
         Gfx::Render();

@@ -142,6 +142,27 @@ void Screen::DrawCenteredHints(const char *hint, int centerX, int y,
     DrawHints(hints, centerX - width / 2, y, iconSize, textSize, GAP, SPACING);
 }
 
+std::vector<Screen::HintBox> Screen::CenteredHints(const char *hint, int centerX, int y,
+                                                   int iconSize, int textSize) {
+    constexpr int GAP     = 6;
+    constexpr int SPACING = 28;
+    constexpr int HIT_H   = 40;
+
+    std::vector<HintBox> boxes;
+    if (!hint || hint[0] == '\0') return boxes;
+
+    const std::vector<HintEntry> hints = ParseHints(hint);
+    int x = centerX - MeasureHints(hints, iconSize, textSize, GAP, SPACING) / 2;
+    for (const HintEntry &entry : hints) {
+        int width = Gfx::GetTextWidth(textSize, entry.label);
+        if (!entry.glyph.empty()) width += Gfx::GetIconTextWidth(iconSize, entry.glyph) + GAP;
+        boxes.push_back(HintBox{x, y - HIT_H / 2, width, HIT_H, entry.label});
+        x += width + SPACING;
+    }
+
+    return boxes;
+}
+
 void Screen::DrawTopBar(const char *title) {
     constexpr int TITLE_SIZE = 35;
     constexpr int CLOCK_SIZE = 30;

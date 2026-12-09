@@ -8,19 +8,19 @@
 namespace {
 
     constexpr int PANEL_W      = 1760;
-    constexpr int PANEL_H      = 600;
+    constexpr int PANEL_H      = 500;
     constexpr int PANEL_RADIUS = 20;
     constexpr int PANEL_PAD    = 40;
     constexpr int PANEL_X      = (static_cast<int>(Gfx::SCREEN_WIDTH) - PANEL_W) / 2;
-    constexpr int PANEL_Y      = (static_cast<int>(Gfx::SCREEN_HEIGHT) - PANEL_H) / 2;
+    constexpr int PANEL_Y      = static_cast<int>(Gfx::SCREEN_HEIGHT) - PANEL_H + PANEL_RADIUS;
 
-    constexpr int FIELD_OFFSET = 30;
+    constexpr int FIELD_GAP    = 24;
     constexpr int FIELD_H      = 86;
     constexpr int FIELD_RADIUS = 12;
     constexpr int FIELD_FONT   = 38;
     constexpr int FIELD_PAD    = 24;
 
-    constexpr int KEYS_OFFSET  = 140;
+    constexpr int KEYS_OFFSET  = 40;
     constexpr int KEY_H        = 68;
     constexpr int KEY_RADIUS   = 10;
     constexpr int KEY_GAP      = 10;
@@ -28,7 +28,7 @@ namespace {
     constexpr int ACTION_FONT  = 24;
     constexpr int MAX_ROWS     = 5;
 
-    constexpr int HINT_OFFSET  = 545;
+    constexpr int HINT_OFFSET  = 445;
     constexpr int HINT_SIZE    = 24;
     constexpr int HINT_ICON_SZ = 26;
     constexpr int HINT_GAP     = 6;
@@ -43,6 +43,8 @@ namespace {
     constexpr uint32_t REPEAT_FAST       = 120;
     constexpr uint32_t REPEAT_RAPID      = 40;
     constexpr uint32_t REPEAT_RAPID_AFTER = 1500;
+
+    constexpr uint32_t SLIDE_MS = 180;
 
     enum class KeyType {
         Character,
@@ -114,6 +116,7 @@ namespace {
     size_t sCursor = 0;
     std::string sHint;
     std::function<void(bool, const std::string&)> sCallback;
+    std::function<void(const std::string&)> sOnChange;
 
     std::vector<KeyRow> sRows;
     int sSelRow = 0;
@@ -127,6 +130,15 @@ namespace {
     int  sPointerX     = 0;
     int  sPointerY     = 0;
     bool sPointerValid = false;
+    int  sTouchX       = 0;
+    int  sTouchY       = 0;
+    bool sTouchValid   = false;
+    bool sSliding      = false;
+    uint32_t sSlideStart  = 0;
+    int      sSlideOffset = 0;
+    bool sClosing      = false;
+    uint32_t sCloseStart  = 0;
+    bool sCloseConfirm = false;
 
     bool AllowedInRestricted(char c) {
         for (int i = 0; kFilenameForbidden[i]; i++) {
@@ -250,13 +262,43 @@ namespace {
         if (sSelCol < 0) sSelCol = 0;
     }
 
+    void UpdateSlide(uint32_t now) {
+        if (sClosing) {
+            const uint32_t elapsed = now - sCloseStart;
+            if (elapsed >= SLIDE_MS) {
+                sSlideOffset = PANEL_H;
+                return;
+            }
+            const float t = static_cast<float>(elapsed) / static_cast<float>(SLIDE_MS);
+            sSlideOffset  = static_cast<int>(t * t * t * PANEL_H);
+            return;
+        }
+
+        if (!sSliding) {
+            sSlideOffset = 0;
+            return;
+        }
+
+        const uint32_t elapsed = now - sSlideStart;
+        if (elapsed >= SLIDE_MS) {
+            sSliding     = false;
+            sSlideOffset = 0;
+            return;
+        }
+
+        const float t    = static_cast<float>(elapsed) / static_cast<float>(SLIDE_MS);
+        const float inv  = 1.0f - t;
+        const float ease = 1.0f - inv * inv * inv;
+        sSlideOffset     = static_cast<int>((1.0f - ease) * PANEL_H);
+    }
+
     bool HitTestKey(int x, int y, int& outRow, int& outCol) {
         for (size_t r = 0; r < sRows.size(); r++) {
             const KeyRow& row = sRows[r];
             for (size_t c = 0; c < row.size(); c++) {
                 const Key& key = row[c];
                 if (x >= key.x && x < key.x + key.w &&
-                    y >= key.y && y < key.y + key.h) {
+                    y >= key.y + sSlideOffset && y < key.y + sSlideOffset + key.h) {
                     outRow = static_cast<int>(r);
                     outCol = static_cast<int>(c);
                     return true;
@@ -348,24 +390,40 @@ namespace {
         return 0;
     }
 
+    void NotifyChange() {
+        if (sOnChange) sOnChange(sText);
+    }
+
     void InsertChar(const std::string& chars) {
         if (sText.size() + chars.size() > MAX_LEN) return;
         sText.insert(sCursor, chars);
         sCursor += chars.size();
+        NotifyChange();
     }
 
     void DeleteBackward() {
         if (sCursor == 0) return;
         sText.erase(sCursor - 1, 1);
         sCursor--;
+        NotifyChange();
     }
 
     void Finish(bool confirmed) {
-        const std::string result = sText;
+        if (sClosing) return;
+        sClosing      = true;
+        sCloseConfirm = confirmed;
+        sCloseStart   = SDL_GetTicks();
+    }
+
+    void CompleteClose() {
+        sClosing     = false;
+        sSlideOffset = PANEL_H;
+        sOpen        = false;
+
+        const bool confirmed = sCloseConfirm;
         std::function<void(bool, const std::string&)> callback = sCallback;
         sCallback = nullptr;
-        sOpen     = false;
-        if (callback) callback(confirmed, result);
+        if (callback) callback(confirmed, sText);
     }
 
     const std::string& KeyLabel(const Key& key) {
@@ -405,7 +463,7 @@ namespace {
     }
 
     void DrawHints() {
-        const int y = PANEL_Y + HINT_OFFSET;
+        const int y = PANEL_Y + sSlideOffset + HINT_OFFSET;
 
         int total = 0;
         for (int i = 0; i < kHintCount; i++) {
@@ -429,6 +487,10 @@ namespace {
     }
 
     void DrawPointer() {
+        if (sTouchValid) {
+            Gfx::DrawPointerCursor(sTouchX, sTouchY, 0.0f);
+            return;
+        }
         if (!sPointerValid) return;
 
         Gfx::DrawPointerCursor(sPointerX, sPointerY);
@@ -439,13 +501,15 @@ namespace {
 void CustomKeyboard::Open(const std::string& initialText,
                           const std::string& hint,
                           bool restricted,
-                          std::function<void(bool, const std::string&)> callback) {
+                          std::function<void(bool, const std::string&)> callback,
+                          std::function<void(const std::string&)> onChange) {
     sOpen       = true;
     sRestricted = restricted;
     sSymbols    = false;
     sShift      = false;
     sHint       = hint;
     sCallback   = std::move(callback);
+    sOnChange   = std::move(onChange);
 
     sText   = initialText.substr(0, MAX_LEN);
     sCursor = sText.size();
@@ -456,6 +520,11 @@ void CustomKeyboard::Open(const std::string& initialText,
     sTouchRepeatRow = -1;
     sTouchRepeatCol = -1;
     sPointerValid   = false;
+    sTouchValid     = false;
+    sSliding        = true;
+    sSlideStart     = SDL_GetTicks();
+    sSlideOffset    = PANEL_H;
+    sClosing        = false;
 
     BuildRows();
     ResetSelection();
@@ -464,9 +533,14 @@ void CustomKeyboard::Open(const std::string& initialText,
 void CustomKeyboard::Close() {
     sOpen     = false;
     sCallback = nullptr;
+    sOnChange = nullptr;
     sText.clear();
     sCursor = 0;
     sPointerValid = false;
+    sTouchValid   = false;
+    sSliding      = false;
+    sClosing      = false;
+    sSlideOffset  = 0;
 }
 
 bool CustomKeyboard::IsOpen() {
@@ -484,8 +558,19 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
     sPointerValid = pointer.valid;
     sPointerX     = pointer.x;
     sPointerY     = pointer.y;
+    sTouchValid   = touch.touched;
+    sTouchX       = touch.x * static_cast<int>(Gfx::SCREEN_WIDTH) / TOUCH_PANEL_W;
+    sTouchY       = touch.y * static_cast<int>(Gfx::SCREEN_HEIGHT) / TOUCH_PANEL_H;
 
     const uint32_t now = SDL_GetTicks();
+    UpdateSlide(now);
+
+    if (sClosing) {
+        if (sSlideOffset >= PANEL_H) {
+            CompleteClose();
+        }
+        return;
+    }
 
     if (pointer.valid) {
         int row = 0;
@@ -499,8 +584,8 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
     if (touch.touched) {
         int row = 0;
         int col = 0;
-        const int tx = touch.x * static_cast<int>(Gfx::SCREEN_WIDTH) / TOUCH_PANEL_W;
-        const int ty = touch.y * static_cast<int>(Gfx::SCREEN_HEIGHT) / TOUCH_PANEL_H;
+        const int tx = sTouchX;
+        const int ty = sTouchY;
         const bool hit = HitTestKey(tx, ty, row, col);
 
         if (hit) {
@@ -518,7 +603,7 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
                     sTouchRepeat    = RepeatState{1u, now + REPEAT_DELAY, now};
                 }
                 PressKey(key);
-                if (!sOpen) return;
+                if (sClosing) return;
             }
         } else if (sTouchRepeat.mask != 0) {
             if (hit && row == sTouchRepeatRow && col == sTouchRepeatCol &&
@@ -530,7 +615,7 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
                     sTouchRepeat.nextTick = now + interval;
                     const Key key = sRows[row][col];
                     PressKey(key);
-                    if (!sOpen) return;
+                    if (sClosing) return;
                 }
             } else {
                 sTouchRepeat = RepeatState{};
@@ -573,7 +658,7 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
             const Key& key = sRows[sSelRow][sSelCol];
             PressKey(key);
         }
-        if (!sOpen) return;
+        if (sClosing) return;
     }
 
     if (buttonsPressed & Input::BUTTON_B) {
@@ -581,43 +666,54 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
     }
 }
 
+int CustomKeyboard::Top() {
+    return PANEL_Y;
+}
+
+std::size_t CustomKeyboard::CursorIndex() {
+    return sCursor;
+}
+
 void CustomKeyboard::Draw() {
     if (!sOpen) return;
 
-    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 190});
-    Gfx::DrawPanel(PANEL_X, PANEL_Y, PANEL_W, PANEL_H, PANEL_RADIUS);
+    UpdateSlide(SDL_GetTicks());
 
-    const int fieldY  = PANEL_Y + FIELD_OFFSET;
-    const int fieldX  = PANEL_X + PANEL_PAD;
-    const int fieldW  = PANEL_W - 2 * PANEL_PAD;
-    const int textX   = fieldX + FIELD_PAD;
-    const int maxTextW = fieldW - 2 * FIELD_PAD;
+    Gfx::DrawPanel(PANEL_X, PANEL_Y + sSlideOffset, PANEL_W, PANEL_H, PANEL_RADIUS);
 
-    Gfx::DrawRectRounded(fieldX, fieldY, fieldW, FIELD_H, FIELD_RADIUS, Gfx::COLOR_BACKGROUND);
+    if (!sOnChange) {
+        const int fieldY  = PANEL_Y - FIELD_GAP - FIELD_H;
+        const int fieldX  = PANEL_X + PANEL_PAD;
+        const int fieldW  = PANEL_W - 2 * PANEL_PAD;
+        const int textX   = fieldX + FIELD_PAD;
+        const int maxTextW = fieldW - 2 * FIELD_PAD;
 
-    if (sText.empty()) {
-        Gfx::Print(textX, fieldY + FIELD_H / 2, HINT_SIZE + 2, Gfx::COLOR_ALT_TEXT,
-                   sHint, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
-    } else {
-        size_t winStart = 0;
-        size_t winEnd   = sText.size();
-        while (winEnd > winStart &&
-               Gfx::GetTextWidth(FIELD_FONT, sText.substr(winStart, winEnd - winStart)) > maxTextW) {
-            if (winStart < sCursor) {
-                winStart++;
-            } else {
-                winEnd--;
+        Gfx::DrawRectRounded(fieldX, fieldY, fieldW, FIELD_H, FIELD_RADIUS, Gfx::COLOR_BACKGROUND);
+
+        if (sText.empty()) {
+            Gfx::Print(textX, fieldY + FIELD_H / 2, HINT_SIZE + 2, Gfx::COLOR_ALT_TEXT,
+                       sHint, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        } else {
+            size_t winStart = 0;
+            size_t winEnd   = sText.size();
+            while (winEnd > winStart &&
+                   Gfx::GetTextWidth(FIELD_FONT, sText.substr(winStart, winEnd - winStart)) > maxTextW) {
+                if (winStart < sCursor) {
+                    winStart++;
+                } else {
+                    winEnd--;
+                }
             }
-        }
 
-        const std::string visible = sText.substr(winStart, winEnd - winStart);
-        Gfx::Print(textX, fieldY + FIELD_H / 2, FIELD_FONT, Gfx::COLOR_TEXT,
-                   visible, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
-        if ((SDL_GetTicks() / 500) % 2 == 0) {
-            const int prefixW = Gfx::GetTextWidth(FIELD_FONT,
-                                                  sText.substr(winStart, sCursor - winStart));
-            const int caretX  = textX + prefixW + 4;
-            Gfx::DrawRectFilled(caretX, fieldY + 18, 4, FIELD_H - 36, Gfx::COLOR_TEXT);
+            const std::string visible = sText.substr(winStart, winEnd - winStart);
+            Gfx::Print(textX, fieldY + FIELD_H / 2, FIELD_FONT, Gfx::COLOR_TEXT,
+                       visible, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            if ((SDL_GetTicks() / 500) % 2 == 0) {
+                const int prefixW = Gfx::GetTextWidth(FIELD_FONT,
+                                                      sText.substr(winStart, sCursor - winStart));
+                const int caretX  = textX + prefixW + 4;
+                Gfx::DrawRectFilled(caretX, fieldY + 18, 4, FIELD_H - 36, Gfx::COLOR_TEXT);
+            }
         }
     }
 
@@ -636,16 +732,17 @@ void CustomKeyboard::Draw() {
             if (latched)  bg = Gfx::COLOR_ACCENT;
             if (selected) bg = Gfx::COLOR_HIGHLIGHTED;
 
-            Gfx::DrawRectRounded(key.x, key.y, key.w, key.h, KEY_RADIUS, bg);
+            const int keyY = key.y + sSlideOffset;
+            Gfx::DrawRectRounded(key.x, keyY, key.w, key.h, KEY_RADIUS, bg);
 
             if (selected) {
                 const SDL_Color accent = Gfx::COLOR_ACCENT;
-                Gfx::DrawRoundedOutline(key.x, key.y, key.w, key.h, KEY_RADIUS,
+                Gfx::DrawRoundedOutline(key.x, keyY, key.w, key.h, KEY_RADIUS,
                                         SDL_Color{accent.r, accent.g, accent.b, pulseAlpha}, 3, bg);
             }
 
             const int fontSize = (key.type == KeyType::Character) ? KEY_FONT : ACTION_FONT;
-            Gfx::Print(key.x + key.w / 2, key.y + key.h / 2, fontSize, Gfx::COLOR_TEXT,
+            Gfx::Print(key.x + key.w / 2, keyY + key.h / 2, fontSize, Gfx::COLOR_TEXT,
                        KeyLabel(key), Gfx::ALIGN_CENTER);
         }
     }

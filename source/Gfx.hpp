@@ -57,6 +57,7 @@ namespace Gfx {
     void DrawReelIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawCoffeeIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawPointerCursor(int x, int y);
+    void DrawPointerCursor(int x, int y, float tiltDeg);
 
     void SetPointerTilt(float degrees);
 

@@ -135,6 +135,8 @@ SettingsScreen::SettingsScreen()
     , mPointerValid(false)
     , mPointerX(0)
     , mPointerY(0)
+    , mPointerHint(-1)
+    , mPointerHintButton(0)
     , mShowUpdateModal(false)
     , mUpdateChangelog(false)
     , mUpdateScroll(0)
@@ -384,6 +386,51 @@ SettingsScreen::SettingRect SettingsScreen::FtpButtonRect(int index) {
                        modalY + BUTTON_TOP, BUTTON_W, BUTTON_H};
 }
 
+static constexpr const char *BOTTOM_BAR_CENTER_HINT = "B: Back";
+static constexpr const char *BOTTOM_BAR_RIGHT_HINT  = "HOME: Exit";
+
+static constexpr const char *UPDATE_HINT_ACTIONS   = "A: Install  Y: Changelog  B: Close";
+static constexpr const char *UPDATE_HINT_CHANGELOG = "Y: Hide Changelog  A: Install  B: Close";
+static constexpr const char *UPDATE_HINT_CLOSE     = "B: Close";
+static constexpr const char *UPDATE_HINT_CANCEL    = "B: Cancel download";
+static constexpr const char *UPDATE_HINT_RESTART   = "A: Restart";
+static constexpr const char *UPDATE_HINT_RETRY     = "A: Retry  B: Close";
+static constexpr const char *FTP_HINT_CONFIRM      = "A: Confirm";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Open" || label == "Toggle" ||
+        label == "Install" || label == "Restart" || label == "Retry" ||
+        label == "Confirm") {
+        return Input::BUTTON_A;
+    }
+    if (label == "Changelog" || label == "Hide Changelog") return Input::BUTTON_Y;
+    if (label == "Back" || label == "Close" || label == "Cancel download") {
+        return Input::BUTTON_B;
+    }
+    return 0;
+}
+
+const char* SettingsScreen::BottomBarLeftHint() const {
+    return (mFocus == Focus::Sidebar) ? "A: Open" : "A: Toggle";
+}
+
+bool SettingsScreen::ApplyCenteredHintTap(Input& input, const char* hint, int centerX, int y,
+                                          int iconSize, int textSize) {
+    const std::vector<HintBox> hints = CenteredHints(hint, centerX, y, iconSize, textSize);
+    for (const HintBox& box : hints) {
+        if (!box.Contains(input.data.touchX, input.data.touchY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(box.label);
+        if (button == 0) {
+            return false;
+        }
+        input.data.buttons_d |= button;
+        return true;
+    }
+    return false;
+}
+
 void SettingsScreen::ApplyTouch(Input& input) {
     if (!input.data.touchPressed) {
         return;
@@ -395,8 +442,13 @@ void SettingsScreen::ApplyTouch(Input& input) {
     if (mShowUpdateModal) {
         const InstallState state = UpdateChecker::GetInstallState();
         const SettingRect modal = UpdateModalRect();
+        const int hintX = modal.x + modal.w / 2;
+        const int hintY = modal.y + modal.h - 34;
 
         if (state == InstallState::Downloading) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_CANCEL, hintX, hintY, 26, 20)) {
+                return;
+            }
             if (UpdateCancelRect().Contains(tx, ty)) {
                 UpdateChecker::CancelInstall();
             }
@@ -406,9 +458,27 @@ void SettingsScreen::ApplyTouch(Input& input) {
             return;
         }
         if (state == InstallState::Done) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_RESTART, hintX, hintY, 26, 20)) {
+                return;
+            }
             if (modal.Contains(tx, ty)) {
                 UpdateChecker::RequestRestart();
             }
+            return;
+        }
+
+        if (state == InstallState::Failed) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_RETRY, hintX, hintY, 26, 20)) {
+                return;
+            }
+            return;
+        }
+
+        const char* hint = !UpdateChecker::Result().available
+                               ? UPDATE_HINT_CLOSE
+                               : (mUpdateChangelog ? UPDATE_HINT_CHANGELOG
+                                                   : UPDATE_HINT_ACTIONS);
+        if (ApplyCenteredHintTap(input, hint, hintX, hintY, 26, 20)) {
             return;
         }
 
@@ -423,6 +493,13 @@ void SettingsScreen::ApplyTouch(Input& input) {
     }
 
     if (mShowFtpResult) {
+        constexpr int FTP_MODAL_H = 360;
+        const int hintY = (static_cast<int>(Gfx::SCREEN_HEIGHT) - FTP_MODAL_H) / 2 +
+                          FTP_MODAL_H - 30;
+        if (ApplyCenteredHintTap(input, FTP_HINT_CONFIRM,
+                                 static_cast<int>(Gfx::SCREEN_WIDTH) / 2, hintY, 26, 20)) {
+            return;
+        }
         for (int i = 0; i < 2; i++) {
             if (FtpButtonRect(i).Contains(tx, ty)) {
                 mFtpModalOption = i;
@@ -430,6 +507,12 @@ void SettingsScreen::ApplyTouch(Input& input) {
                 return;
             }
         }
+        return;
+    }
+
+    if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+                     BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
+                     mPointerHint, mPointerHintButton)) {
         return;
     }
 
@@ -461,12 +544,34 @@ void SettingsScreen::ApplyPointer(Input& input) {
     mPointerX     = input.data.pointerX;
     mPointerY     = input.data.pointerY;
 
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
     if (!mPointerValid) {
         return;
     }
 
     if (input.data.touched || input.data.touchPressed) {
         return;
+    }
+
+    if (!mShowFtpResult && !mShowUpdateModal) {
+        const std::vector<HintBox> hints = BottomBarHints(BottomBarLeftHint(),
+                                                          BOTTOM_BAR_CENTER_HINT,
+                                                          BOTTOM_BAR_RIGHT_HINT);
+        for (size_t i = 0; i < hints.size(); i++) {
+            if (!hints[i].Contains(mPointerX, mPointerY)) {
+                continue;
+            }
+            const uint32_t button = HintButtonForLabel(hints[i].label);
+            if (button != 0) {
+                mPointerHint       = static_cast<int>(i);
+                mPointerHintButton = button;
+            }
+            break;
+        }
     }
 
     const int dx = mPointerX - previousX;
@@ -577,7 +682,7 @@ void SettingsScreen::DrawUpdateModal() {
     if (state == InstallState::Failed) {
         PrintWrappedText(modal.x + 80, modal.y + 170, 26, Gfx::COLOR_TEXT,
                          UpdateChecker::InstallMessage(), modal.w - 160, 36, 4);
-        DrawCenteredHints("A: Retry  B: Close", modal.x + modal.w / 2,
+        DrawCenteredHints(UPDATE_HINT_RETRY, modal.x + modal.w / 2,
                           modal.y + modal.h - 34, 26, 20);
         return;
     }
@@ -609,7 +714,7 @@ void SettingsScreen::DrawUpdateModal() {
             Gfx::DrawRectRounded(cancel.x, cancel.y, cancel.w, cancel.h, 12, Gfx::COLOR_BARS);
             Gfx::Print(cancel.x + cancel.w / 2, cancel.y + cancel.h / 2 + 5, 26,
                        Gfx::COLOR_WHITE, "Cancel (B)", Gfx::ALIGN_CENTER);
-            DrawCenteredHints("B: Cancel download", modal.x + modal.w / 2,
+            DrawCenteredHints(UPDATE_HINT_CANCEL, modal.x + modal.w / 2,
                               modal.y + modal.h - 34, 26, 20);
         } else {
             DrawCenteredHints("Please wait", modal.x + modal.w / 2,
@@ -623,7 +728,7 @@ void SettingsScreen::DrawUpdateModal() {
                    UpdateChecker::InstallMessage(), Gfx::ALIGN_CENTER);
         Gfx::Print(modal.x + modal.w / 2, modal.y + 260, 26, Gfx::COLOR_ALT_TEXT,
                    "Press A to restart and start using it", Gfx::ALIGN_CENTER);
-        DrawCenteredHints("A: Restart", modal.x + modal.w / 2,
+        DrawCenteredHints(UPDATE_HINT_RESTART, modal.x + modal.w / 2,
                           modal.y + modal.h - 34, 26, 20);
         return;
     }
@@ -669,10 +774,9 @@ void SettingsScreen::DrawUpdateModal() {
                    Gfx::ALIGN_CENTER);
     }
 
-    const char* hint = "B: Close";
+    const char* hint = UPDATE_HINT_CLOSE;
     if (info.available) {
-        hint = mUpdateChangelog ? "Y: Hide Changelog  A: Install  B: Close"
-                                : "A: Install  Y: Changelog  B: Close";
+        hint = mUpdateChangelog ? UPDATE_HINT_CHANGELOG : UPDATE_HINT_ACTIONS;
     }
     DrawCenteredHints(hint, modal.x + modal.w / 2, modal.y + modal.h - 34, 26, 20);
 }
@@ -718,7 +822,7 @@ void SettingsScreen::Draw() {
         Gfx::Print(stopButton.x + stopButton.w / 2, stopButton.y + stopButton.h / 2 + 5, 26,
                    Gfx::COLOR_WHITE, "Stop (B)", Gfx::ALIGN_CENTER);
 
-        DrawCenteredHints("A: Confirm", modalX + modalWidth / 2,
+        DrawCenteredHints(FTP_HINT_CONFIRM, modalX + modalWidth / 2,
                           modalY + modalHeight - 30, 26, 20);
 
         if (mPointerValid) {
@@ -827,13 +931,8 @@ void SettingsScreen::Draw() {
         visibleRow++;
     }
 
-    const char* hint = (mFocus == Focus::Sidebar)
-                           ? "A: Open  B: Back"
-                           : "A: Toggle  L: Categories  B: Back";
-    DrawCenteredHints(hint, contentX + contentW / 2,
-                      PANEL_Y + PANEL_H - 44, 26, 22);
-
-    DrawBottomBar(nullptr, nullptr, "HOME: Exit");
+    DrawBottomBar(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
+                  mPointerHint);
 
     if (mPointerValid) {
         Gfx::DrawPointerCursor(mPointerX, mPointerY);
@@ -843,6 +942,8 @@ void SettingsScreen::Draw() {
 bool SettingsScreen::Update(Input& input) {
     ApplyTouch(input);
     ApplyPointer(input);
+    
+    ApplyHintPress(input, mPointerHintButton);
 
     const uint32_t pressed = input.data.buttons_d | PollStickButtons(input);
 

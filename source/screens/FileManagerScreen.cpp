@@ -109,11 +109,13 @@ static constexpr int DATE_COLUMN_X = 1480;
 static constexpr int LIST_ROW_TOP = 75;
 static constexpr int LIST_ROW_HEIGHT = 60;
 static constexpr int LIST_DRAG_DISTANCE = 20;
+// How long touch is held to open the context menu opens.
+static constexpr uint32_t LIST_HOLD_MS = 450;
 static constexpr int NAME_FONT_SIZE = 28;
 static constexpr int DATE_FONT_SIZE = 26;
 
 FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mTouchTracking(false), mTouchScrolling(false),
-      mTouchStartY(0), mTouchLastY(0), mTouchAccum(0), mTouchTapIndex(0), mPointerValid(false), mPointerX(0), mPointerY(0), mPointerHint(-1), mPointerHintButton(0) {
+      mTouchStartY(0), mTouchLastY(0), mTouchAccum(0), mTouchTapIndex(0), mLiveRenameIndex(static_cast<size_t>(-1)), mTouchHoldTick(0), mTouchHoldFired(false), mPointerValid(false), mPointerX(0), mPointerY(0), mPointerHint(-1), mPointerHintButton(0) {
     Settings::Initialize();
     
     mFileManager.ScanDirectory("/");
@@ -185,6 +187,13 @@ void FileManagerScreen::Draw() {
         int y = 80;
         int itemHeight = 60;
         int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / itemHeight;
+        if (Keyboard::IsActive()) {
+            // Keep the list clear of the keyboard sheet.
+            const int listBottom = Keyboard::PanelTop() - 60;
+            if (listBottom > 160) {
+                visibleItems = (listBottom - 80) / itemHeight;
+            }
+        }
         const int dateColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, DATE_TEXT_SAMPLE);
         
         if (mSelectedIndex < mScrollOffset) {
@@ -230,9 +239,18 @@ void FileManagerScreen::Draw() {
 
             DrawEntryIcon(entry, iconX, y + itemHeight / 2, 40, iconColor);
 
-            Gfx::Print(textX, y + 20, NAME_FONT_SIZE, nameColor,
-                       Gfx::TruncateToWidth(entry.displayName, NAME_FONT_SIZE, DATE_COLUMN_X - 30 - dateColumnWidth - textX),
+            const bool liveRenaming = (i == mLiveRenameIndex);
+            const std::string& shownName = liveRenaming ? mLiveRenameName : entry.displayName;
+            const std::string truncatedName =
+                Gfx::TruncateToWidth(shownName, NAME_FONT_SIZE, DATE_COLUMN_X - 30 - dateColumnWidth - textX);
+            Gfx::Print(textX, y + 20, NAME_FONT_SIZE, nameColor, truncatedName,
                        Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+
+            if (liveRenaming && (SDL_GetTicks() / 500) % 2 == 0) {
+                const int caretX = textX + Gfx::GetTextWidth(NAME_FONT_SIZE, truncatedName);
+                Gfx::DrawRectFilled(caretX + 1, y + 20 - NAME_FONT_SIZE / 2, 3, NAME_FONT_SIZE,
+                                    Gfx::COLOR_WHITE);
+            }
 
             Gfx::Print(DATE_COLUMN_X, y + 20, DATE_FONT_SIZE, detailColor,
                        entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
@@ -437,6 +455,8 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
         mTouchLastY     = ty;
         mTouchAccum     = 0;
         mTouchTapIndex  = entries.size();
+        mTouchHoldTick  = SDL_GetTicks();
+        mTouchHoldFired = false;
 
         if (mTouchTracking) {
             const int row = (ty - LIST_ROW_TOP) / LIST_ROW_HEIGHT;
@@ -454,12 +474,13 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
     }
 
     if (!input.data.touched) {
-        if (!mTouchScrolling && mTouchTapIndex < entries.size()) {
+        if (!mTouchScrolling && !mTouchHoldFired && mTouchTapIndex < entries.size()) {
             mSelectedIndex = mTouchTapIndex;
             input.data.buttons_d |= Input::BUTTON_A;
         }
         mTouchTracking  = false;
         mTouchScrolling = false;
+        mTouchHoldFired = false;
         mTouchTapIndex  = 0;
         return;
     }
@@ -469,6 +490,17 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
     if (!mTouchScrolling) {
         const int travel = ty - mTouchStartY;
         if (travel > -LIST_DRAG_DISTANCE && travel < LIST_DRAG_DISTANCE) {
+
+            if (!mTouchHoldFired && mTouchTapIndex < entries.size() &&
+                SDL_GetTicks() - mTouchHoldTick >= LIST_HOLD_MS) {
+                mTouchHoldFired       = true;
+                mSelectedIndex        = mTouchTapIndex;
+                mShowContextMenu      = true;
+                mContextMenuSelection = 0;
+                mHoldTimer            = 0.0f;
+                mRepeatAccum          = 0.0f;
+                sfx::play(sfx::Id::Select);
+            }
             return;
         }
         mTouchScrolling = true;
@@ -835,6 +867,8 @@ bool FileManagerScreen::Update(Input &input) {
     if (input.data.buttons_d & (Input::BUTTON_X | Input::BUTTON_PLUS)) {
         mShowContextMenu = !mShowContextMenu;
         mContextMenuSelection = 0;
+        mHoldTimer = 0.0f;
+        mRepeatAccum = 0.0f;
         sfx::play(mShowContextMenu ? sfx::Id::Select : sfx::Id::Back);
         return true;
     }
@@ -842,13 +876,48 @@ bool FileManagerScreen::Update(Input &input) {
     int contextMenuOptionCount = mSelectionMode ? 5 : (CanExtractSelectedEntry() ? 9 : 8);
     
     if (mShowContextMenu) {
-        if (input.data.buttons_d & Input::BUTTON_DOWN) {
-            mContextMenuSelection = (mContextMenuSelection + 1) % contextMenuOptionCount;
-            sfx::play(sfx::Id::Move);
+        uint32_t now = SDL_GetTicks();
+        float dt = (mLastUpdateTick > 0) ? (now - mLastUpdateTick) / 1000.0f : 0.016f;
+        mLastUpdateTick = now;
+        if (dt <= 0.0f || dt > 0.25f) {
+            dt = 0.016f;
         }
-        if (input.data.buttons_d & Input::BUTTON_UP) {
-            mContextMenuSelection = (mContextMenuSelection - 1 + contextMenuOptionCount) % contextMenuOptionCount;
+
+        bool holdingDown = (input.data.buttons_h & Input::BUTTON_DOWN) != 0;
+        bool holdingUp   = (input.data.buttons_h & Input::BUTTON_UP)   != 0;
+        bool holding     = holdingDown || holdingUp;
+
+        int navDelta = 0;
+
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            navDelta     = 1;
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+        } else if (input.data.buttons_d & Input::BUTTON_UP) {
+            navDelta     = -1;
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+        } else if (holding) {
+            mHoldTimer += dt;
+            if (mHoldTimer >= 0.3f) {
+                float interval = (mHoldTimer < 1.5f) ? 0.12f : 0.04f;
+                mRepeatAccum += dt;
+                while (mRepeatAccum >= interval) {
+                    mRepeatAccum -= interval;
+                    navDelta += holdingDown ? 1 : -1;
+                }
+            }
+        } else {
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+        }
+
+        if (navDelta != 0) {
             sfx::play(sfx::Id::Move);
+            int steps = std::min(std::abs(navDelta), contextMenuOptionCount);
+            for (int s = 0; s < steps; s++) {
+                mContextMenuSelection = (mContextMenuSelection + (navDelta > 0 ? 1 : -1) + contextMenuOptionCount) % contextMenuOptionCount;
+            }
         }
         
         if (input.data.buttons_d & Input::BUTTON_A) {
@@ -913,6 +982,8 @@ bool FileManagerScreen::Update(Input &input) {
                     }
                     mShowContextMenu = true;
                     mContextMenuSelection = 0;
+                    mHoldTimer = 0.0f;
+                    mRepeatAccum = 0.0f;
                 } else if (mContextMenuSelection == 4) {
                     // Exit Selection
                     mSelectionMode = false;
@@ -920,17 +991,9 @@ bool FileManagerScreen::Update(Input &input) {
                 }
             } else {
                 if (mContextMenuSelection == 0 && CanCreateInCurrentPath()) {
-                    Keyboard::RequestKeyboard("", "Enter filename", [this](bool confirmed, const std::string& text) {
-                        if (confirmed && !text.empty()) {
-                            CreateNewFile(text);
-                        }
-                    });
+                    BeginNewEntry(false);
                 } else if (mContextMenuSelection == 1 && CanCreateInCurrentPath()) {
-                    Keyboard::RequestKeyboard("", "Enter folder name", [this](bool confirmed, const std::string& text) {
-                        if (confirmed && !text.empty()) {
-                            CreateNewFolder(text);
-                        }
-                    });
+                    BeginNewEntry(true);
                 } else if (mContextMenuSelection == 2 && CanSelectInCurrentPath()) {
                     // Select — enter selection mode and highlighted entry selected
                     mSelectionMode = true;
@@ -1397,6 +1460,75 @@ void FileManagerScreen::DrawContextMenu() {
     
     DrawCenteredHints("A: Select  B: Cancel", menuX + menuWidth / 2,
                       menuY + menuHeight - 30, 30, 22);
+}
+
+void FileManagerScreen::BeginNewEntry(bool directory) {
+    const std::string currentPath = mFileManager.GetCurrentPath();
+    const std::string defaultName =
+        FileManager::GenerateUniqueName(currentPath, directory ? "New Folder" : "New File");
+    const std::string fullPath = FileManager::JoinPath(currentPath, defaultName);
+
+    const bool created = directory ? mFileManager.CreateDirectory(fullPath)
+                                   : mFileManager.CreateFile(fullPath);
+    if (!created) {
+        WHBLogPrintf("Create failed: %s", fullPath.c_str());
+        return;
+    }
+
+    mFileManager.ScanDirectory(currentPath);
+    const auto& entries = mFileManager.GetEntries();
+    mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+    for (size_t i = 0; i < entries.size(); i++) {
+        if (entries[i].path == fullPath) {
+            mSelectedIndex = i;
+            break;
+        }
+    }
+
+    mLiveRenameIndex = mSelectedIndex;
+    mLiveRenameName  = defaultName;
+
+    Keyboard::RequestKeyboard(
+        defaultName,
+        directory ? "Enter folder name" : "Enter filename",
+        [this, fullPath, directory](bool confirmed, const std::string& text) {
+            mLiveRenameIndex = static_cast<size_t>(-1);
+            mLiveRenameName.clear();
+            if (!confirmed) {
+                mFileManager.DeleteEntry(fullPath, directory);
+                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+                const auto& remaining = mFileManager.GetEntries();
+                if (mSelectedIndex >= remaining.size()) {
+                    mSelectedIndex = remaining.empty() ? 0 : remaining.size() - 1;
+                }
+                return;
+            }
+
+            std::string name = text;
+            while (!name.empty() && name.back() == ' ') {
+                name.pop_back();
+            }
+            if (name.empty() || name == BaseName(fullPath)) {
+                return;
+            }
+
+            std::string directoryPath = fullPath;
+            const size_t lastSlash = directoryPath.find_last_of('/');
+            if (lastSlash == std::string::npos) {
+                return;
+            }
+            directoryPath = directoryPath.substr(0, lastSlash + 1);
+
+            if (FileManager::PathExists(directoryPath + name)) {
+                AskToOverwrite(PendingAction::Rename, fullPath, name);
+                return;
+            }
+            RequestRename(fullPath, name);
+        },
+        SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED,
+        [this](const std::string& text) {
+            mLiveRenameName = text;
+        });
 }
 
 void FileManagerScreen::CreateNewFile(const std::string& filename) {

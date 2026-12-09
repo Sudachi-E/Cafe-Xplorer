@@ -45,12 +45,17 @@ private:
     bool mPointerValid;
     int  mPointerX;
     int  mPointerY;
+    int  mPointerHint;
+    uint32_t mPointerHintButton;
 
     bool mShowUpdateModal;
     bool mUpdateChangelog;
     int  mUpdateScroll;
     std::vector<std::string> mUpdateLines;
     
+    const char* BottomBarLeftHint() const;
+    bool ApplyCenteredHintTap(Input& input, const char* hint, int centerX, int y,
+                              int iconSize, int textSize);
     uint32_t PollStickButtons(const Input& input);
     int RowCountForCategory(int category) const;
     void ActivateRow(int category, int row);

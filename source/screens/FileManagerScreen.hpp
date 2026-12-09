@@ -120,6 +120,13 @@ private:
     int    mTouchAccum;
     size_t mTouchTapIndex;
 
+    // Row being renamed live by the keyboard after a New File / New Folder.
+    size_t      mLiveRenameIndex;
+    std::string mLiveRenameName;
+    // Resting touch on a row without dragging opens its context menu.
+    uint64_t mTouchHoldTick;
+    bool     mTouchHoldFired;
+
     bool mPointerValid;
     int  mPointerX;
     int  mPointerY;
@@ -185,6 +192,7 @@ private:
     void DrawFtpModal();
     void CreateNewFile(const std::string& filename);
     void CreateNewFolder(const std::string& foldername);
+    void BeginNewEntry(bool directory);
     void AskToOverwrite(PendingAction action, const std::string& existingPath, const std::string& newName = "");
     void RunPendingAction(PendingAction action, const std::string& targetPath, const std::string& targetName);
     int OverwriteOptionCount() const;

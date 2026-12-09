@@ -442,11 +442,15 @@ namespace Gfx {
     }
 
     void DrawPointerCursor(int x, int y) {
+        DrawPointerCursor(x, y, sPointerTilt);
+    }
+
+    void DrawPointerCursor(int x, int y, float tiltDeg) {
         constexpr int    SIZE     = 48;
         constexpr Uint32 FRAME_MS = 250;
         const bool       altFrame = (SDL_GetTicks() / FRAME_MS) % 2 != 0;
         const ShapeKind  kind     = altFrame ? ShapeKind::CoffeeAlt : ShapeKind::Coffee;
-        const double     tilt     = static_cast<double>(sPointerTilt);
+        const double     tilt     = static_cast<double>(tiltDeg);
         DrawShapeIcon(x + 2, y + 2, SIZE, SDL_Color{0, 0, 0, 110}, kind, ALIGN_CENTER, tilt);
         DrawShapeIcon(x, y, SIZE, COLOR_WHITE, kind, ALIGN_CENTER, tilt);
     }

@@ -36,6 +36,8 @@ protected:
                               int highlightedHint = -1);
     static std::vector<HintBox> BottomBarHints(const char *leftHint, const char *centerHint,
                                                const char *rightHint);
+    static std::vector<HintBox> CenteredHints(const char *hint, int centerX, int y,
+                                              int iconSize, int textSize);
 
     static void ApplyHintPress(Input &input, uint32_t hintButton) {
         if ((input.data.buttons_d & Input::BUTTON_A) != 0 && hintButton != 0) {

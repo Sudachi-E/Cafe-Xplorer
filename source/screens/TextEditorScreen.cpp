@@ -107,7 +107,14 @@ void TextEditorScreen::Draw() {
     
     int y = LINE_TOP + 5;
     const int lineHeight = LINE_HEIGHT;
-    const int visibleLines = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 200) / LINE_HEIGHT;
+    int listBottom = static_cast<int>(Gfx::SCREEN_HEIGHT) - 105;
+    if (mWaitingForKeyboard) {
+        listBottom = Keyboard::PanelTop() - 10;
+    }
+    int visibleLines = (listBottom - LINE_TOP) / LINE_HEIGHT;
+    if (visibleLines < 1) {
+        visibleLines = 1;
+    }
     
     if (mCursorLine < mScrollOffset) {
         mScrollOffset = mCursorLine;
@@ -136,6 +143,18 @@ void TextEditorScreen::Draw() {
         
         Gfx::Print(120, y + 15, 28, isCursorLine ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT, 
                    displayLine, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+
+        // Blinking caret where the keyboard is inserting at the line.
+        if (mMode == MODE_EDIT && mWaitingForKeyboard && i == static_cast<size_t>(mCursorLine)) {
+            size_t caretIndex = Keyboard::EditCursor();
+            if (caretIndex > 100) {
+                caretIndex = 100;
+            }
+            if ((SDL_GetTicks() / 500) % 2 == 0) {
+                const int caretX = 120 + Gfx::GetTextWidth(28, mLines[i].substr(0, caretIndex));
+                Gfx::DrawRectFilled(caretX + 1, y + 2, 3, lineHeight - 14, Gfx::COLOR_WHITE);
+            }
+        }
         
         y += lineHeight;
     }
@@ -166,11 +185,22 @@ void TextEditorScreen::BeginLineEdit() {
         return;
     }
     mWaitingForKeyboard = true;
+    const std::string original = mLines[mCursorLine];
+    const bool wasModified = mModified;
     Keyboard::RequestKeyboard(
-        mLines[mCursorLine],
+        original,
         "Edit line",
-        [this](bool confirmed, const std::string& text) {
+        [this, original, wasModified](bool confirmed, const std::string& text) {
+            if (!confirmed) {
+                mLines[mCursorLine] = original;
+                mModified = wasModified;
+            }
             this->OnKeyboardResult(confirmed, text);
+        },
+        SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED,
+        [this](const std::string& text) {
+            mLines[mCursorLine] = text;
+            mModified = true;
         }
     );
 }

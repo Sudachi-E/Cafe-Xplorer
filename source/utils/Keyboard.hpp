@@ -18,11 +18,16 @@ public:
     static bool RequestKeyboard(const std::string& initialText,
                                 const std::string& hint,
                                 std::function<void(bool, const std::string&)> callback,
-                                SDL_WiiUSWKBDKeyboardMode mode = SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED);
+                                SDL_WiiUSWKBDKeyboardMode mode = SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED,
+                                std::function<void(const std::string&)> onChange = nullptr);
 
     static void Update();
 
     static void Draw();
+
+    static int PanelTop();
+    
+    static std::size_t EditCursor();
 
     static State GetState();
     static bool  IsActive();
