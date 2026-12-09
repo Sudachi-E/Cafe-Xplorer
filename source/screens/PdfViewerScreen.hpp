@@ -29,6 +29,7 @@ private:
     static int RenderThreadEntry(int argc, const char** argv);
 
     void CalculateDisplayRect(SDL_Rect& rect);
+    void ApplyPointer(Input& input);
     void UploadPendingTexture();
 
     std::string mPdfPath;
@@ -76,11 +77,18 @@ private:
     static constexpr float ZOOM_MIN  = 1.0f;
     static constexpr float ZOOM_MAX  = 8.0f;
     static constexpr float ZOOM_STEP = 0.05f;
+    static constexpr float ZOOM_DPAD_STEP = 0.25f;
     static constexpr float PAN_SPEED = 8.0f;
 
     bool mRendering;
     bool mShouldClose;
     bool mLoadError;
     bool mBarsHidden;
+
+    bool mPointerValid = false;
+    int  mPointerX = 0;
+    int  mPointerY = 0;
+    int      mPointerHint = -1;
+    uint32_t mPointerHintButton = 0;
     std::string mErrorMessage;
 };

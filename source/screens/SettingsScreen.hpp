@@ -3,6 +3,7 @@
 #include "../input/Input.h"
 #include "../utils/Settings.hpp"
 #include <string>
+#include <vector>
 
 class SettingsScreen : public Screen {
 public:
@@ -41,10 +42,38 @@ private:
     int mStickDirX;
     int mStickDirY;
     uint32_t mStickNextMs;
+    bool mPointerValid;
+    int  mPointerX;
+    int  mPointerY;
+
+    bool mShowUpdateModal;
+    bool mUpdateChangelog;
+    int  mUpdateScroll;
+    std::vector<std::string> mUpdateLines;
     
     uint32_t PollStickButtons(const Input& input);
     int RowCountForCategory(int category) const;
     void ActivateRow(int category, int row);
+    void ApplyTouch(Input& input);
+    void ApplyPointer(Input& input);
+    void OpenUpdateModal();
+    void DrawUpdateModal();
+
+    struct SettingRect {
+        int x;
+        int y;
+        int w;
+        int h;
+
+        bool Contains(int px, int py) const {
+            return px >= x && px < x + w && py >= y && py < y + h;
+        }
+    };
+    static SettingRect CategoryRect(int index);
+    static SettingRect SettingRowRect(int visibleRow);
+    static SettingRect FtpButtonRect(int index);
+    static SettingRect UpdateModalRect();
+    static SettingRect UpdateCancelRect();
 
     void ToggleFullFilesystemAccess();
     void ToggleFtpServer();

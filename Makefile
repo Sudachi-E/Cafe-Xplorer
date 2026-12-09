@@ -8,6 +8,11 @@ endif
 
 TOPDIR ?= $(CURDIR)
 
+PROJECT_DIR := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
+ifeq ($(strip $(PROJECT_DIR)),)
+PROJECT_DIR := $(TOPDIR)
+endif
+
 #-------------------------------------------------------------------------------
 # APP_NAME sets the long name of the application
 # APP_SHORTNAME sets the short name of the application
@@ -16,6 +21,17 @@ TOPDIR ?= $(CURDIR)
 APP_NAME		:= Cafe-Xplorer
 APP_SHORTNAME	:= Cafe-Xplorer
 APP_AUTHOR		:= SudoTronics
+
+WUHB_ICON		:=	meta/iconTex.tga
+WUHB_TV_SPLASH	:=	meta/bootTvTex.tga
+WUHB_DRC_SPLASH	:=	meta/bootDrcTex.tga
+WUHB_BOOT_SOUND	:=	meta/bootSound.btsnd
+
+wuhb_meta = $(firstword $(wildcard ../$(1)) $(wildcard $(PROJECT_DIR)/$(1)))
+
+export APP_ICON		:=	$(call wuhb_meta,$(WUHB_ICON))
+export APP_TV_SPLASH	:=	$(call wuhb_meta,$(WUHB_TV_SPLASH))
+export APP_DRC_SPLASH	:=	$(call wuhb_meta,$(WUHB_DRC_SPLASH))
 
 include $(DEVKITPRO)/wut/share/wut_rules
 
@@ -47,7 +63,7 @@ CXXFLAGS	:= $(CFLAGS) -std=gnu++20
 ASFLAGS	:=	$(ARCH)
 LDFLAGS	=	$(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
 
-LIBS	:=	-lrpxloader -lmocha -lSDL2_mixer -lmpg123 -lmodplug -logg -lavformat -lavcodec -lavfilter -lswscale -lavutil -lswresample -lm -lSDL2_image -lwebp -lSDL2 -lSDL2_ttf -lmupdf -lmupdf-third -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lbrotlidec -lbrotlicommon -lz -lwut
+LIBS	:=	-lrpxloader -lmocha -lSDL2_mixer -lmpg123 -lmodplug -logg -lavformat -lavcodec -lavfilter -lswscale -lavutil -lswresample -lm -lSDL2_image -lwebp -lSDL2 -lSDL2_ttf -lmupdf -lmupdf-third -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lbrotlidec -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lbrotlicommon -lz -lzstd -lwut -Wl,--wrap=fcntl
 
 #-------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level
@@ -108,17 +124,6 @@ export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 
 export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
-#-------------------------------------------------------------------------------
-# wuhb packaging
-#-------------------------------------------------------------------------------
-WUHB_ICON := meta/iconTex.tga
-WUHB_TV_SPLASH := meta/bootTvTex.tga
-WUHB_DRC_SPLASH := meta/bootDrcTex.tga
-
-export APP_ICON := $(TOPDIR)/$(WUHB_ICON)
-export APP_TV_SPLASH := $(TOPDIR)/$(WUHB_TV_SPLASH)
-export APP_DRC_SPLASH := $(TOPDIR)/$(WUHB_DRC_SPLASH)
-
 .PHONY: $(BUILD) clean all
 
 #-------------------------------------------------------------------------------
@@ -136,6 +141,22 @@ clean:
 #-------------------------------------------------------------------------------
 else
 .PHONY:	all
+
+WUHBTOOL_LOCAL := $(firstword $(call wuhb_meta,tools/wuhbtool/wuhbtool.exe) $(call wuhb_meta,tools/wuhbtool/wuhbtool))
+ifneq ($(strip $(WUHBTOOL_LOCAL)),)
+export PATH := $(dir $(WUHBTOOL_LOCAL)):$(PATH)
+endif
+
+WUHB_HAS_BOOT_SOUND := $(shell wuhbtool --help 2>/dev/null | grep -c -- '--boot-sound')
+APP_BOOT_SOUND := $(call wuhb_meta,$(WUHB_BOOT_SOUND))
+
+ifeq ($(strip $(WUHB_HAS_BOOT_SOUND)),1)
+ifneq ($(wildcard $(APP_BOOT_SOUND)),)
+export APP_BOOT_SOUND
+$(OUTPUT).wuhb : $(APP_BOOT_SOUND)
+WUHB_OPTIONS += --boot-sound=$(APP_BOOT_SOUND)
+endif
+endif
 
 .DEFAULT_GOAL	:=	all
 

@@ -55,6 +55,27 @@ namespace Gfx {
     void DrawMusicIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawPlayIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawReelIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
+    void DrawCoffeeIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
+    void DrawPointerCursor(int x, int y);
+
+    void SetPointerTilt(float degrees);
+
+    class PointerSmoother {
+    public:
+        void Reset();
+        
+        void Update(int rawX, int rawY, float rawTiltDeg, int& outX, int& outY,
+                    float& outTiltDeg);
+
+    private:
+        float mX       = 0.0f;
+        float mY       = 0.0f;
+        float mTargetX = 0.0f;
+        float mTargetY = 0.0f;
+        float mTiltDeg = 0.0f;
+        bool  mPrimed  = false;
+    };
+
     int GetTextWidth(int size, const std::string& text);
     int GetIconTextWidth(int size, const std::string& text);
     int GetTextHeight(int size, const std::string& text);

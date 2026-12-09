@@ -17,6 +17,7 @@ private:
     static uint8_t sServerStack[16384];
     static volatile bool sRunning;
     static volatile bool sServerDone;
+    static bool sAcpInitialized;
     static uint16_t sPort;
     static std::string sLocalIP;
     static int sActiveConnections;

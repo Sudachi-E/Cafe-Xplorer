@@ -4,6 +4,7 @@
 #include <whb/log.h>
 #include <cmath>
 #include <map>
+#include <tuple>
 #include <vector>
 
 namespace Gfx {
@@ -11,9 +12,10 @@ namespace Gfx {
     static SDL_Renderer *sRenderer = nullptr;
     static TTF_Font *sFont = nullptr;
     static std::map<int, TTF_Font*> sIconFontBySize;
-    static std::map<std::pair<int, int>, SDL_Texture*> sShapeTextures;
+    static std::map<std::tuple<int, int, int>, SDL_Texture*> sShapeTextures;
     static void *sFontData = nullptr;
     static uint32_t sFontSize = 0;
+    static float sPointerTilt = 0.0f;
 
     struct TextCacheValue {
         SDL_Texture* texture = nullptr;
@@ -207,7 +209,7 @@ namespace Gfx {
 
     static constexpr int ICON_SS = 4;
 
-    enum class ShapeKind { Folder, File, Disc, Music, Play, Reel };
+    enum class ShapeKind { Folder, File, Disc, Music, Play, Reel, Coffee, CoffeeAlt };
 
     static bool InRect(float u, float v, float x0, float y0, float x1, float y1) {
         return u >= x0 && u <= x1 && v >= y0 && v <= y1;
@@ -284,7 +286,43 @@ namespace Gfx {
         return true;
     }
 
-    static bool ShapeContains(ShapeKind kind, float u, float v) {
+    static bool SteamWisp(float u, float v, float baseU, float top, float bottom,
+                          float halfWidth, float lean, bool alt) {
+        if (v < top || v > bottom) return false;
+        constexpr float TWO_PI = 6.2831853f;
+        const float rise    = (v - top) / (bottom - top);
+        const float phase   = alt ? 3.1415927f : 0.0f;
+        const float amplitude = 0.040f * (0.20f + 0.80f * rise);
+        const float centerU   = baseU + lean * rise + amplitude * std::sin(rise * TWO_PI + phase);
+        const float halfWide  = halfWidth * (1.0f - 0.55f * rise);
+        return u >= centerU - halfWide && u <= centerU + halfWide;
+    }
+
+    static bool CoffeeShape(float u, float v, float lean, bool alt) {
+        if (InEllipse(u, v, 0.46f, 0.88f, 0.44f, 0.08f)) return true;
+        if (SteamWisp(u, v, 0.32f, 0.10f, 0.32f, 0.03f, lean, alt)) return true;
+        if (SteamWisp(u, v, 0.46f, 0.03f, 0.30f, 0.03f, lean, alt)) return true;
+        if (SteamWisp(u, v, 0.60f, 0.10f, 0.32f, 0.03f, lean, alt)) return true;
+
+        const float hdx = u - 0.72f;
+        const float hdy = v - 0.60f;
+        const float handleRadius = std::sqrt(hdx * hdx + hdy * hdy);
+        if (u > 0.66f && v > 0.44f && v < 0.80f &&
+            handleRadius > 0.11f && handleRadius < 0.19f) {
+            return true;
+        }
+
+        if (v >= 0.42f && v <= 0.82f) {
+            const float t = (v - 0.42f) / 0.40f;
+            if (u >= 0.20f + 0.04f * t && u <= 0.70f - 0.04f * t) return true;
+        }
+
+        if (InRect(u, v, 0.14f, 0.38f, 0.74f, 0.45f)) return true;
+
+        return false;
+    }
+
+    static bool ShapeContains(ShapeKind kind, float u, float v, float lean) {
         switch (kind) {
             case ShapeKind::Folder: return FolderShape(u, v);
             case ShapeKind::File:   return FileShape(u, v);
@@ -292,20 +330,34 @@ namespace Gfx {
             case ShapeKind::Music:  return MusicShape(u, v);
             case ShapeKind::Play:   return PlayShape(u, v);
             case ShapeKind::Reel:   return ReelShape(u, v);
+            case ShapeKind::Coffee: return CoffeeShape(u, v, lean, false);
+            case ShapeKind::CoffeeAlt: return CoffeeShape(u, v, lean, true);
         }
         return false;
     }
 
-    static SDL_Texture* BuildShapeTexture(int size, ShapeKind kind) {
+    static SDL_Texture* BuildShapeTexture(int size, ShapeKind kind, int angleDeg) {
         const int res = size * ICON_SS;
         const int samples = ICON_SS * ICON_SS;
+
+        const float radians = static_cast<float>(angleDeg) * 0.01745329252f;
+        const float cosA = std::cos(radians);
+        const float sinA = std::sin(radians);
+        constexpr float STEAM_LEAN = 0.22f;
+        const float steamLean = sinA * STEAM_LEAN;
 
         std::vector<uint8_t> coverage(res * res, 0);
         for (int py = 0; py < res; py++) {
             for (int px = 0; px < res; px++) {
                 float u = ((float)px + 0.5f) / (float)res;
                 float v = ((float)py + 0.5f) / (float)res;
-                if (ShapeContains(kind, u, v)) {
+                if (angleDeg != 0) {
+                    const float du = u - 0.5f;
+                    const float dv = v - 0.5f;
+                    u = 0.5f + du * cosA + dv * sinA;
+                    v = 0.5f - du * sinA + dv * cosA;
+                }
+                if (ShapeContains(kind, u, v, steamLean)) {
                     coverage[py * res + px] = 0xff;
                 }
             }
@@ -335,13 +387,15 @@ namespace Gfx {
         return texture;
     }
 
-    static void DrawShapeIcon(int x, int y, int size, SDL_Color color, ShapeKind kind, AlignFlags align) {
+    static void DrawShapeIcon(int x, int y, int size, SDL_Color color, ShapeKind kind, AlignFlags align,
+                              double angleDeg = 0.0) {
         if (size <= 0) return;
 
-        auto key = std::make_pair(size, static_cast<int>(kind));
+        const int angleKey = static_cast<int>(std::lround(angleDeg / 3.0)) * 3;
+        auto key = std::make_tuple(size, static_cast<int>(kind), angleKey);
         auto it = sShapeTextures.find(key);
         if (it == sShapeTextures.end()) {
-            SDL_Texture* texture = BuildShapeTexture(size, kind);
+            SDL_Texture* texture = BuildShapeTexture(size, kind, angleKey);
             if (!texture) return;
             it = sShapeTextures.emplace(key, texture).first;
         }
@@ -381,6 +435,66 @@ namespace Gfx {
 
     void DrawReelIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {
         DrawShapeIcon(x, y, size, color, ShapeKind::Reel, align);
+    }
+
+    void DrawCoffeeIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {
+        DrawShapeIcon(x, y, size, color, ShapeKind::Coffee, align);
+    }
+
+    void DrawPointerCursor(int x, int y) {
+        constexpr int    SIZE     = 48;
+        constexpr Uint32 FRAME_MS = 250;
+        const bool       altFrame = (SDL_GetTicks() / FRAME_MS) % 2 != 0;
+        const ShapeKind  kind     = altFrame ? ShapeKind::CoffeeAlt : ShapeKind::Coffee;
+        const double     tilt     = static_cast<double>(sPointerTilt);
+        DrawShapeIcon(x + 2, y + 2, SIZE, SDL_Color{0, 0, 0, 110}, kind, ALIGN_CENTER, tilt);
+        DrawShapeIcon(x, y, SIZE, COLOR_WHITE, kind, ALIGN_CENTER, tilt);
+    }
+
+    void SetPointerTilt(float degrees) {
+        sPointerTilt = degrees;
+    }
+
+    void PointerSmoother::Reset() {
+        mX = mY = mTargetX = mTargetY = 0.0f;
+        mTiltDeg = 0.0f;
+        mPrimed  = false;
+    }
+
+    void PointerSmoother::Update(int rawX, int rawY, float rawTiltDeg, int& outX, int& outY,
+                                 float& outTiltDeg) {
+        constexpr float DEAD_ZONE   = 8.0f;
+        constexpr float FOLLOW      = 0.5f;
+        constexpr float TILT_FOLLOW = 0.2f;
+
+        const float rx = static_cast<float>(rawX);
+        const float ry = static_cast<float>(rawY);
+
+        if (!mPrimed) {
+            mPrimed  = true;
+            mX = mTargetX = rx;
+            mY = mTargetY = ry;
+            mTiltDeg = rawTiltDeg;
+        } else {
+            const float dx = rx - mTargetX;
+            const float dy = ry - mTargetY;
+            if (dx * dx + dy * dy >= DEAD_ZONE * DEAD_ZONE) {
+                mTargetX = rx;
+                mTargetY = ry;
+            }
+            mX += (mTargetX - mX) * FOLLOW;
+            mY += (mTargetY - mY) * FOLLOW;
+            float delta = rawTiltDeg - mTiltDeg;
+            while (delta > 180.0f) delta -= 360.0f;
+            while (delta < -180.0f) delta += 360.0f;
+            mTiltDeg += delta * TILT_FOLLOW;
+            while (mTiltDeg > 180.0f) mTiltDeg -= 360.0f;
+            while (mTiltDeg < -180.0f) mTiltDeg += 360.0f;
+        }
+
+        outX = static_cast<int>(mX + 0.5f);
+        outY = static_cast<int>(mY + 0.5f);
+        outTiltDeg = mTiltDeg;
     }
 
     void DrawPanel(int x, int y, int w, int h, int radius, int borderWidth) {

@@ -2,6 +2,7 @@
 #include "FilesystemManager.hpp"
 #include "../filemanager/PathConverter.hpp"
 #include "ntfs/ntfs.h"
+#include "FatUsbManager.hpp"
 
 #include <whb/log.h>
 #include <dirent.h>
@@ -11,6 +12,10 @@
 namespace {
 constexpr const char* kMountName = "ntfs_usb";
 constexpr const char* kMountPath = "ntfs_usb:/";
+
+bool HasMedia(int driveIndex) {
+    return FatUsbManager::HasMedia(driveIndex);
+}
 
 // keeps the raw device handle open between mounts. Drops it so a
 // re-inserted or replaced drive is reopened instead of reusing a stale handle.
@@ -36,6 +41,10 @@ bool NtfsUsbManager::MountUSBDrive(int driveIndex) {
 
     if (!FilesystemManager::IsMochaInitialized()) {
         WHBLogPrintf("[ntfs] mount skipped for drive %d - Mocha not initialized", driveIndex);
+        return false;
+    }
+
+    if (!HasMedia(driveIndex)) {
         return false;
     }
 
@@ -124,14 +133,7 @@ bool NtfsUsbManager::ProbeDrive(int driveIndex) {
         return false;
     }
 
-    if (!Mocha_usb_disc_interface.startup()) {
-        return false;
-    }
-
-    bool inserted = Mocha_usb_disc_interface.isInserted();
-    Mocha_usb_disc_interface.shutdown();
-
-    return inserted;
+    return HasMedia(driveIndex);
 }
 
 bool NtfsUsbManager::IsDriveAlive(int driveIndex) {

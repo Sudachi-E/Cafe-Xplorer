@@ -17,6 +17,8 @@ public:
     bool ShouldClose() const { return mShouldClose; }
 
 private:
+    void ApplyTouch(Input& input);
+    void ApplyPointer(Input& input);
     void CalculateDisplayRect(SDL_Rect& rect);
 
     std::string mGifPath;
@@ -44,4 +46,10 @@ private:
     bool mShouldClose;
     bool mLoadError;
     bool mBarsHidden;
+
+    bool mPointerValid = false;
+    int  mPointerX = 0;
+    int  mPointerY = 0;
+    int      mPointerHint = -1;
+    uint32_t mPointerHintButton = 0;
 };

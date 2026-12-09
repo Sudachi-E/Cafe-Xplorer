@@ -34,6 +34,14 @@ public:
         float leftStickY;
         float rightStickX;
         float rightStickY;
+        bool  touched;
+        bool  touchPressed;
+        int   touchX;
+        int   touchY;
+        bool  pointerValid;
+        int   pointerX;
+        int   pointerY;
+        float pointerTilt;
     } PadData;
 
     enum eControllerType {

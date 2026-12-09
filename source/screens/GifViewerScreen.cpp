@@ -87,6 +87,18 @@ GifViewerScreen::~GifViewerScreen() {
     }
 }
 
+static constexpr const char *GIF_HINT_LEFT   = "B: Back/Reset";
+static constexpr const char *GIF_HINT_CENTER = "A: Play/Pause  X: Reset  +: Toggle UI";
+static constexpr const char *GIF_HINT_RIGHT  = "Stick: Pan  DPad: Pan  Zoom: Zoom";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Back/Reset")                return Input::BUTTON_B;
+    if (label == "Play/Pause")                return Input::BUTTON_A;
+    if (label == "Reset")                     return Input::BUTTON_X;
+    if (label == "Toggle UI")                 return Input::BUTTON_PLUS;
+    return 0;
+}
+
 void GifViewerScreen::Draw() {
     Gfx::Clear(Gfx::COLOR_BLACK);
 
@@ -94,16 +106,24 @@ void GifViewerScreen::Draw() {
         size_t slash = mGifPath.find_last_of('/');
         std::string filename = (slash != std::string::npos) ? mGifPath.substr(slash + 1) : mGifPath;
         DrawTopBar(filename.c_str());
-        DrawBottomBar("B: Back/Reset", "A: Play/Pause  X: Reset  +: Toggle UI", "Stick: Pan  Zoom: Zoom");
+        DrawBottomBar(GIF_HINT_LEFT, GIF_HINT_CENTER, GIF_HINT_RIGHT, mPointerHint);
     }
 
     if (mLoadError) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
                    Gfx::COLOR_WHITE, "Failed to load GIF", Gfx::ALIGN_CENTER);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
 
-    if (mFrames.empty()) return;
+    if (mFrames.empty()) {
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
+        return;
+    }
 
     SDL_Rect dst;
     CalculateDisplayRect(dst);
@@ -121,9 +141,16 @@ void GifViewerScreen::Draw() {
     char info[64];
     snprintf(info, sizeof(info), "%d/%d  %.0f%%",
              mCurrentFrame + 1, mFrameCount, mZoom * 100.0f);
+
+    if (mPointerValid) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
+    }
 }
 
 bool GifViewerScreen::Update(Input& input) {
+    ApplyTouch(input);
+    ApplyPointer(input);
+    ApplyHintPress(input, mPointerHintButton);
     if (input.data.buttons_d & Input::BUTTON_PLUS) {
         mBarsHidden = !mBarsHidden;
     }
@@ -209,6 +236,51 @@ bool GifViewerScreen::Update(Input& input) {
     }
 
     return true;
+}
+
+void GifViewerScreen::ApplyPointer(Input& input) {
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+    // Touch resting on a hint keeps it lit until the touch ends.
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid || mBarsHidden) {
+        return;
+    }
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const std::vector<HintBox> hints = BottomBarHints(GIF_HINT_LEFT, GIF_HINT_CENTER, GIF_HINT_RIGHT);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+}
+
+void GifViewerScreen::ApplyTouch(Input& input) {
+    if (!input.data.touchPressed || mLoadError || mFrames.empty()) {
+        return;
+    }
+
+    if (!mBarsHidden && ApplyHintTap(input, HintButtonForLabel, GIF_HINT_LEFT, GIF_HINT_CENTER,
+                                     GIF_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    // Tapping the animation plays or pauses it, the same as the A control.
+    input.data.buttons_d |= Input::BUTTON_A;
 }
 
 void GifViewerScreen::CalculateDisplayRect(SDL_Rect& rect) {

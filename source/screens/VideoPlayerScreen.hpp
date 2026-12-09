@@ -16,6 +16,8 @@ public:
     
 private:
     void DrawOverlayUI();
+    void ApplyTouch(Input &input);
+    void ApplyPointer(Input &input);
     void DrawPlaybackControls();
     void CalculateDisplayRect(SDL_Rect& rect);
     void UpdatePlayback();
@@ -55,4 +57,10 @@ private:
 
     bool mDimmingAllowed;
     bool mDimWasEnabled;
+
+    bool mPointerValid = false;
+    int  mPointerX = 0;
+    int  mPointerY = 0;
+    int      mPointerHint = -1;
+    uint32_t mPointerHintButton = 0;
 };

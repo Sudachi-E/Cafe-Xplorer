@@ -15,6 +15,18 @@ public:
             data.rightStickX = b.data.rightStickX;
             data.rightStickY = b.data.rightStickY;
         }
+        if (b.data.touched || b.data.touchPressed) {
+            data.touched      = b.data.touched;
+            data.touchPressed = b.data.touchPressed;
+            data.touchX       = b.data.touchX;
+            data.touchY       = b.data.touchY;
+        }
+        if (b.data.pointerValid) {
+            data.pointerValid = true;
+            data.pointerX     = b.data.pointerX;
+            data.pointerY     = b.data.pointerY;
+            data.pointerTilt  = b.data.pointerTilt;
+        }
     }
 
     void process() {
@@ -29,5 +41,13 @@ public:
         data.leftStickY = 0.0f;
         data.rightStickX = 0.0f;
         data.rightStickY = 0.0f;
+        data.touched      = false;
+        data.touchPressed = false;
+        data.touchX       = 0;
+        data.touchY       = 0;
+        data.pointerValid = false;
+        data.pointerX     = 0;
+        data.pointerY     = 0;
+        data.pointerTilt  = 0.0f;
     }
 };

@@ -24,7 +24,8 @@ int FtpServer::sListenSock = -1;
 OSThread FtpServer::sServerThread;
 uint8_t FtpServer::sServerStack[16384];
 volatile bool FtpServer::sRunning = false;
-volatile bool FtpServer::sServerDone = false;
+volatile bool FtpServer::sServerDone = true;
+bool FtpServer::sAcpInitialized = false;
 uint16_t FtpServer::sPort = 1337;
 std::string FtpServer::sLocalIP;
 int FtpServer::sActiveConnections = 0;
@@ -59,6 +60,7 @@ bool FtpServer::Start() {
 
     ResolveLocalIP();
     ACPInitialize();
+    sAcpInitialized = true;
 
     sListenSock = socket(AF_INET, SOCK_STREAM, 0);
     if (sListenSock < 0) {
@@ -89,6 +91,7 @@ bool FtpServer::Start() {
     }
 
     sRunning = true;
+    sServerDone = false;
     sActiveConnections = 0;
     sActiveClientSock = -1;
 
@@ -97,6 +100,7 @@ bool FtpServer::Start() {
                         16, OS_THREAD_ATTRIB_DETACHED)) {
         WHBLogPrintf("[FTP] Failed to create thread");
         sRunning = false;
+        sServerDone = true;
         close(sListenSock);
         sListenSock = -1;
         return false;
@@ -130,8 +134,11 @@ void FtpServer::Stop() {
         OSSleepTicks(OSMillisecondsToTicks(50));
     }
 
-    ACPTurnOffDrcLed();
-    ACPFinalize();
+    if (sAcpInitialized) {
+        ACPTurnOffDrcLed();
+        ACPFinalize();
+        sAcpInitialized = false;
+    }
     sLocalIP.clear();
     sServerDone = true;
     WHBLogPrintf("[FTP] Server stopped");

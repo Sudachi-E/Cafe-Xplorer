@@ -6,6 +6,20 @@
 
 class CustomKeyboard {
 public:
+
+    struct TouchState {
+        bool touched = false;
+        bool pressed = false;
+        int  x       = 0;
+        int  y       = 0;
+    };
+
+    struct PointerState {
+        bool valid = false;
+        int  x     = 0;
+        int  y     = 0;
+    };
+
     static void Open(const std::string& initialText,
                      const std::string& hint,
                      bool restricted,
@@ -14,7 +28,8 @@ public:
     static void Close();
     static bool IsOpen();
 
-    static void Update(uint32_t buttonsHeld, uint32_t buttonsPressed);
+    static void Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
+                       const TouchState& touch, const PointerState& pointer);
     static void Draw();
 
     static const std::string& GetText();

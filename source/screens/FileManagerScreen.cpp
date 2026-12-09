@@ -94,11 +94,26 @@ static bool IsEntryRestrictedPath(const std::string& path) {
     return false;
 }
 
+static constexpr const char *BOTTOM_BAR_CENTER_HINT = "B: Back";
+static constexpr const char *BOTTOM_BAR_RIGHT_HINT  = "HOME: Exit";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Select" || label == "Toggle") return Input::BUTTON_A;
+    if (label == "Menu" || label == "Actions")   return Input::BUTTON_X;
+    if (label == "Settings")                     return Input::BUTTON_Y;
+    if (label == "Back")                         return Input::BUTTON_B;
+    return 0;
+}
+
 static constexpr int DATE_COLUMN_X = 1480;
+static constexpr int LIST_ROW_TOP = 75;
+static constexpr int LIST_ROW_HEIGHT = 60;
+static constexpr int LIST_DRAG_DISTANCE = 20;
 static constexpr int NAME_FONT_SIZE = 28;
 static constexpr int DATE_FONT_SIZE = 26;
 
-FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false) {
+FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mTouchTracking(false), mTouchScrolling(false),
+      mTouchStartY(0), mTouchLastY(0), mTouchAccum(0), mTouchTapIndex(0), mPointerValid(false), mPointerX(0), mPointerY(0), mPointerHint(-1), mPointerHintButton(0) {
     Settings::Initialize();
     
     mFileManager.ScanDirectory("/");
@@ -158,13 +173,7 @@ void FileManagerScreen::Draw() {
                    Gfx::COLOR_TEXT, sel.str(), Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
     }
     
-    std::string leftText;
-    if (mSelectionMode) {
-        leftText = "A: Toggle  X: Actions";
-    } else {
-        leftText = "A: Select  X: Menu  Y: Settings";
-    }
-    DrawBottomBar(leftText.c_str(), "B: Back", "HOME: Exit");
+    DrawBottomBar(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint);
     
     const auto& entries = mFileManager.GetEntries();
     
@@ -272,9 +281,335 @@ void FileManagerScreen::Draw() {
     if (mShowMessageModal) {
         DrawMessageModal();
     }
+
+    if (mPointerValid && !Keyboard::IsActive()) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
+    }
+}
+
+void FileManagerScreen::ApplyTouch(Input &input) {
+    const int tx = input.data.touchX;
+    const int ty = input.data.touchY;
+    auto inside = [tx, ty](const ButtonRect& r) { return r.Contains(tx, ty); };
+
+    // The screens run their own touch handling.
+    if (mSettingsScreen || mTextEditor || mImageViewer || mGifViewer ||
+        mPdfViewer || mVideoPlayer || mAudioPlayer || mArchiveViewer) {
+        mTouchTracking = false;
+        return;
+    }
+
+    if (mShowMessageModal) {
+        mTouchTracking = false;
+        input.data.buttons_d |= Input::BUTTON_A;
+        return;
+    }
+
+    if (mShowLoadingModal || mShowCopyProgressModal || mShowDeletionModal) {
+        mTouchTracking = false;
+        return;
+    }
+
+    if (!(mShowLaunchConfirmModal || mShowBrickWarningModal || mShowDeleteConfirmModal ||
+          mShowOverwriteModal || mShowContextMenu)) {
+        if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+                         BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
+                         mPointerHint, mPointerHintButton)) {
+            mTouchTracking = false;
+            return;
+        }
+        ApplyListTouch(input);
+        return;
+    }
+
+    mTouchTracking = false;
+    if (!input.data.touchPressed) return;
+
+    if (mShowLaunchConfirmModal) {
+        const ButtonRect panel = ModalPanelRect(900, 300);
+        const ButtonRect yes   = ModalButtonRect(panel.x, panel.w, panel.y + 190, 200, 50, 0);
+        const ButtonRect no    = ModalButtonRect(panel.x, panel.w, panel.y + 190, 200, 50, 1);
+        if (inside(yes)) {
+            mLaunchModalSelection = 0;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else if (inside(no)) {
+            mLaunchModalSelection = 1;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else {
+            input.data.buttons_d |= Input::BUTTON_B;
+        }
+        return;
+    }
+
+    if (mShowBrickWarningModal) {
+        const ButtonRect panel   = ModalPanelRect(1000, 360);
+        const ButtonRect cancel  = ModalButtonRect(panel.x, panel.w, panel.y + 265, 260, 50, 0);
+        const ButtonRect confirm = ModalButtonRect(panel.x, panel.w, panel.y + 265, 260, 50, 1);
+        if (inside(cancel)) {
+            mBrickWarningSelection = 0;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else if (inside(confirm)) {
+            mBrickWarningSelection = 1;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else {
+            input.data.buttons_d |= Input::BUTTON_B;
+        }
+        return;
+    }
+
+    if (mShowDeleteConfirmModal) {
+        const ButtonRect panel  = ModalPanelRect(900, 280);
+        const ButtonRect cancel = ModalButtonRect(panel.x, panel.w, panel.y + 190, 200, 50, 0);
+        const ButtonRect remove = ModalButtonRect(panel.x, panel.w, panel.y + 190, 200, 50, 1);
+        if (inside(cancel)) {
+            mDeleteConfirmSelection = 0;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else if (inside(remove)) {
+            mDeleteConfirmSelection = 1;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else {
+            input.data.buttons_d |= Input::BUTTON_B;
+        }
+        return;
+    }
+
+    if (mShowOverwriteModal) {
+        const int optionCount  = OverwriteOptionCount();
+        const ButtonRect panel = ModalPanelRect(1000, 340);
+        for (int i = 0; i < optionCount; i++) {
+            if (inside(OverwriteButtonRect(panel.x, panel.w, optionCount, i, panel.y + 215))) {
+                mOverwriteSelection = i;
+                input.data.buttons_d |= Input::BUTTON_A;
+                return;
+            }
+        }
+        input.data.buttons_d |= Input::BUTTON_B;
+        return;
+    }
+
+    if (mShowContextMenu) {
+        const int optionCount  = mSelectionMode ? 5 : (CanExtractSelectedEntry() ? 9 : 8);
+        const ButtonRect menu  = ContextMenuPanelRect(optionCount);
+        for (int i = 0; i < optionCount; i++) {
+            if (inside(ContextMenuItemRect(menu, i))) {
+                mContextMenuSelection = i;
+                input.data.buttons_d |= Input::BUTTON_A;
+                return;
+            }
+        }
+        input.data.buttons_d |= Input::BUTTON_B;
+        return;
+    }
+}
+
+void FileManagerScreen::ScrollListBy(int rows) {
+    const auto& entries = mFileManager.GetEntries();
+    if (entries.empty() || rows == 0) {
+        return;
+    }
+
+    const int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / LIST_ROW_HEIGHT;
+    const int maxOffset = (static_cast<int>(entries.size()) > visibleItems)
+                        ? static_cast<int>(entries.size()) - visibleItems : 0;
+    int offset = static_cast<int>(mScrollOffset) + rows;
+    if (offset < 0) offset = 0;
+    if (offset > maxOffset) offset = maxOffset;
+    mScrollOffset = static_cast<size_t>(offset);
+
+    if (mSelectedIndex < mScrollOffset) {
+        mSelectedIndex = mScrollOffset;
+    } else if (mSelectedIndex >= mScrollOffset + static_cast<size_t>(visibleItems)) {
+        mSelectedIndex = mScrollOffset + static_cast<size_t>(visibleItems) - 1;
+    }
+    if (mSelectedIndex >= entries.size()) {
+        mSelectedIndex = entries.size() - 1;
+    }
+}
+
+void FileManagerScreen::ApplyListTouch(Input &input) {
+    const auto& entries = mFileManager.GetEntries();
+
+    if (input.data.touchPressed) {
+        const int ty = input.data.touchY;
+        mTouchTracking  = ty >= LIST_ROW_TOP;
+        mTouchScrolling = false;
+        mTouchStartY    = ty;
+        mTouchLastY     = ty;
+        mTouchAccum     = 0;
+        mTouchTapIndex  = entries.size();
+
+        if (mTouchTracking) {
+            const int row = (ty - LIST_ROW_TOP) / LIST_ROW_HEIGHT;
+            const int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / LIST_ROW_HEIGHT;
+            const size_t index = mScrollOffset + static_cast<size_t>(row);
+            if (row < visibleItems && index < entries.size()) {
+                mTouchTapIndex = index;
+            }
+        }
+        return;
+    }
+
+    if (!mTouchTracking) {
+        return;
+    }
+
+    if (!input.data.touched) {
+        if (!mTouchScrolling && mTouchTapIndex < entries.size()) {
+            mSelectedIndex = mTouchTapIndex;
+            input.data.buttons_d |= Input::BUTTON_A;
+        }
+        mTouchTracking  = false;
+        mTouchScrolling = false;
+        mTouchTapIndex  = 0;
+        return;
+    }
+
+    const int ty = input.data.touchY;
+
+    if (!mTouchScrolling) {
+        const int travel = ty - mTouchStartY;
+        if (travel > -LIST_DRAG_DISTANCE && travel < LIST_DRAG_DISTANCE) {
+            return;
+        }
+        mTouchScrolling = true;
+        mTouchLastY     = mTouchStartY;
+        mTouchAccum     = 0;
+    }
+
+    // The list follows the finger, one row per row-height of travel.
+    mTouchAccum += ty - mTouchLastY;
+    mTouchLastY = ty;
+    while (mTouchAccum <= -LIST_ROW_HEIGHT) {
+        mTouchAccum += LIST_ROW_HEIGHT;
+        ScrollListBy(1);
+    }
+    while (mTouchAccum >= LIST_ROW_HEIGHT) {
+        mTouchAccum -= LIST_ROW_HEIGHT;
+        ScrollListBy(-1);
+    }
+}
+
+const char *FileManagerScreen::BottomBarLeftHint() const {
+    return mSelectionMode ? "A: Toggle  X: Actions" : "A: Select  X: Menu  Y: Settings";
+}
+
+void FileManagerScreen::ApplyPointer(Input &input) {
+    const int previousX = mPointerX;
+    const int previousY = mPointerY;
+
+    mPointerValid      = input.data.pointerValid;
+    mPointerX          = input.data.pointerX;
+    mPointerY          = input.data.pointerY;
+    // Touch resting on a hint keeps it lit until the touch ends.
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid) {
+        return;
+    }
+
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+    if (mSettingsScreen || mTextEditor || mImageViewer || mGifViewer || mPdfViewer ||
+        mVideoPlayer || mAudioPlayer || mArchiveViewer ||
+        mShowMessageModal || mShowLaunchConfirmModal || mShowBrickWarningModal ||
+        mShowDeleteConfirmModal || mShowOverwriteModal || mShowContextMenu ||
+        mShowDeletionModal || mShowLoadingModal || mShowCopyProgressModal) {
+        return;
+    }
+
+    const std::vector<Screen::HintBox> hints =
+        BottomBarHints(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+
+    const int dx = mPointerX - previousX;
+    const int dy = mPointerY - previousY;
+    if (dx > -2 && dx < 2 && dy > -2 && dy < 2) {
+        return;
+    }
+
+    if (mPointerHint >= 0) {
+        return;
+    }
+
+    const auto& entries = mFileManager.GetEntries();
+    const int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / LIST_ROW_HEIGHT;
+    if (mPointerY < LIST_ROW_TOP) {
+        return;
+    }
+    const int row = (mPointerY - LIST_ROW_TOP) / LIST_ROW_HEIGHT;
+    if (row >= visibleItems) {
+        return;
+    }
+    const size_t index = mScrollOffset + static_cast<size_t>(row);
+    if (index < entries.size()) {
+        mSelectedIndex = index;
+    }
+}
+
+FileManagerScreen::ButtonRect FileManagerScreen::ModalPanelRect(int width, int height) {
+    return ButtonRect{static_cast<int>(Gfx::SCREEN_WIDTH - width) / 2,
+                      static_cast<int>(Gfx::SCREEN_HEIGHT - height) / 2,
+                      width, height};
+}
+
+FileManagerScreen::ButtonRect FileManagerScreen::ModalButtonRect(int modalX, int modalWidth, int y,
+                                                                 int buttonWidth, int spacing,
+                                                                 int index) {
+    const int leftX = modalX + (modalWidth / 2) - buttonWidth - (spacing / 2);
+    const int x = (index == 0) ? leftX : leftX + buttonWidth + spacing;
+    return ButtonRect{x, y, buttonWidth, 60};
+}
+
+FileManagerScreen::ButtonRect FileManagerScreen::OverwriteButtonRect(int modalX, int modalWidth,
+                                                                    int optionCount, int index,
+                                                                    int y) {
+    constexpr int buttonWidth = 220;
+    constexpr int buttonSpacing = 40;
+    const int totalWidth = optionCount * buttonWidth + (optionCount - 1) * buttonSpacing;
+    const int firstX = modalX + (modalWidth - totalWidth) / 2;
+    return ButtonRect{firstX + index * (buttonWidth + buttonSpacing), y, buttonWidth, 60};
+}
+
+FileManagerScreen::ButtonRect FileManagerScreen::ContextMenuPanelRect(int optionCount) {
+    constexpr int menuWidth = 400;
+    const int menuHeight = 80 + optionCount * 60;
+    int menuY = (Gfx::SCREEN_HEIGHT - menuHeight) / 2;
+    if (menuY < TOP_BAR_HEIGHT) {
+        menuY = TOP_BAR_HEIGHT;
+    }
+    return ButtonRect{static_cast<int>(Gfx::SCREEN_WIDTH - menuWidth - 50),
+                      menuY, menuWidth, menuHeight};
+}
+
+FileManagerScreen::ButtonRect FileManagerScreen::ContextMenuItemRect(const ButtonRect& panel,
+                                                                    int index) {
+    return ButtonRect{panel.x + 10, panel.y + 50 + index * 60 - 5, panel.w - 20, 50};
 }
 
 bool FileManagerScreen::Update(Input &input) {
+    ApplyTouch(input);
+
+    ApplyPointer(input);
+
+    if ((input.data.buttons_d & Input::BUTTON_A) != 0 && mPointerHintButton != 0) {
+        input.data.buttons_d = (input.data.buttons_d & ~static_cast<uint32_t>(Input::BUTTON_A)) |
+                               mPointerHintButton;
+    }
+
     if (mShowMessageModal) {
         if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
             mShowMessageModal = false;
@@ -977,15 +1312,13 @@ bool FileManagerScreen::CanCreateInCurrentPath() const {
 }
 
 void FileManagerScreen::DrawContextMenu() {
-    int menuWidth = 400;
     bool canExtract = CanExtractSelectedEntry();
     int optionCount = mSelectionMode ? 5 : (canExtract ? 9 : 8);
-    int menuHeight = 80 + optionCount * 60;
-    int menuX = Gfx::SCREEN_WIDTH - menuWidth - 50;
-    int menuY = (Gfx::SCREEN_HEIGHT - menuHeight) / 2;
-    if (menuY < TOP_BAR_HEIGHT) {
-        menuY = TOP_BAR_HEIGHT;
-    }
+    const ButtonRect menu = ContextMenuPanelRect(optionCount);
+    int menuWidth = menu.w;
+    int menuHeight = menu.h;
+    int menuX = menu.x;
+    int menuY = menu.y;
     
     Gfx::DrawPanel(menuX, menuY, menuWidth, menuHeight);
     
@@ -1044,8 +1377,9 @@ void FileManagerScreen::DrawContextMenu() {
             enabled = canDelete;
         }
         
+        const ButtonRect item = ContextMenuItemRect(menu, i);
         if (selected) {
-            Gfx::DrawRectFilled(menuX + 10, optionY - 5, menuWidth - 20, 50, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
         }
         
         SDL_Color color;
@@ -1281,10 +1615,11 @@ void FileManagerScreen::DrawDeletionModal() {
 void FileManagerScreen::DrawDeleteConfirmModal() {
     Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
     
-    int modalWidth = 900;
-    int modalHeight = 280;
-    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
-    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+    const ButtonRect panel = ModalPanelRect(900, 280);
+    const int modalWidth  = panel.w;
+    const int modalHeight = panel.h;
+    const int modalX      = panel.x;
+    const int modalY      = panel.y;
     
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
     
@@ -1304,23 +1639,16 @@ void FileManagerScreen::DrawDeleteConfirmModal() {
                mPendingDeletePaths.size() > 1 ? "They will be deleted permanently." : "It will be deleted permanently.",
                Gfx::ALIGN_CENTER);
     
-    int buttonY = modalY + 190;
-    int buttonWidth = 200;
-    int buttonHeight = 60;
-    int buttonSpacing = 50;
-    int cancelX = modalX + (modalWidth / 2) - buttonWidth - (buttonSpacing / 2);
-    int deleteX = modalX + (modalWidth / 2) + (buttonSpacing / 2);
+    const ButtonRect cancelButton = ModalButtonRect(modalX, modalWidth, modalY + 190, 200, 50, 0);
+    const ButtonRect deleteButton = ModalButtonRect(modalX, modalWidth, modalY + 190, 200, 50, 1);
     
-    if (mDeleteConfirmSelection == 0) {
-        Gfx::DrawRectFilled(cancelX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
-        Gfx::DrawRectFilled(deleteX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
-    } else {
-        Gfx::DrawRectFilled(cancelX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
-        Gfx::DrawRectFilled(deleteX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
-    }
-    Gfx::Print(cancelX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 28,
+    Gfx::DrawRectFilled(cancelButton.x, cancelButton.y, cancelButton.w, cancelButton.h,
+                        mDeleteConfirmSelection == 0 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::DrawRectFilled(deleteButton.x, deleteButton.y, deleteButton.w, deleteButton.h,
+                        mDeleteConfirmSelection == 0 ? Gfx::COLOR_BARS : Gfx::COLOR_HIGHLIGHTED);
+    Gfx::Print(cancelButton.x + cancelButton.w / 2, cancelButton.y + cancelButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
-    Gfx::Print(deleteX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 28,
+    Gfx::Print(deleteButton.x + deleteButton.w / 2, deleteButton.y + deleteButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Delete", Gfx::ALIGN_CENTER);
 }
 
@@ -1444,10 +1772,11 @@ void FileManagerScreen::PerformRename(const std::string& oldPath, const std::str
 void FileManagerScreen::DrawBrickWarningModal() {
     Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
     
-    int modalWidth = 1000;
-    int modalHeight = 360;
-    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
-    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+    const ButtonRect panel = ModalPanelRect(1000, 360);
+    const int modalWidth  = panel.w;
+    const int modalHeight = panel.h;
+    const int modalX      = panel.x;
+    const int modalY      = panel.y;
     
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
     
@@ -1484,33 +1813,27 @@ void FileManagerScreen::DrawBrickWarningModal() {
                    Gfx::ALIGN_CENTER);
     }
     
-    int buttonY = modalY + 265;
-    int buttonWidth = 260;
-    int buttonHeight = 60;
-    int buttonSpacing = 50;
-    int cancelX = modalX + (modalWidth / 2) - buttonWidth - (buttonSpacing / 2);
-    int deleteX = modalX + (modalWidth / 2) + (buttonSpacing / 2);
+    const ButtonRect cancelButton  = ModalButtonRect(modalX, modalWidth, modalY + 265, 260, 50, 0);
+    const ButtonRect confirmButton = ModalButtonRect(modalX, modalWidth, modalY + 265, 260, 50, 1);
     
-    if (mBrickWarningSelection == 0) {
-        Gfx::DrawRectFilled(cancelX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
-        Gfx::DrawRectFilled(deleteX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
-    } else {
-        Gfx::DrawRectFilled(cancelX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
-        Gfx::DrawRectFilled(deleteX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
-    }
-    Gfx::Print(cancelX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 26,
+    Gfx::DrawRectFilled(cancelButton.x, cancelButton.y, cancelButton.w, cancelButton.h,
+                        mBrickWarningSelection == 0 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::DrawRectFilled(confirmButton.x, confirmButton.y, confirmButton.w, confirmButton.h,
+                        mBrickWarningSelection == 0 ? Gfx::COLOR_BARS : Gfx::COLOR_HIGHLIGHTED);
+    Gfx::Print(cancelButton.x + cancelButton.w / 2, cancelButton.y + cancelButton.h / 2 + 5, 26,
                Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
-    Gfx::Print(deleteX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 26,
+    Gfx::Print(confirmButton.x + confirmButton.w / 2, confirmButton.y + confirmButton.h / 2 + 5, 26,
                Gfx::COLOR_WHITE, renaming ? "Rename Anyway" : "Delete Anyway", Gfx::ALIGN_CENTER);
 }
 
 void FileManagerScreen::DrawOverwriteModal() {
     Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
     
-    int modalWidth = 1000;
-    int modalHeight = 340;
-    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
-    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+    const ButtonRect panel = ModalPanelRect(1000, 340);
+    const int modalWidth  = panel.w;
+    const int modalHeight = panel.h;
+    const int modalX      = panel.x;
+    const int modalY      = panel.y;
     
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
     
@@ -1536,7 +1859,7 @@ void FileManagerScreen::DrawOverwriteModal() {
         detail = "Duplicate as " + duplicateName + ", or replace it.";
     }
     Gfx::Print(modalX + modalWidth / 2, modalY + 135, 24,
-               Gfx::COLOR_ALT_TEXT, detail, Gfx::ALIGN_CENTER);
+               Gfx::COLOR_WHITE, detail, Gfx::ALIGN_CENTER);
     
     if (mPendingOverwritePaths.size() > 1) {
         std::string counter = "Item " + std::to_string(mPendingOverwriteIndex + 1) +
@@ -1548,18 +1871,13 @@ void FileManagerScreen::DrawOverwriteModal() {
     int optionCount = OverwriteOptionCount();
     const char* labels[] = {"Cancel", "Duplicate", "Replace"};
     
-    int buttonY = modalY + 215;
-    int buttonWidth = 220;
-    int buttonHeight = 60;
-    int buttonSpacing = 40;
-    int totalWidth = optionCount * buttonWidth + (optionCount - 1) * buttonSpacing;
-    int firstX = modalX + (modalWidth - totalWidth) / 2;
     
     for (int i = 0; i < optionCount; i++) {
-        int buttonX = firstX + i * (buttonWidth + buttonSpacing);
-        Gfx::DrawRectFilled(buttonX, buttonY, buttonWidth, buttonHeight,
+        const ButtonRect button =
+            OverwriteButtonRect(modalX, modalWidth, optionCount, i, modalY + 215);
+        Gfx::DrawRectFilled(button.x, button.y, button.w, button.h,
                             mOverwriteSelection == i ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
-        Gfx::Print(buttonX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 28,
+        Gfx::Print(button.x + button.w / 2, button.y + button.h / 2 + 5, 28,
                    Gfx::COLOR_WHITE, labels[i], Gfx::ALIGN_CENTER);
     }
     
@@ -1679,10 +1997,11 @@ bool FileManagerScreen::ScanDirectoryWithModal(const std::string& path) {
 void FileManagerScreen::DrawLaunchConfirmModal() {
     Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
     
-    int modalWidth = 900;
-    int modalHeight = 300;
-    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
-    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+    const ButtonRect panel = ModalPanelRect(900, 300);
+    const int modalWidth  = panel.w;
+    const int modalHeight = panel.h;
+    const int modalX      = panel.x;
+    const int modalY      = panel.y;
     
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
     
@@ -1693,27 +2012,17 @@ void FileManagerScreen::DrawLaunchConfirmModal() {
     Gfx::Print(modalX + modalWidth / 2, modalY + 110, 30,
                Gfx::COLOR_WHITE, mLaunchFileName + "?", Gfx::ALIGN_CENTER);
     
-    int buttonY = modalY + 190;
-    int buttonWidth = 200;
-    int buttonHeight = 60;
-    int buttonSpacing = 50;
-    int yesButtonX = modalX + (modalWidth / 2) - buttonWidth - (buttonSpacing / 2);
-    int noButtonX = modalX + (modalWidth / 2) + (buttonSpacing / 2);
+    const ButtonRect yesButton = ModalButtonRect(modalX, modalWidth, modalY + 190, 200, 50, 0);
+    const ButtonRect noButton  = ModalButtonRect(modalX, modalWidth, modalY + 190, 200, 50, 1);
     
-    if (mLaunchModalSelection == 0) {
-        Gfx::DrawRectFilled(yesButtonX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
-    } else {
-        Gfx::DrawRectFilled(yesButtonX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
-    }
-    Gfx::Print(yesButtonX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 28,
+    Gfx::DrawRectFilled(yesButton.x, yesButton.y, yesButton.w, yesButton.h,
+                        mLaunchModalSelection == 0 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::Print(yesButton.x + yesButton.w / 2, yesButton.y + yesButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Yes!", Gfx::ALIGN_CENTER);
 
-    if (mLaunchModalSelection == 1) {
-        Gfx::DrawRectFilled(noButtonX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_HIGHLIGHTED);
-    } else {
-        Gfx::DrawRectFilled(noButtonX, buttonY, buttonWidth, buttonHeight, Gfx::COLOR_BARS);
-    }
-    Gfx::Print(noButtonX + buttonWidth / 2, buttonY + buttonHeight / 2 + 5, 28,
+    Gfx::DrawRectFilled(noButton.x, noButton.y, noButton.w, noButton.h,
+                        mLaunchModalSelection == 1 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::Print(noButton.x + noButton.w / 2, noButton.y + noButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Never mind", Gfx::ALIGN_CENTER);
 }
 
@@ -1772,7 +2081,8 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         WHBLogPrintf("Launching game via _SYSLaunchTitleWithStdArgsInNoSplash");
         
         // Launch the game using its title ID
-        // The system will automatically find the game files on USB... hopefully...
+        // The system will automatically find the game files on USB... works 85% of the time, semi-placeholder
+        //until I figure something better out :)
         _SYSLaunchTitleWithStdArgsInNoSplash(titleId, nullptr);
         
         // If reached here, launch may have failed or is processing

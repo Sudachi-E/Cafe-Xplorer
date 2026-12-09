@@ -130,6 +130,10 @@ bool FatUsbManager::ProbeDrive(int driveIndex) {
     return disk_probe((BYTE)driveIndex);
 }
 
+bool FatUsbManager::HasMedia(int driveIndex) {
+    return disk_has_media((BYTE)driveIndex);
+}
+
 void FatUsbManager::Shutdown() {
     for (int i = 0; i < 3; i++) {
         if (sDriveMounted[i]) {

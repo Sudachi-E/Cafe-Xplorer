@@ -34,6 +34,9 @@ namespace {
     constexpr int HINT_GAP     = 6;
     constexpr int HINT_SPACING = 28;
 
+    constexpr int TOUCH_PANEL_W = 1280;
+    constexpr int TOUCH_PANEL_H = 720;
+
     constexpr size_t MAX_LEN = 255;
 
     constexpr uint32_t REPEAT_DELAY      = 300;
@@ -118,6 +121,12 @@ namespace {
 
     RepeatState sVertRepeat;
     RepeatState sHorzRepeat;
+    RepeatState sTouchRepeat;
+    int sTouchRepeatRow = -1;
+    int sTouchRepeatCol = -1;
+    int  sPointerX     = 0;
+    int  sPointerY     = 0;
+    bool sPointerValid = false;
 
     bool AllowedInRestricted(char c) {
         for (int i = 0; kFilenameForbidden[i]; i++) {
@@ -241,6 +250,22 @@ namespace {
         if (sSelCol < 0) sSelCol = 0;
     }
 
+    bool HitTestKey(int x, int y, int& outRow, int& outCol) {
+        for (size_t r = 0; r < sRows.size(); r++) {
+            const KeyRow& row = sRows[r];
+            for (size_t c = 0; c < row.size(); c++) {
+                const Key& key = row[c];
+                if (x >= key.x && x < key.x + key.w &&
+                    y >= key.y && y < key.y + key.h) {
+                    outRow = static_cast<int>(r);
+                    outCol = static_cast<int>(c);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void SelectConfirmKey() {
         if (sRows.empty()) return;
         sSelRow = static_cast<int>(sRows.size()) - 1;
@@ -290,6 +315,10 @@ namespace {
             sSelCol += (colStep > 0) ? 1 : -1;
         }
         ClampSelection();
+    }
+
+    bool IsRepeatable(const Key& key) {
+        return key.type == KeyType::Backspace || key.type == KeyType::Space;
     }
 
     int RepeatStep(RepeatState& state, uint32_t now, uint32_t held, uint32_t pressed,
@@ -399,6 +428,12 @@ namespace {
         }
     }
 
+    void DrawPointer() {
+        if (!sPointerValid) return;
+
+        Gfx::DrawPointerCursor(sPointerX, sPointerY);
+    }
+
 }
 
 void CustomKeyboard::Open(const std::string& initialText,
@@ -417,6 +452,10 @@ void CustomKeyboard::Open(const std::string& initialText,
 
     sVertRepeat = RepeatState{};
     sHorzRepeat = RepeatState{};
+    sTouchRepeat = RepeatState{};
+    sTouchRepeatRow = -1;
+    sTouchRepeatCol = -1;
+    sPointerValid   = false;
 
     BuildRows();
     ResetSelection();
@@ -427,6 +466,7 @@ void CustomKeyboard::Close() {
     sCallback = nullptr;
     sText.clear();
     sCursor = 0;
+    sPointerValid = false;
 }
 
 bool CustomKeyboard::IsOpen() {
@@ -437,10 +477,68 @@ const std::string& CustomKeyboard::GetText() {
     return sText;
 }
 
-void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed) {
+void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
+                            const TouchState& touch, const PointerState& pointer) {
     if (!sOpen) return;
 
+    sPointerValid = pointer.valid;
+    sPointerX     = pointer.x;
+    sPointerY     = pointer.y;
+
     const uint32_t now = SDL_GetTicks();
+
+    if (pointer.valid) {
+        int row = 0;
+        int col = 0;
+        if (HitTestKey(pointer.x, pointer.y, row, col)) {
+            sSelRow = row;
+            sSelCol = col;
+        }
+    }
+
+    if (touch.touched) {
+        int row = 0;
+        int col = 0;
+        const int tx = touch.x * static_cast<int>(Gfx::SCREEN_WIDTH) / TOUCH_PANEL_W;
+        const int ty = touch.y * static_cast<int>(Gfx::SCREEN_HEIGHT) / TOUCH_PANEL_H;
+        const bool hit = HitTestKey(tx, ty, row, col);
+
+        if (hit) {
+            sSelRow = row;
+            sSelCol = col;
+        }
+
+        if (touch.pressed) {
+            sTouchRepeat = RepeatState{};
+            if (hit) {
+                const Key key = sRows[row][col];
+                if (IsRepeatable(key)) {
+                    sTouchRepeatRow = row;
+                    sTouchRepeatCol = col;
+                    sTouchRepeat    = RepeatState{1u, now + REPEAT_DELAY, now};
+                }
+                PressKey(key);
+                if (!sOpen) return;
+            }
+        } else if (sTouchRepeat.mask != 0) {
+            if (hit && row == sTouchRepeatRow && col == sTouchRepeatCol &&
+                IsRepeatable(sRows[row][col])) {
+                if (now >= sTouchRepeat.nextTick) {
+                    const uint32_t interval =
+                        (now - sTouchRepeat.holdStart < REPEAT_RAPID_AFTER) ? REPEAT_FAST
+                                                                           : REPEAT_RAPID;
+                    sTouchRepeat.nextTick = now + interval;
+                    const Key key = sRows[row][col];
+                    PressKey(key);
+                    if (!sOpen) return;
+                }
+            } else {
+                sTouchRepeat = RepeatState{};
+            }
+        }
+    } else {
+        sTouchRepeat = RepeatState{};
+    }
 
     if (buttonsPressed & Input::BUTTON_L) {
         if (sCursor > 0) sCursor--;
@@ -552,5 +650,6 @@ void CustomKeyboard::Draw() {
         }
     }
 
-    DrawHints();
+        DrawHints();
+    DrawPointer();
 }

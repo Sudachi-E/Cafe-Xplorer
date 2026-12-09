@@ -12,6 +12,8 @@
 #include "utils/Settings.hpp"
 #include "utils/FilesystemManager.hpp"
 #include "utils/FtpServer.hpp"
+#include "utils/UpdateChecker.hpp"
+#include "utils/UpdateNet.hpp"
 #include "filemanager/PathConverter.hpp"
 #include <coreinit/title.h>
 #include <memory>
@@ -71,6 +73,10 @@ int main(int argc, char const *argv[]) {
     Keyboard::Init();
     WHBLogPrintf("Keyboard initialized");
 
+    UpdateNet::Start();
+
+    UpdateChecker::StartLaunchCheck(10000);
+
     std::unique_ptr<Screen> fileManagerScreen = std::make_unique<FileManagerScreen>();
     WHBLogPrintf("FileManagerScreen created");
 
@@ -83,8 +89,18 @@ int main(int argc, char const *argv[]) {
         WPADInput(WPAD_CHAN_3)
     };
 
+    bool restartIssued = false;
+
     while (true) {
         if (!WHBProcIsRunning()) break;
+
+        UpdateChecker::Update();
+
+        if (UpdateChecker::RestartRequested() && !restartIssued) {
+            restartIssued = true;
+            WHBLogPrintf("[Update] restarting to load the installed bundle");
+            SYSRelaunchTitle(0, nullptr);
+        }
 
         Keyboard::Update();
         
@@ -132,7 +148,12 @@ int main(int argc, char const *argv[]) {
 
         if (!WHBProcIsRunning()) break;
 
+        if (!Keyboard::IsActive()) {
+            Gfx::SetPointerTilt(baseInput.data.pointerTilt);
+        }
+
         fileManagerScreen->Draw();
+        UpdateChecker::DrawBanner();
         Keyboard::Draw();
 
         if (!WHBProcIsRunning()) break;
@@ -142,6 +163,9 @@ int main(int argc, char const *argv[]) {
 
     WHBLogPrintf("Starting cleanup sequence...");
     
+    FtpServer::Stop();
+    WHBLogPrintf("FTP server stopped");
+
     fileManagerScreen.reset();
     WHBLogPrintf("FileManagerScreen destroyed");
     
@@ -159,9 +183,6 @@ int main(int argc, char const *argv[]) {
     VPADShutdown();
     WHBLogPrintf("KPAD/VPAD shutdown complete");
     
-    FtpServer::Stop();
-    WHBLogPrintf("FTP server stopped");
-    
     if (FilesystemManager::IsMochaInitialized()) {
         FilesystemManager::UnmountAllFilesystems();
         WHBLogPrintf("Filesystems unmounted");
@@ -169,10 +190,10 @@ int main(int argc, char const *argv[]) {
         WHBLogPrintf("FilesystemManager shutdown complete");
     }
     
-    WHBProcShutdown();
-    WHBLogPrintf("WHBProc shutdown complete");
-    
+    WHBLogPrintf("WHBProc shutdown pending");
     deinitLogging();
+
+    WHBProcShutdown();
     
     return 0;
 }

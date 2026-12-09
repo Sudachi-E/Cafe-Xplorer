@@ -111,12 +111,52 @@ private:
     bool mShowFtpModal;
     std::string mFtpIp;
 
+    // GamePad touch navigation gesture: a press becomes a tap unless it travels far enough
+    // to count as a drag.
+    bool   mTouchTracking;
+    bool   mTouchScrolling;
+    int    mTouchStartY;
+    int    mTouchLastY;
+    int    mTouchAccum;
+    size_t mTouchTapIndex;
+
+    bool mPointerValid;
+    int  mPointerX;
+    int  mPointerY;
+    int      mPointerHint;
+    uint32_t mPointerHintButton;
+
     static bool IsTextFile(const std::string& filename);
     static bool IsImageFile(const std::string& filename);
     static bool IsVideoFile(const std::string& filename);
     static bool IsAudioFile(const std::string& filename);
     static bool IsRPXFile(const std::string& filename);
     static bool IsWUHBFile(const std::string& filename);
+    
+    struct ButtonRect {
+        int x;
+        int y;
+        int w;
+        int h;
+
+        bool Contains(int px, int py) const {
+            return px >= x && px < x + w && py >= y && py < y + h;
+        }
+    };
+
+    static ButtonRect ModalPanelRect(int width, int height);
+    static ButtonRect ModalButtonRect(int modalX, int modalWidth, int y,
+                                      int buttonWidth, int spacing, int index);
+    static ButtonRect OverwriteButtonRect(int modalX, int modalWidth, int optionCount,
+                                          int index, int y);
+    static ButtonRect ContextMenuPanelRect(int optionCount);
+    static ButtonRect ContextMenuItemRect(const ButtonRect& panel, int index);
+
+    void ApplyTouch(Input &input);
+    void ApplyListTouch(Input &input);
+    void ApplyPointer(Input &input);
+    const char *BottomBarLeftHint() const;
+    void ScrollListBy(int rows);
     static void DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color);
     void DrawContextMenu();
     bool CanExtractSelectedEntry() const;

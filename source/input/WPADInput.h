@@ -1,5 +1,7 @@
 #pragma once
+#include <cmath>
 #include "Input.h"
+#include "../Gfx.hpp"
 #include <padscore/wpad.h>
 #include <padscore/kpad.h>
 
@@ -62,6 +64,27 @@ public:
             data.rightStickY = 0.0f;
         }
 
+        data.pointerValid = false;
+        data.pointerTilt  = 0.0f;
+        const float rawTilt = RemoteTiltDeg(kpad.acc, kpad.posValid != 0);
+        if (kpad.posValid) {
+            int px = static_cast<int>((kpad.pos.x + 1.0f) * 0.5f *
+                                      static_cast<float>(Gfx::SCREEN_WIDTH));
+            int py = static_cast<int>((kpad.pos.y + 1.0f) * 0.5f *
+                                      static_cast<float>(Gfx::SCREEN_HEIGHT));
+            if (px < 0) px = 0;
+            if (px >= static_cast<int>(Gfx::SCREEN_WIDTH)) {
+                px = static_cast<int>(Gfx::SCREEN_WIDTH) - 1;
+            }
+            if (py < 0) py = 0;
+            if (py >= static_cast<int>(Gfx::SCREEN_HEIGHT)) {
+                py = static_cast<int>(Gfx::SCREEN_HEIGHT) - 1;
+            }
+            mPointerSmoother.Update(px, py, rawTilt, data.pointerX, data.pointerY,
+                                    data.pointerTilt);
+            data.pointerValid = true;
+        }
+
         return true;
     }
 
@@ -81,6 +104,49 @@ private:
     WPADChan mChan;
     bool mConnected = false;
     uint32_t mExtensionType = 0;
+    Gfx::PointerSmoother mPointerSmoother;
+    float mTiltZero   = 0.0f;
+    float mTiltCosRef = 0.0f;
+    float mTiltDeg    = 0.0f;
+    int   mPlaneA     = 0;
+    int   mPlaneB     = 2;
+    bool  mTiltPrimed = false;
+
+    float RemoteTiltDeg(const KPADVec3D& acc, bool aiming) {
+        const float comp[3] = {acc.x, acc.y, acc.z};
+        const float mag = std::sqrt(comp[0] * comp[0] + comp[1] * comp[1] +
+                                    comp[2] * comp[2]);
+        if (mag < 0.01f) return mTiltDeg;
+
+        if (!mTiltPrimed) {
+            if (!aiming) return mTiltDeg;
+            int lengthAxis = 0;
+            for (int i = 1; i < 3; i++) {
+                if (std::fabs(comp[i]) < std::fabs(comp[lengthAxis])) lengthAxis = i;
+            }
+            mPlaneA = (lengthAxis + 1) % 3;
+            mPlaneB = (lengthAxis + 2) % 3;
+            if (mPlaneA > mPlaneB) {
+                const int swap = mPlaneA;
+                mPlaneA = mPlaneB;
+                mPlaneB = swap;
+            }
+            mTiltZero   = std::atan2(comp[mPlaneA], comp[mPlaneB]) * 57.29577951f;
+            mTiltCosRef = comp[mPlaneB];
+            mTiltPrimed = true;
+        }
+
+        const float planar = std::sqrt(comp[mPlaneA] * comp[mPlaneA] +
+                                       comp[mPlaneB] * comp[mPlaneB]);
+        if (planar < 0.25f * mag) return mTiltDeg;
+
+        float raw = std::atan2(comp[mPlaneA], comp[mPlaneB]) * 57.29577951f - mTiltZero;
+        if (mTiltCosRef > 0.0f) raw = -raw;
+        while (raw > 180.0f) raw -= 360.0f;
+        while (raw < -180.0f) raw += 360.0f;
+        mTiltDeg = raw;
+        return raw;
+    }
 
     static uint32_t MapWiiButtons(uint32_t p) {
         uint32_t m = 0;
@@ -93,6 +159,8 @@ private:
         if (p & WPAD_BUTTON_A)       m |= Input::BUTTON_A;
         if (p & WPAD_BUTTON_MINUS)   m |= Input::BUTTON_MINUS;
         if (p & WPAD_BUTTON_HOME)    m |= Input::BUTTON_HOME;
+        if (p & WPAD_BUTTON_1)       m |= Input::BUTTON_ZL;
+        if (p & WPAD_BUTTON_2)       m |= Input::BUTTON_ZR;
         return m;
     }
 

@@ -5,11 +5,40 @@
 #include <fstream>
 #include <sstream>
 
+namespace {
+
+constexpr int LINE_TOP      = 95;
+constexpr int LINE_HEIGHT   = 40;
+constexpr int DRAG_DISTANCE = 20;
+
+constexpr int MODAL_WIDTH    = 800;
+constexpr int MODAL_HEIGHT   = 400;
+constexpr int MODAL_OPTION_Y = 140;
+constexpr int MODAL_OPTION_H = 60;
+constexpr int MODAL_STEP     = 70;
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Edit Mode")                 return Input::BUTTON_Y;
+    if (label == "Edit")                      return Input::BUTTON_A;
+    if (label == "Delete")                    return Input::BUTTON_X;
+    if (label == "Insert")                    return Input::BUTTON_Y;
+    if (label == "Save")                      return Input::BUTTON_L;
+    if (label == "Cancel")                    return Input::BUTTON_R;
+    if (label == "Close" || label == "View")  return Input::BUTTON_B;
+    return 0;
+}
+
+}
+
 TextEditorScreen::TextEditorScreen(const std::string& filePath)
     : mFilePath(filePath), mCursorLine(0), mCursorCol(0), mScrollOffset(0),
       mModified(false), mShouldClose(false), mReadOnly(false), mMode(MODE_VIEW),
       mWaitingForKeyboard(false), mShowSaveModal(false), mSaveModalSelection(0),
-      mWaitingForSaveAsPath(false), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f) {
+      mWaitingForSaveAsPath(false), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f),
+      mTouchTracking(false), mTouchScrolling(false), mTouchStartY(0), mTouchLastY(0),
+      mTouchAccum(0), mTouchTapLine(-1),
+      mPointerValid(false), mPointerX(0), mPointerY(0), mPointerLine(-1),
+      mPointerHint(-1), mPointerHintButton(0) {
     
     if (!LoadFile()) {
         mLines.push_back("");
@@ -76,9 +105,9 @@ void TextEditorScreen::Draw() {
     
     DrawTopBar(title.c_str());
     
-    int y = 100;
-    int lineHeight = 40;
-    int visibleLines = (Gfx::SCREEN_HEIGHT - 200) / lineHeight;
+    int y = LINE_TOP + 5;
+    const int lineHeight = LINE_HEIGHT;
+    const int visibleLines = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 200) / LINE_HEIGHT;
     
     if (mCursorLine < mScrollOffset) {
         mScrollOffset = mCursorLine;
@@ -87,7 +116,9 @@ void TextEditorScreen::Draw() {
     }
     
     for (size_t i = mScrollOffset; i < mLines.size() && i < mScrollOffset + visibleLines; i++) {
-        bool isCursorLine = (i == mCursorLine && mMode == MODE_EDIT);
+        const bool isHovered =
+            (mMode == MODE_VIEW && i == static_cast<size_t>(mPointerLine));
+        const bool isCursorLine = isHovered || (i == mCursorLine && mMode == MODE_EDIT);
         
         Gfx::DrawRectFilled(20, y - 5, 80, lineHeight, Gfx::COLOR_ALT_BACKGROUND);
         
@@ -109,18 +140,15 @@ void TextEditorScreen::Draw() {
         y += lineHeight;
     }
     
-    std::string status = "Line " + std::to_string(mCursorLine + 1) + "/" + std::to_string(mLines.size());
-    
-    if (mWaitingForKeyboard || mWaitingForSaveAsPath) {
-        DrawBottomBar("", "Keyboard active...", "");
-    } else if (mMode == MODE_VIEW) {
-        DrawBottomBar("Y: Edit Mode", status.c_str(), "B: Close");
-    } else {
-        DrawBottomBar("A: Edit  X: Delete  Y: Insert", "L: Save  R: Cancel", "B: View");
-    }
+    const std::string centerHint = BottomBarCenterHint();
+    DrawBottomBar(BottomBarLeftHint(), centerHint.c_str(), BottomBarRightHint(), mPointerHint);
     
     if (mShowSaveModal) {
         DrawSaveModal();
+    }
+
+    if (mPointerValid && !Keyboard::IsActive()) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
     }
 }
 
@@ -133,9 +161,31 @@ void TextEditorScreen::OnKeyboardResult(bool confirmed, const std::string& text)
     }
 }
 
+void TextEditorScreen::BeginLineEdit() {
+    if (mWaitingForKeyboard || mWaitingForSaveAsPath || mLines.empty()) {
+        return;
+    }
+    mWaitingForKeyboard = true;
+    Keyboard::RequestKeyboard(
+        mLines[mCursorLine],
+        "Edit line",
+        [this](bool confirmed, const std::string& text) {
+            this->OnKeyboardResult(confirmed, text);
+        }
+    );
+}
+
 bool TextEditorScreen::Update(Input &input) {
     if (mWaitingForKeyboard || mWaitingForSaveAsPath) {
         return true;
+    }
+
+    ApplyTouch(input);
+    ApplyPointer(input);
+
+    if ((input.data.buttons_d & Input::BUTTON_A) != 0 && mPointerHintButton != 0) {
+        input.data.buttons_d = (input.data.buttons_d & ~static_cast<uint32_t>(Input::BUTTON_A)) |
+                               mPointerHintButton;
     }
     
     if (mShowSaveModal) {
@@ -188,6 +238,10 @@ bool TextEditorScreen::Update(Input &input) {
             // Enter edit mode
             mMode = MODE_EDIT;
         }
+
+        if ((input.data.buttons_d & Input::BUTTON_A) && mPointerLine >= 0) {
+            mMode = MODE_EDIT;
+        }
         
         if (input.data.buttons_d & Input::BUTTON_B) {
             if (mModified) {
@@ -201,14 +255,7 @@ bool TextEditorScreen::Update(Input &input) {
         HandleVerticalNav(input);
         
         if (input.data.buttons_d & Input::BUTTON_A) {
-            mWaitingForKeyboard = true;
-            Keyboard::RequestKeyboard(
-                mLines[mCursorLine], 
-                "Edit line",
-                [this](bool confirmed, const std::string& text) {
-                    this->OnKeyboardResult(confirmed, text);
-                }
-            );
+            BeginLineEdit();
         }
         
         if (input.data.buttons_d & Input::BUTTON_X) {
@@ -254,6 +301,236 @@ bool TextEditorScreen::Update(Input &input) {
     }
     
     return !mShouldClose;
+}
+
+void TextEditorScreen::ApplyTouch(Input &input) {
+    const int tx = input.data.touchX;
+    const int ty = input.data.touchY;
+
+    if (mShowSaveModal) {
+        if (!input.data.touchPressed) {
+            return;
+        }
+
+        for (int i = 0; i < 3; i++) {
+            if (SaveModalRowRect(i).Contains(tx, ty)) {
+                mSaveModalSelection = i;
+                input.data.buttons_d |= Input::BUTTON_A;
+                return;
+            }
+        }
+        input.data.buttons_d |= Input::BUTTON_B;
+        return;
+    }
+
+    if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+                     BottomBarCenterHint().c_str(), BottomBarRightHint(),
+                     mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    const int visibleRows = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 200) / LINE_HEIGHT;
+
+    if (input.data.touchPressed) {
+        mTouchTracking  = ty >= LINE_TOP;
+        mTouchScrolling = false;
+        mTouchStartY    = ty;
+        mTouchLastY     = ty;
+        mTouchAccum     = 0;
+        mTouchTapLine   = -1;
+
+        if (mTouchTracking) {
+            const int row = (ty - LINE_TOP) / LINE_HEIGHT;
+            const size_t index = mScrollOffset + static_cast<size_t>(row);
+            if (row < visibleRows && index < mLines.size()) {
+                mTouchTapLine = static_cast<int>(index);
+            }
+        }
+        return;
+    }
+
+    if (!mTouchTracking) {
+        return;
+    }
+
+    if (!input.data.touched) {
+        if (!mTouchScrolling && mTouchTapLine >= 0 &&
+            static_cast<size_t>(mTouchTapLine) < mLines.size()) {
+            mCursorLine = static_cast<size_t>(mTouchTapLine);
+            if (mMode == MODE_VIEW) {
+                mMode = MODE_EDIT;
+            } else {
+                BeginLineEdit();
+            }
+        }
+        mTouchTracking  = false;
+        mTouchScrolling = false;
+        mTouchTapLine   = -1;
+        return;
+    }
+
+    if (!mTouchScrolling) {
+        const int travel = ty - mTouchStartY;
+        if (travel > -DRAG_DISTANCE && travel < DRAG_DISTANCE) {
+            return;
+        }
+        mTouchScrolling = true;
+        mTouchLastY     = mTouchStartY;
+        mTouchAccum     = 0;
+    }
+
+    mTouchAccum += ty - mTouchLastY;
+    mTouchLastY = ty;
+    while (mTouchAccum <= -LINE_HEIGHT) {
+        mTouchAccum += LINE_HEIGHT;
+        ScrollCursorBy(1);
+    }
+    while (mTouchAccum >= LINE_HEIGHT) {
+        mTouchAccum -= LINE_HEIGHT;
+        ScrollCursorBy(-1);
+    }
+}
+
+const char* TextEditorScreen::BottomBarLeftHint() const {
+    if (mWaitingForKeyboard || mWaitingForSaveAsPath) {
+        return "";
+    }
+    return (mMode == MODE_VIEW) ? "Y: Edit Mode" : "A: Edit  X: Delete  Y: Insert";
+}
+
+const char* TextEditorScreen::BottomBarRightHint() const {
+    if (mWaitingForKeyboard || mWaitingForSaveAsPath) {
+        return "";
+    }
+    return (mMode == MODE_VIEW) ? "B: Close" : "B: View";
+}
+
+std::string TextEditorScreen::BottomBarCenterHint() const {
+    if (mWaitingForKeyboard || mWaitingForSaveAsPath) {
+        return "Keyboard active...";
+    }
+    if (mMode == MODE_VIEW) {
+        return "Line " + std::to_string(mCursorLine + 1) + "/" + std::to_string(mLines.size());
+    }
+    return "L: Save  R: Cancel";
+}
+
+void TextEditorScreen::ApplyPointer(Input &input) {
+    const int previousX = mPointerX;
+    const int previousY = mPointerY;
+
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+    mPointerLine  = -1;
+
+    if (!input.data.touched) {
+        mPointerHint  = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid) {
+        return;
+    }
+
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const int dx = mPointerX - previousX;
+    const int dy = mPointerY - previousY;
+    const bool aimed = (dx <= -2 || dx >= 2 || dy <= -2 || dy >= 2);
+
+    if (mShowSaveModal) {
+        if (!aimed) {
+            return;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (SaveModalRowRect(i).Contains(mPointerX, mPointerY)) {
+                mSaveModalSelection = i;
+                return;
+            }
+        }
+        return;
+    }
+
+    const std::string center = BottomBarCenterHint();
+    const std::vector<Screen::HintBox> hints =
+        BottomBarHints(BottomBarLeftHint(), center.c_str(), BottomBarRightHint());
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+
+    if (mPointerHint >= 0) {
+        return;
+    }
+
+    const int visibleRows = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 200) / LINE_HEIGHT;
+    for (int row = 0; row < visibleRows; row++) {
+        if (!LineRect(row).Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const size_t index = mScrollOffset + static_cast<size_t>(row);
+        if (index < mLines.size()) {
+            mPointerLine = static_cast<int>(index);
+            if (aimed) {
+                mCursorLine = index;
+            }
+        }
+        return;
+    }
+}
+
+TextEditorScreen::EditorRect TextEditorScreen::LineRect(int visibleRow) const {
+    EditorRect rect;
+    rect.x = 20;
+    rect.y = LINE_TOP + visibleRow * LINE_HEIGHT;
+    rect.w = static_cast<int>(Gfx::SCREEN_WIDTH) - 40;
+    rect.h = LINE_HEIGHT;
+    return rect;
+}
+
+TextEditorScreen::EditorRect TextEditorScreen::SaveModalRect() const {
+    EditorRect rect;
+    rect.x = (static_cast<int>(Gfx::SCREEN_WIDTH) - MODAL_WIDTH) / 2;
+    rect.y = (static_cast<int>(Gfx::SCREEN_HEIGHT) - MODAL_HEIGHT) / 2;
+    rect.w = MODAL_WIDTH;
+    rect.h = MODAL_HEIGHT;
+    return rect;
+}
+
+TextEditorScreen::EditorRect TextEditorScreen::SaveModalRowRect(int index) const {
+    const EditorRect modal = SaveModalRect();
+
+    EditorRect rect;
+    rect.x = modal.x + 50;
+    rect.y = modal.y + MODAL_OPTION_Y + index * MODAL_STEP - 5;
+    rect.w = modal.w - 100;
+    rect.h = MODAL_OPTION_H;
+    return rect;
+}
+
+void TextEditorScreen::ScrollCursorBy(int lines) {
+    if (mLines.empty() || lines == 0) {
+        return;
+    }
+
+    int line = static_cast<int>(mCursorLine) + lines;
+    if (line < 0) {
+        line = 0;
+    }
+    if (line >= static_cast<int>(mLines.size())) {
+        line = static_cast<int>(mLines.size()) - 1;
+    }
+    mCursorLine = static_cast<size_t>(line);
 }
 
 bool TextEditorScreen::SaveFileAs(const std::string& newPath) {
@@ -337,44 +614,37 @@ void TextEditorScreen::HandleVerticalNav(Input& input) {
 }
 
 void TextEditorScreen::DrawSaveModal() {
-    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, 
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT,
                         SDL_Color{0, 0, 0, 180});
-    
-    int modalWidth = 800;
-    int modalHeight = 400;
-    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
-    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
-    
-    Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
 
-    Gfx::Print(modalX + modalWidth / 2, modalY + 50, 36, Gfx::COLOR_TEXT,
+    const EditorRect modal = SaveModalRect();
+
+    Gfx::DrawPanel(modal.x, modal.y, modal.w, modal.h);
+
+    Gfx::Print(modal.x + modal.w / 2, modal.y + 50, 36, Gfx::COLOR_TEXT,
                "Save changes?", Gfx::ALIGN_CENTER);
-    
+
     const char* options[] = {
         "Save and close",
         "Save as and close",
         "Close without saving"
     };
-    
-    int optionY = modalY + 140;
-    int optionHeight = 60;
-    
+
     for (int i = 0; i < 3; i++) {
-        bool isSelected = (i == mSaveModalSelection);
-        
+        const EditorRect option = SaveModalRowRect(i);
+        const bool isSelected = (i == mSaveModalSelection);
+
         if (isSelected) {
-            Gfx::DrawRectFilled(modalX + 50, optionY - 5, modalWidth - 100, 
-                              optionHeight, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawRectFilled(option.x, option.y, option.w, option.h,
+                                Gfx::COLOR_HIGHLIGHTED);
         }
-        
-        Gfx::Print(modalX + modalWidth / 2, optionY + optionHeight / 2, 32,
+
+        Gfx::Print(option.x + option.w / 2, option.y + option.h / 2 + 5, 32,
                    isSelected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT,
                    options[i], Gfx::ALIGN_CENTER);
-        
-        optionY += optionHeight + 10;
     }
-    
-    Gfx::Print(modalX + modalWidth / 2, modalY + modalHeight - 40, 28,
+
+    Gfx::Print(modal.x + modal.w / 2, modal.y + modal.h - 40, 28,
                Gfx::COLOR_ALT_TEXT, "A: Select  B: Cancel",
                Gfx::ALIGN_CENTER);
 }

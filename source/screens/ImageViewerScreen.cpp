@@ -56,6 +56,17 @@ ImageViewerScreen::~ImageViewerScreen() {
     IMG_Quit();
 }
 
+static constexpr const char *IMG_HINT_LEFT   = "B: Back/Reset";
+static constexpr const char *IMG_HINT_CENTER = "Stick: Pan  DPad: Pan  Zoom: Right Stick";
+static constexpr const char *IMG_HINT_RIGHT  = "X: Reset  +: Toggle UI";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Back/Reset")                return Input::BUTTON_B;
+    if (label == "Reset")                     return Input::BUTTON_X;
+    if (label == "Toggle UI")                 return Input::BUTTON_PLUS;
+    return 0;
+}
+
 void ImageViewerScreen::Draw() {
     Gfx::Clear(Gfx::COLOR_BLACK);
 
@@ -63,16 +74,22 @@ void ImageViewerScreen::Draw() {
         size_t slash = mImagePath.find_last_of('/');
         std::string filename = (slash != std::string::npos) ? mImagePath.substr(slash + 1) : mImagePath;
         DrawTopBar(filename.c_str());
-        DrawBottomBar("B: Back/Reset", "Stick: Pan  Zoom: Right Stick", "X: Reset  +: Toggle UI");
+        DrawBottomBar(IMG_HINT_LEFT, IMG_HINT_CENTER, IMG_HINT_RIGHT, mPointerHint);
     }
     
     if (mLoadError) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
                    Gfx::COLOR_WHITE, "Failed to load image", Gfx::ALIGN_CENTER);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
     
     if (!mTexture) {
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
     
@@ -90,9 +107,16 @@ void ImageViewerScreen::Draw() {
     
     char zoomText[32];
     snprintf(zoomText, sizeof(zoomText), "%.0f%%", mZoom * 100.0f);
+
+    if (mPointerValid) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
+    }
 }
 
 bool ImageViewerScreen::Update(Input &input) {
+    ApplyTouch(input);
+    ApplyPointer(input);
+    ApplyHintPress(input, mPointerHintButton);
     if (input.data.buttons_d & Input::BUTTON_B) {
         if (mZoom > ZOOM_MIN + 0.01f) {
             mZoom = ZOOM_MIN;
@@ -170,6 +194,50 @@ bool ImageViewerScreen::Update(Input &input) {
     }
 
     return true;
+}
+
+void ImageViewerScreen::ApplyPointer(Input &input) {
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid || mBarsHidden) {
+        return;
+    }
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const std::vector<HintBox> hints = BottomBarHints(IMG_HINT_LEFT, IMG_HINT_CENTER, IMG_HINT_RIGHT);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+}
+
+void ImageViewerScreen::ApplyTouch(Input &input) {
+    if (!input.data.touchPressed || mLoadError || !mTexture) {
+        return;
+    }
+
+    if (!mBarsHidden && ApplyHintTap(input, HintButtonForLabel, IMG_HINT_LEFT, IMG_HINT_CENTER,
+                                     IMG_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    input.data.buttons_d |= Input::BUTTON_PLUS;
 }
 
 void ImageViewerScreen::CalculateDisplayRect(SDL_Rect& rect) {

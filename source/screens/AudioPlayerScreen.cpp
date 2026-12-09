@@ -57,11 +57,21 @@ bool AudioPlayerScreen::IsOggFile()  const { return ToLower(mAudioPath).ends_wit
 bool AudioPlayerScreen::IsFlacFile() const { return ToLower(mAudioPath).ends_with(".flac"); }
 bool AudioPlayerScreen::UseFFmpeg()  const { return IsOggFile() || IsFlacFile() || IsWavFile(); }
 
+static constexpr const char *AUDIO_HINT_LEFT   = "B: Back";
+static constexpr const char *AUDIO_HINT_CENTER = "A: Play/Pause";
+static constexpr const char *AUDIO_HINT_RIGHT  = "L/R: Seek";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Back")                      return Input::BUTTON_B;
+    if (label == "Play/Pause")                return Input::BUTTON_A;
+    return 0;
+}
+
 void AudioPlayerScreen::Draw() {
     Gfx::Clear(Gfx::COLOR_BLACK);
 
     DrawTopBar(mAudioPath.c_str());
-    DrawBottomBar("B: Back", "A: Play/Pause", "L/R: Seek");
+    DrawBottomBar(AUDIO_HINT_LEFT, AUDIO_HINT_CENTER, AUDIO_HINT_RIGHT, mPointerHint);
 
     if (!mInitialized && !mLoadError) {
         InitializeAudio();
@@ -76,6 +86,9 @@ void AudioPlayerScreen::Draw() {
         }
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 80, 20,
                    Gfx::COLOR_ALT_TEXT, mAudioPath.c_str(), Gfx::ALIGN_CENTER);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
 
@@ -83,9 +96,16 @@ void AudioPlayerScreen::Draw() {
                        Gfx::COLOR_WHITE, Gfx::ALIGN_CENTER);
 
     DrawPlaybackControls();
+
+    if (mPointerValid) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
+    }
 }
 
 bool AudioPlayerScreen::Update(Input& input) {
+    ApplyTouch(input);
+    ApplyPointer(input);
+    ApplyHintPress(input, mPointerHintButton);
     if (input.data.buttons_d & Input::BUTTON_B) {
         mShouldClose = true;
         return false;
@@ -184,6 +204,71 @@ bool AudioPlayerScreen::Update(Input& input) {
     }
 
     return true;
+}
+
+void AudioPlayerScreen::ApplyPointer(Input &input) {
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid || false) {
+        return;
+    }
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const std::vector<HintBox> hints = BottomBarHints(AUDIO_HINT_LEFT, AUDIO_HINT_CENTER, AUDIO_HINT_RIGHT);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+}
+
+void AudioPlayerScreen::ApplyTouch(Input &input) {
+    if (!input.data.touchPressed || !mInitialized || mLoadError) {
+        return;
+    }
+
+    if (ApplyHintTap(input, HintButtonForLabel, AUDIO_HINT_LEFT, AUDIO_HINT_CENTER,
+                     AUDIO_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    const int tx = input.data.touchX;
+    const int ty = input.data.touchY;
+
+    const int barWidth = Gfx::SCREEN_WIDTH - 200;
+    const int barX     = (Gfx::SCREEN_WIDTH - barWidth) / 2;
+    const int barY     = Gfx::SCREEN_HEIGHT - 150;
+    if (mDuration > 0.0 && tx >= barX && tx < barX + barWidth &&
+        ty >= barY - 20 && ty < barY + 30) {
+        double target = mDuration * static_cast<double>(tx - barX) / barWidth;
+        if (target < 0.0) target = 0.0;
+        if (target > mDuration) target = mDuration;
+        if (UseFFmpeg()) {
+            if (mAudioDecoder) {
+                mAudioDecoder->Seek(target);
+            }
+        } else if (mMusic && mIsPlaying) {
+            Mix_SetMusicPosition(target);
+        }
+        return;
+    }
+
+    input.data.buttons_d |= Input::BUTTON_A;
 }
 
 void AudioPlayerScreen::DrawPlaybackControls() {

@@ -30,7 +30,10 @@ static const ButtonGlyph kButtonGlyphs[] = {
     { "Zoom",  "\xee\x82\x82", "\xee\x82\x82" },
     { "Stick", "\xee\x82\x81", "\xee\x82\x81" },
     { "L/R",  "\xee\x82\x83\xee\x82\x84", "\xee\x82\x83\xee\x82\x84" },
-    { "ZL/ZR","\xee\x82\x85\xee\x82\x86", "\xee\x82\x85\xee\x82\x86" },
+    { "ZL/ZR","\xee\x82\x85\xee\x82\x86", "\xee\x81\x87\xee\x81\x88" },
+    { "DPad U/D","\xee\x81\xbd", "\xee\x81\xbd" },
+    { "DPad L/R","\xee\x81\xbe", "\xee\x81\xbe" },
+    { "DPad",  "\xee\x82\x8c\xee\x82\x8d", "\xee\x82\x8c\xee\x82\x8d" },
 };
 
 static const char* FindGlyph(const std::string& token) {
@@ -84,6 +87,9 @@ static std::vector<HintEntry> ParseHints(const char* hint) {
         while (!label.empty() && label.back() == ' ') label.pop_back();
 
         const char* g = FindGlyph(token);
+        if (!g) {
+            label = label.empty() ? token : token + ": " + label;
+        }
         entries.push_back({ g ? g : "", label });
 
         pos = labelEnd;
@@ -172,7 +178,69 @@ void Screen::DrawTopBar(const char *title) {
     }
 }
 
-void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint) {
+std::vector<Screen::HintBox> Screen::BottomBarHints(const char *leftHint, const char *centerHint,
+                                                    const char *rightHint) {
+    constexpr int MID_Y   = Gfx::SCREEN_HEIGHT - 40;
+    constexpr int ICON_SZ = 34;
+    constexpr int TXT_SZ  = 26;
+    constexpr int GAP     = 6;
+    constexpr int SPACING = 28;
+    constexpr int MARGIN  = 40;
+    constexpr int HIT_H   = 44;
+
+    std::vector<HintBox> boxes;
+
+    auto addGroup = [&boxes](const char *hint, int startX) {
+        if (!hint || hint[0] == '\0') return;
+        const std::vector<HintEntry> hints = ParseHints(hint);
+        int x = startX;
+        for (const HintEntry &entry : hints) {
+            int width = Gfx::GetTextWidth(TXT_SZ, entry.label);
+            if (!entry.glyph.empty()) width += Gfx::GetIconTextWidth(ICON_SZ, entry.glyph) + GAP;
+            boxes.push_back(HintBox{x, MID_Y - HIT_H / 2, width, HIT_H, entry.label});
+            x += width + SPACING;
+        }
+    };
+
+    addGroup(leftHint, MARGIN);
+
+    if (centerHint && centerHint[0] != '\0') {
+        const std::vector<HintEntry> hints = ParseHints(centerHint);
+        const int w = MeasureHints(hints, ICON_SZ, TXT_SZ, GAP, SPACING);
+        addGroup(centerHint, static_cast<int>(Gfx::SCREEN_WIDTH) / 2 - w / 2);
+    }
+
+    if (rightHint && rightHint[0] != '\0') {
+        const std::vector<HintEntry> hints = ParseHints(rightHint);
+        const int w = MeasureHints(hints, ICON_SZ, TXT_SZ, GAP, SPACING);
+        addGroup(rightHint, static_cast<int>(Gfx::SCREEN_WIDTH) - MARGIN - w);
+    }
+
+    return boxes;
+}
+
+bool Screen::ApplyHintTap(Input &input, Screen::HintButtonResolver resolve,
+                          const char *leftHint, const char *centerHint, const char *rightHint,
+                          int &highlightedHint, uint32_t &hintButton) {
+    if (!input.data.touchPressed || !resolve) return false;
+
+    const std::vector<HintBox> hints = BottomBarHints(leftHint, centerHint, rightHint);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(input.data.touchX, input.data.touchY)) continue;
+
+        const uint32_t button = resolve(hints[i].label);
+        if (button == 0) return false;
+
+        highlightedHint = static_cast<int>(i);
+        hintButton      = button;
+        input.data.buttons_d |= button;
+        return true;
+    }
+    return false;
+}
+
+void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
+                           int highlightedHint) {
     constexpr int BAR_Y    = Gfx::SCREEN_HEIGHT - BOTTOM_BAR_HEIGHT;
     constexpr int BAR_H    = BOTTOM_BAR_HEIGHT;
     constexpr int MID_Y    = Gfx::SCREEN_HEIGHT - 40;
@@ -185,6 +253,14 @@ void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const c
     Gfx::DrawRectFilled(0, BAR_Y, Gfx::SCREEN_WIDTH, BAR_H, Gfx::COLOR_BARS);
 
     Gfx::DrawRectFilled(0, BAR_Y, Gfx::SCREEN_WIDTH, 3, Gfx::COLOR_ACCENT);
+
+    if (highlightedHint >= 0) {
+        const std::vector<HintBox> boxes = BottomBarHints(leftHint, centerHint, rightHint);
+        if (highlightedHint < static_cast<int>(boxes.size())) {
+            const HintBox &box = boxes[static_cast<size_t>(highlightedHint)];
+            Gfx::DrawRectRounded(box.x - 10, box.y, box.w + 20, box.h, 8, Gfx::COLOR_HIGHLIGHTED);
+        }
+    }
 
     if (leftHint && leftHint[0] != '\0') {
         auto hints = ParseHints(leftHint);

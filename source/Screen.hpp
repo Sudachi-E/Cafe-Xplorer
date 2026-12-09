@@ -1,6 +1,8 @@
 #pragma once
 
 #include "input/Input.h"
+#include <string>
+#include <vector>
 
 class Screen {
 public:
@@ -16,9 +18,36 @@ public:
     static constexpr int TOP_BAR_HEIGHT    = 80;
     static constexpr int BOTTOM_BAR_HEIGHT = 80;
 
+    struct HintBox {
+        int         x;
+        int         y;
+        int         w;
+        int         h;
+        std::string label;
+
+        bool Contains(int px, int py) const {
+            return px >= x && px < x + w && py >= y && py < y + h;
+        }
+    };
+
 protected:
     static void DrawTopBar(const char *title);
-    static void DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint);
+    static void DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
+                              int highlightedHint = -1);
+    static std::vector<HintBox> BottomBarHints(const char *leftHint, const char *centerHint,
+                                               const char *rightHint);
+
+    static void ApplyHintPress(Input &input, uint32_t hintButton) {
+        if ((input.data.buttons_d & Input::BUTTON_A) != 0 && hintButton != 0) {
+            input.data.buttons_d =
+                (input.data.buttons_d & ~static_cast<uint32_t>(Input::BUTTON_A)) | hintButton;
+        }
+    }
+
+    typedef uint32_t (*HintButtonResolver)(const std::string &label);
+    static bool ApplyHintTap(Input &input, HintButtonResolver resolve,
+                             const char *leftHint, const char *centerHint, const char *rightHint,
+                             int &highlightedHint, uint32_t &hintButton);
 
     static void DrawCenteredHints(const char *hint, int centerX, int y,
                                   int iconSize, int textSize);

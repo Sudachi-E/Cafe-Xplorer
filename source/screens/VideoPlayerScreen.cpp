@@ -132,7 +132,20 @@ void VideoPlayerScreen::Draw() {
     DrawOverlayUI();
 }
 
+static constexpr const char *VIDEO_HINT_LEFT   = "B: Back";
+static constexpr const char *VIDEO_HINT_CENTER = "A: Play/Pause";
+static constexpr const char *VIDEO_HINT_RIGHT  = "L/R: Seek";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Back")                      return Input::BUTTON_B;
+    if (label == "Play/Pause")                return Input::BUTTON_A;
+    return 0;
+}
+
 bool VideoPlayerScreen::Update(Input &input) {
+    ApplyTouch(input);
+    ApplyPointer(input);
+    ApplyHintPress(input, mPointerHintButton);
     if (mShowRawVideoWarning) {
         if (input.data.buttons_d & Input::BUTTON_B) {
             mShouldClose = true;
@@ -240,6 +253,70 @@ bool VideoPlayerScreen::Update(Input &input) {
     return true;
 }
 
+void VideoPlayerScreen::ApplyPointer(Input &input) {
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid || !mShowUI) {
+        return;
+    }
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const std::vector<HintBox> hints = BottomBarHints(VIDEO_HINT_LEFT, VIDEO_HINT_CENTER, VIDEO_HINT_RIGHT);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+}
+
+void VideoPlayerScreen::ApplyTouch(Input &input) {
+    if (!input.data.touchPressed || mShowRawVideoWarning || mLoadError) {
+        return;
+    }
+
+    if (mShowUI && ApplyHintTap(input, HintButtonForLabel, VIDEO_HINT_LEFT, VIDEO_HINT_CENTER,
+                                VIDEO_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    const int tx = input.data.touchX;
+    const int ty = input.data.touchY;
+
+    const double duration = mDecoder.GetDuration();
+    if (mShowSeekbar && duration > 0.0) {
+        const int barX     = 40;
+        const int barWidth = Gfx::SCREEN_WIDTH - 80;
+        const int barY     = static_cast<int>(Gfx::SCREEN_HEIGHT) -
+                             (mShowUI ? Screen::BOTTOM_BAR_HEIGHT : 0) - 30;
+        if (tx >= barX && tx < barX + barWidth && ty >= barY - 24 && ty < barY + 32) {
+            double target = duration * static_cast<double>(tx - barX) / barWidth;
+            if (target < 0.0) target = 0.0;
+            if (target > duration) target = duration;
+            mDecoder.Seek(target);
+            mUIHideTime  = SDL_GetTicks() + 5000;
+            mShowSeekbar = true;
+            return;
+        }
+    }
+
+    input.data.buttons_d |= Input::BUTTON_A;
+}
+
 void VideoPlayerScreen::SeekRelative(double deltaSeconds) {
     double newTime = mDecoder.GetCurrentTime() + deltaSeconds;
     const double duration = mDecoder.GetDuration();
@@ -261,10 +338,14 @@ void VideoPlayerScreen::DrawOverlayUI() {
         DrawTopBar(filename.c_str());
     }
     if (mShowUI) {
-        DrawBottomBar("B: Back", "A: Play/Pause", "L/R: Seek");
+        DrawBottomBar(VIDEO_HINT_LEFT, VIDEO_HINT_CENTER, VIDEO_HINT_RIGHT, mPointerHint);
     }
     if (mShowSeekbar) {
         DrawPlaybackControls();
+    }
+
+    if (mPointerValid) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
     }
 }
 

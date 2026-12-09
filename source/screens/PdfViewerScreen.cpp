@@ -241,6 +241,17 @@ void PdfViewerScreen::UploadPendingTexture()
     mRendering = false;
 }
 
+static constexpr const char *PDF_HINT_LEFT   = "B: Back/Reset";
+static constexpr const char *PDF_HINT_CENTER = "DPad U/D: Zoom  DPad L/R: Page";
+static constexpr const char *PDF_HINT_RIGHT  = "Stick: Pan  ZL/ZR: Rotate  X: Reset  +: Toggle UI";
+
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Back/Reset")                return Input::BUTTON_B;
+    if (label == "Reset")                     return Input::BUTTON_X;
+    if (label == "Toggle UI")                 return Input::BUTTON_PLUS;
+    return 0;
+}
+
 void PdfViewerScreen::Draw()
 {
     // Upload any finished render before drawing
@@ -257,7 +268,7 @@ void PdfViewerScreen::Draw()
 
     if (!mBarsHidden) {
         DrawTopBar(title);
-        DrawBottomBar("B: Back/Reset  PageL/PageR: Page", "Stick: Pan  ZL/ZR: Rotate", "Zoom: Zoom  X: Reset  +: Toggle UI");
+        DrawBottomBar(PDF_HINT_LEFT, PDF_HINT_CENTER, PDF_HINT_RIGHT, mPointerHint);
     }
 
     if (mLoadError) {
@@ -266,12 +277,18 @@ void PdfViewerScreen::Draw()
         if (!mErrorMessage.empty())
             Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 20, 24,
                        Gfx::COLOR_ALT_TEXT, mErrorMessage.c_str(), Gfx::ALIGN_CENTER);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
 
     if (!mTexture) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
                    Gfx::COLOR_ALT_TEXT, "Rendering...", Gfx::ALIGN_CENTER);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
 
@@ -301,10 +318,53 @@ void PdfViewerScreen::Draw()
     }
     Gfx::Print(sTopBarClockLeft - 30, 40, 26,
                Gfx::COLOR_TEXT, info, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+
+    if (mPointerValid) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
+    }
+}
+
+void PdfViewerScreen::ApplyPointer(Input& input) {
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid || mBarsHidden) {
+        return;
+    }
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const std::vector<HintBox> hints = BottomBarHints(PDF_HINT_LEFT, PDF_HINT_CENTER, PDF_HINT_RIGHT);
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
 }
 
 bool PdfViewerScreen::Update(Input& input)
 {
+
+    if (!mBarsHidden) {
+        ApplyHintTap(input, HintButtonForLabel, PDF_HINT_LEFT, PDF_HINT_CENTER,
+                     PDF_HINT_RIGHT, mPointerHint, mPointerHintButton);
+    }
+    ApplyPointer(input);
+    ApplyHintPress(input, mPointerHintButton);
+
     bool pageChanged = false;
     bool zoomChanged = false;
 
@@ -325,7 +385,7 @@ bool PdfViewerScreen::Update(Input& input)
     }
     const float deadzone = 0.2f;
 
-    if (input.data.buttons_d & Input::BUTTON_R) {
+    if (input.data.buttons_d & (Input::BUTTON_R | Input::BUTTON_RIGHT)) {
         if (mCurrentPage < mPageCount - 1) {
             mCurrentPage++;
             mOffsetX = 0.f;
@@ -333,7 +393,7 @@ bool PdfViewerScreen::Update(Input& input)
             pageChanged = true;
         }
     }
-    if (input.data.buttons_d & Input::BUTTON_L) {
+    if (input.data.buttons_d & (Input::BUTTON_L | Input::BUTTON_LEFT)) {
         if (mCurrentPage > 0) {
             mCurrentPage--;
             mOffsetX = 0.f;
@@ -342,12 +402,13 @@ bool PdfViewerScreen::Update(Input& input)
         }
     }
 
-    if (input.data.buttons_d & Input::BUTTON_A) {
-        mZoom = std::min(mZoom + ZOOM_STEP, ZOOM_MAX);
-        zoomChanged = true;
-    }
-    if (input.data.buttons_d & Input::BUTTON_Y) {
-        mZoom = std::max(mZoom - ZOOM_STEP, ZOOM_MIN);
+    float zoomStep = 0.f;
+    if (input.data.buttons_d & Input::BUTTON_A)    zoomStep =  ZOOM_STEP;
+    if (input.data.buttons_d & Input::BUTTON_Y)    zoomStep = -ZOOM_STEP;
+    if (input.data.buttons_d & Input::BUTTON_UP)   zoomStep =  ZOOM_DPAD_STEP;
+    if (input.data.buttons_d & Input::BUTTON_DOWN) zoomStep = -ZOOM_DPAD_STEP;
+    if (zoomStep != 0.f) {
+        mZoom = std::max(ZOOM_MIN, std::min(ZOOM_MAX, mZoom + zoomStep));
         zoomChanged = true;
     }
 
@@ -373,11 +434,6 @@ bool PdfViewerScreen::Update(Input& input)
             mOffsetX -= input.data.leftStickX * PAN_SPEED * mZoom;
             mOffsetY += input.data.leftStickY * PAN_SPEED * mZoom;
         }
-        const int dpadPan = 20;
-        if (input.data.buttons_h & Input::BUTTON_LEFT)  mOffsetX += dpadPan;
-        if (input.data.buttons_h & Input::BUTTON_RIGHT) mOffsetX -= dpadPan;
-        if (input.data.buttons_h & Input::BUTTON_UP)    mOffsetY += dpadPan;
-        if (input.data.buttons_h & Input::BUTTON_DOWN)  mOffsetY -= dpadPan;
     } else {
         mOffsetX = 0.f;
         mOffsetY = 0.f;
@@ -411,9 +467,8 @@ bool PdfViewerScreen::Update(Input& input)
         mLastRequestedRotation = mRotation;
         RequestRender(mCurrentPage, mZoom, mRotation);
     } else if (zoomChanged) {
-        bool discreteZoom = (input.data.buttons_d & Input::BUTTON_A) ||
-                            (input.data.buttons_d & Input::BUTTON_Y) ||
-                            (input.data.buttons_d & Input::BUTTON_X);
+        const bool discreteZoom = zoomStep != 0.f ||
+                                  (input.data.buttons_d & Input::BUTTON_X) != 0;
 
         if (discreteZoom) {
             mZoomSettleFrames = 0;

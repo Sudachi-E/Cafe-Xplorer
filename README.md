@@ -43,7 +43,7 @@ A multi-purpose file manager for the Nintendo Wii U.
 - Page navigation (L/R)
 - Zoom in/out (right stick)
 - Pan when zoomed (left stick)
-- Rotate pages (ZL/ZR)
+- Rotate pages (ZL/ZR or 1/2)
 - Reset zoom
 
 ### Video Player

@@ -138,6 +138,29 @@ bool disk_probe (
     return valid;
 }
 
+bool disk_has_media (
+    BYTE pdrv
+)
+{
+    if (pdrv < 0 || pdrv >= FF_VOLUMES) return false;
+    FSAClientHandle client = getOrCreateClient();
+    if (client < 0) return false;
+    int32_t handle;
+    FSError res = FSAEx_RawOpenEx(client, fatDevPaths[pdrv], &handle);
+    if (res < 0) return false;
+    BYTE* sector = (BYTE*)aligned_alloc(0x40, 512);
+    if (!sector) {
+        FSAEx_RawCloseEx(client, handle);
+        return false;
+    }
+    memset(sector, 0, 512);
+    res = FSAEx_RawReadEx(client, sector, 512, 1, 0, handle);
+    FSAEx_RawCloseEx(client, handle);
+    bool valid = (res == FS_ERROR_OK && sector[0x1FE] == 0x55 && sector[0x1FF] == 0xAA);
+    free(sector);
+    return valid;
+}
+
 DSTATUS disk_initialize (
 	BYTE pdrv
 )

@@ -13,6 +13,8 @@ static constexpr int ITEM_NAME_FONT_SIZE = 28;
 static constexpr int ITEM_DATE_FONT_SIZE = 22;
 static constexpr int ITEM_SIZE_FONT_SIZE = 26;
 static constexpr int ITEM_HEIGHT = 60;
+static constexpr int ITEM_ROW_TOP = 75;
+static constexpr int ITEM_DRAG_DISTANCE = 20;
 
 static std::string BaseName(const std::string& path) {
     size_t lastSlash = path.find_last_of('/');
@@ -24,7 +26,9 @@ ArchiveViewerScreen::ArchiveViewerScreen(const std::string& archivePath)
       mSelectedIndex(0), mScrollOffset(0), mShouldClose(false),
       mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f),
       mExtracting(false), mExtractBytes(0), mExtractTotal(0),
-      mShowMessageModal(false) {
+      mShowMessageModal(false),
+      mTouchTracking(false), mTouchScrolling(false), mTouchStartY(0), mTouchLastY(0),
+      mTouchAccum(0), mTouchTapIndex(0) {
     if (!ArchiveExtractor::List(mArchivePath, mEntries, mError)) {
         mEntries.clear();
         return;
@@ -198,6 +202,13 @@ std::string ArchiveViewerScreen::FormatDate(uint32_t dosDateTime) {
     return FormatCalendarTime(stamp);
 }
 
+static uint32_t HintButtonForLabel(const std::string &label) {
+    if (label == "Open")                      return Input::BUTTON_A;
+    if (label == "Extract")                   return Input::BUTTON_Y;
+    if (label == "Close" || label == "Back")  return Input::BUTTON_B;
+    return 0;
+}
+
 void ArchiveViewerScreen::Draw() {
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
 
@@ -208,7 +219,11 @@ void ArchiveViewerScreen::Draw() {
                             1500, 120, Gfx::COLOR_ALT_BACKGROUND);
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
                    Gfx::COLOR_WHITE, Gfx::TruncateToWidth(mError, 28, 1420), Gfx::ALIGN_CENTER);
-        DrawBottomBar("", "", "B: Close");
+        DrawBottomBar(BottomBarLeftHint(), BottomBarCenterHint().c_str(),
+                      BottomBarRightHint(), mPointerHint);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
 
@@ -219,12 +234,16 @@ void ArchiveViewerScreen::Draw() {
                    Gfx::COLOR_ALT_TEXT,
                    mEntries.empty() ? "Empty archive" : "This folder is empty",
                    Gfx::ALIGN_CENTER);
-        DrawBottomBar("", "", "B: Close");
+        DrawBottomBar(BottomBarLeftHint(), BottomBarCenterHint().c_str(),
+                      BottomBarRightHint(), mPointerHint);
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
         return;
     }
 
-    int y = 80;
-    int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / ITEM_HEIGHT;
+    int y = ITEM_ROW_TOP + 5;
+    int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / ITEM_HEIGHT;
 
     if (mSelectedIndex < mScrollOffset) {
         mScrollOffset = mSelectedIndex;
@@ -271,15 +290,17 @@ void ArchiveViewerScreen::Draw() {
         y += ITEM_HEIGHT;
     }
 
-    std::string status = std::to_string(mSelectedIndex + 1) + " / "
-                       + std::to_string(mItems.size()) + " items";
-    DrawBottomBar("A: Open  Y: Extract", status.c_str(),
-                  mCurrentDir.empty() ? "B: Close" : "B: Back");
+    const std::string centerHint = BottomBarCenterHint();
+    DrawBottomBar(BottomBarLeftHint(), centerHint.c_str(), BottomBarRightHint(), mPointerHint);
 
     if (mExtracting) {
         DrawExtractProgress();
     } else if (mShowMessageModal) {
         DrawMessageModal();
+    }
+
+    if (mPointerValid) {
+        Gfx::DrawPointerCursor(mPointerX, mPointerY);
     }
 }
 
@@ -403,6 +424,10 @@ void ArchiveViewerScreen::ExtractSelected() {
 }
 
 bool ArchiveViewerScreen::Update(Input &input) {
+    ApplyTouch(input);
+    ApplyPointer(input);
+    ApplyHintPress(input, mPointerHintButton);
+
     if (mShowMessageModal) {
         if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
             mShowMessageModal = false;
@@ -475,4 +500,185 @@ bool ArchiveViewerScreen::Update(Input &input) {
     }
 
     return true;
+}
+
+void ArchiveViewerScreen::ScrollListBy(int rows) {
+    if (mItems.empty() || rows == 0) {
+        return;
+    }
+
+    const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / ITEM_HEIGHT;
+    const int maxOffset = (static_cast<int>(mItems.size()) > visibleItems)
+                        ? static_cast<int>(mItems.size()) - visibleItems : 0;
+    int offset = static_cast<int>(mScrollOffset) + rows;
+    if (offset < 0) offset = 0;
+    if (offset > maxOffset) offset = maxOffset;
+    mScrollOffset = static_cast<size_t>(offset);
+
+    if (mSelectedIndex < mScrollOffset) {
+        mSelectedIndex = mScrollOffset;
+    } else if (mSelectedIndex >= mScrollOffset + static_cast<size_t>(visibleItems)) {
+        mSelectedIndex = mScrollOffset + static_cast<size_t>(visibleItems) - 1;
+    }
+    if (mSelectedIndex >= mItems.size()) {
+        mSelectedIndex = mItems.size() - 1;
+    }
+}
+
+const char* ArchiveViewerScreen::BottomBarLeftHint() const {
+    if (!mError.empty() || mItems.empty()) {
+        return "";
+    }
+    return "A: Open  Y: Extract  DPad U/D: Browse";
+}
+
+const char* ArchiveViewerScreen::BottomBarRightHint() const {
+    if (!mError.empty() || mItems.empty() || mCurrentDir.empty()) {
+        return "B: Close";
+    }
+    return "B: Back";
+}
+
+std::string ArchiveViewerScreen::BottomBarCenterHint() const {
+    if (!mError.empty() || mItems.empty()) {
+        return "";
+    }
+    return std::to_string(mSelectedIndex + 1) + " / " +
+           std::to_string(mItems.size()) + " items";
+}
+
+void ArchiveViewerScreen::ApplyPointer(Input &input) {
+    const int previousX = mPointerX;
+    const int previousY = mPointerY;
+
+    mPointerValid = input.data.pointerValid;
+    mPointerX     = input.data.pointerX;
+    mPointerY     = input.data.pointerY;
+    if (!input.data.touched) {
+        mPointerHint       = -1;
+        mPointerHintButton = 0;
+    }
+
+    if (!mPointerValid || mExtracting || mShowMessageModal) {
+        return;
+    }
+    if (input.data.touched || input.data.touchPressed) {
+        return;
+    }
+
+    const std::string center = BottomBarCenterHint();
+    const std::vector<HintBox> hints =
+        BottomBarHints(BottomBarLeftHint(), center.c_str(), BottomBarRightHint());
+    for (size_t i = 0; i < hints.size(); i++) {
+        if (!hints[i].Contains(mPointerX, mPointerY)) {
+            continue;
+        }
+        const uint32_t button = HintButtonForLabel(hints[i].label);
+        if (button != 0) {
+            mPointerHint       = static_cast<int>(i);
+            mPointerHintButton = button;
+        }
+        break;
+    }
+
+    if (mPointerHint >= 0) {
+        return;
+    }
+
+    const int dx = mPointerX - previousX;
+    const int dy = mPointerY - previousY;
+    if (dx > -2 && dx < 2 && dy > -2 && dy < 2) {
+        return;
+    }
+
+    const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / ITEM_HEIGHT;
+    if (mPointerY < ITEM_ROW_TOP) {
+        return;
+    }
+    const int row = (mPointerY - ITEM_ROW_TOP) / ITEM_HEIGHT;
+    if (row >= visibleItems) {
+        return;
+    }
+    const size_t index = mScrollOffset + static_cast<size_t>(row);
+    if (index < mItems.size()) {
+        mSelectedIndex = index;
+    }
+}
+
+void ArchiveViewerScreen::ApplyTouch(Input &input) {
+    if (mExtracting) {
+        return;
+    }
+
+    if (mShowMessageModal) {
+        if (input.data.touchPressed) {
+            mShowMessageModal = false;
+        }
+        return;
+    }
+
+    if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+                     BottomBarCenterHint().c_str(), BottomBarRightHint(),
+                     mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / ITEM_HEIGHT;
+
+    if (input.data.touchPressed) {
+        const int ty = input.data.touchY;
+        mTouchTracking  = ty >= ITEM_ROW_TOP;
+        mTouchScrolling = false;
+        mTouchStartY    = ty;
+        mTouchLastY     = ty;
+        mTouchAccum     = 0;
+        mTouchTapIndex  = mItems.size();
+
+        if (mTouchTracking) {
+            const int row = (ty - ITEM_ROW_TOP) / ITEM_HEIGHT;
+            const size_t index = mScrollOffset + static_cast<size_t>(row);
+            if (row < visibleItems && index < mItems.size()) {
+                mTouchTapIndex = index;
+            }
+        }
+        return;
+    }
+
+    if (!mTouchTracking) {
+        return;
+    }
+
+    if (!input.data.touched) {
+        if (!mTouchScrolling && mTouchTapIndex < mItems.size()) {
+            mSelectedIndex = mTouchTapIndex;
+            input.data.buttons_d |= Input::BUTTON_A;
+        }
+        mTouchTracking  = false;
+        mTouchScrolling = false;
+        mTouchTapIndex  = 0;
+        return;
+    }
+
+    const int ty = input.data.touchY;
+
+    if (!mTouchScrolling) {
+        const int travel = ty - mTouchStartY;
+        if (travel > -ITEM_DRAG_DISTANCE && travel < ITEM_DRAG_DISTANCE) {
+            return;
+        }
+        mTouchScrolling = true;
+        mTouchLastY     = mTouchStartY;
+        mTouchAccum     = 0;
+    }
+
+    mTouchAccum += ty - mTouchLastY;
+    mTouchLastY = ty;
+    while (mTouchAccum <= -ITEM_HEIGHT) {
+        mTouchAccum += ITEM_HEIGHT;
+        ScrollListBy(1);
+    }
+    while (mTouchAccum >= ITEM_HEIGHT) {
+        mTouchAccum -= ITEM_HEIGHT;
+        ScrollListBy(-1);
+    }
 }

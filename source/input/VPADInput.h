@@ -1,5 +1,6 @@
 #pragma once
 #include "Input.h"
+#include "../Gfx.hpp"
 #include <vpad/input.h>
 
 class VPadInput : public Input {
@@ -10,6 +11,7 @@ public:
         VPADRead(VPAD_CHAN_0, &vpad, 1, &error);
 
         if (error != VPAD_READ_SUCCESS) {
+            mPrevTouched = false;
             return false;
         }
 
@@ -20,10 +22,32 @@ public:
         data.leftStickY = vpad.leftStick.y;
         data.rightStickX = vpad.rightStick.x;
         data.rightStickY = vpad.rightStick.y;
+
+        VPADTouchData tp{};
+        VPADGetTPCalibratedPoint(VPAD_CHAN_0, &tp, &vpad.tpFiltered1);
+
+        const uint32_t now     = SDL_GetTicks();
+        const bool     resumed = (mLastUpdateTick != 0) && (now - mLastUpdateTick > 100);
+        mLastUpdateTick = now;
+
+        data.touched       = tp.touched != 0;
+        data.touchPressed  = data.touched && !mPrevTouched && !resumed;
+        mPrevTouched       = data.touched;
+        if (data.touched) {
+            data.touchX = static_cast<int>(tp.x) * static_cast<int>(Gfx::SCREEN_WIDTH) / PANEL_W;
+            data.touchY = static_cast<int>(tp.y) * static_cast<int>(Gfx::SCREEN_HEIGHT) / PANEL_H;
+        }
+
         return true;
     }
 
 private:
+    static constexpr int PANEL_W = 1280;
+    static constexpr int PANEL_H = 720;
+
+    bool     mPrevTouched    = false;
+    uint32_t mLastUpdateTick = 0;
+
     static uint32_t MapVPADButtons(uint32_t v) {
         uint32_t m = 0;
         if (v & VPAD_BUTTON_A)     m |= Input::BUTTON_A;

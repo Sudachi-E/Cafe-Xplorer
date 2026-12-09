@@ -36,6 +36,12 @@ private:
     std::string ExtractDestination() const;
     void DrawExtractProgress();
     void DrawMessageModal();
+    void ApplyTouch(Input &input);
+    void ApplyPointer(Input &input);
+    void ScrollListBy(int rows);
+    const char* BottomBarLeftHint() const;
+    const char* BottomBarRightHint() const;
+    std::string BottomBarCenterHint() const;
 
     std::string mArchivePath;
     std::string mArchiveName;
@@ -58,4 +64,17 @@ private:
     bool mShowMessageModal;
     std::string mMessageTitle;
     std::string mMessageText;
+
+    bool mTouchTracking;
+    bool mTouchScrolling;
+    int  mTouchStartY;
+    int  mTouchLastY;
+    int  mTouchAccum;
+    size_t mTouchTapIndex;
+
+    bool mPointerValid = false;
+    int  mPointerX = 0;
+    int  mPointerY = 0;
+    int      mPointerHint = -1;
+    uint32_t mPointerHintButton = 0;
 };
