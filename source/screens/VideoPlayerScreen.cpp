@@ -134,7 +134,11 @@ void VideoPlayerScreen::Draw() {
 
 static constexpr const char *VIDEO_HINT_LEFT   = "B: Back";
 static constexpr const char *VIDEO_HINT_CENTER = "A: Play/Pause";
-static constexpr const char *VIDEO_HINT_RIGHT  = "L/R: Seek";
+
+static const char *VideoHintRight() {
+    return Screen::GetActiveControllerType() == Input::CONTROLLER_TYPE_WIIMOTE
+               ? "DPad L/R: Seek" : "L/R: Seek  DPad L/R: Seek";
+}
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Back")                      return Input::BUTTON_B;
@@ -204,18 +208,19 @@ bool VideoPlayerScreen::Update(Input &input) {
     }
 
     // Seeking jumps 10 s a press. Holding one keeps jumping and widens the step, so a
-    // far-away spot costs a short hold instead of multiple taps.
+    // far-away spot costs a short hold instead of multiple taps. The Wii Remote uses
+    // the d-pad left and right seek for seeking.
     const Uint32 now = SDL_GetTicks();
-    const int holdDir = (input.data.buttons_h & Input::BUTTON_L) ? -1
-                      : (input.data.buttons_h & Input::BUTTON_R) ?  1 : 0;
+    const int holdDir = (input.data.buttons_h & (Input::BUTTON_L | Input::BUTTON_LEFT)) ? -1
+                      : (input.data.buttons_h & (Input::BUTTON_R | Input::BUTTON_RIGHT)) ?  1 : 0;
 
-    if (input.data.buttons_d & Input::BUTTON_L) {
+    if (input.data.buttons_d & (Input::BUTTON_L | Input::BUTTON_LEFT)) {
         mUIHideTime = now + 5000;
         mSeekHoldDir = -1;
         mSeekStep = 10.0;
         mSeekNextRepeat = now + 400;
         SeekRelative(-mSeekStep);
-    } else if (input.data.buttons_d & Input::BUTTON_R) {
+    } else if (input.data.buttons_d & (Input::BUTTON_R | Input::BUTTON_RIGHT)) {
         mUIHideTime = now + 5000;
         mSeekHoldDir = 1;
         mSeekStep = 10.0;
@@ -270,7 +275,7 @@ void VideoPlayerScreen::ApplyPointer(Input &input) {
         return;
     }
 
-    const std::vector<HintBox> hints = BottomBarHints(VIDEO_HINT_LEFT, VIDEO_HINT_CENTER, VIDEO_HINT_RIGHT);
+    const std::vector<HintBox> hints = BottomBarHints(VIDEO_HINT_LEFT, VIDEO_HINT_CENTER, VideoHintRight());
     for (size_t i = 0; i < hints.size(); i++) {
         if (!hints[i].Contains(mPointerX, mPointerY)) {
             continue;
@@ -290,7 +295,7 @@ void VideoPlayerScreen::ApplyTouch(Input &input) {
     }
 
     if (mShowUI && ApplyHintTap(input, HintButtonForLabel, VIDEO_HINT_LEFT, VIDEO_HINT_CENTER,
-                                VIDEO_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+                                VideoHintRight(), mPointerHint, mPointerHintButton)) {
         return;
     }
 
@@ -338,7 +343,7 @@ void VideoPlayerScreen::DrawOverlayUI() {
         DrawTopBar(filename.c_str());
     }
     if (mShowUI) {
-        DrawBottomBar(VIDEO_HINT_LEFT, VIDEO_HINT_CENTER, VIDEO_HINT_RIGHT, mPointerHint);
+        DrawBottomBar(VIDEO_HINT_LEFT, VIDEO_HINT_CENTER, VideoHintRight(), mPointerHint);
     }
     if (mShowSeekbar) {
         DrawPlaybackControls();
