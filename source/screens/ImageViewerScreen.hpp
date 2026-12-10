@@ -43,6 +43,7 @@ private:
 
     void ApplyTouch(Input &input);
     void ApplyPointer(Input &input);
+    void ApplyPointerAnnotation(Input &input);
     void CalculateDisplayRect(SDL_Rect& rect);
     const char* HintLeft() const;
     const char* HintCenter() const;

@@ -32,6 +32,7 @@ private:
 
     void CalculateDisplayRect(SDL_Rect& rect);
     void ApplyPointer(Input& input);
+    void ApplyPointerAnnotation(Input& input);
     void ApplyAnnotationTouch(Input& input);
     void UploadPendingTexture();
 

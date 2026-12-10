@@ -61,12 +61,14 @@ ImageViewerScreen::~ImageViewerScreen() {
     IMG_Quit();
 }
 
-static constexpr const char *IMG_HINT_LEFT   = "B: Back/Reset";
-static constexpr const char *IMG_HINT_CENTER = "Stick: Pan  DPad: Pan  Zoom: Right Stick";
-static constexpr const char *IMG_HINT_RIGHT  = "X: Reset  Y: Annotate  +: Toggle UI";
+static constexpr const char *IMG_HINT_LEFT           = "B: Back/Reset";
+static constexpr const char *IMG_HINT_CENTER         = "Stick: Pan  Zoom: Right Stick";
+static constexpr const char *IMG_HINT_CENTER_WIIMOTE = "DPad: Pan  Zoom: Right Stick";
+static constexpr const char *IMG_HINT_RIGHT          = "X: Reset  Y: Annotate  +: Toggle UI";
 
 static constexpr const char *IMG_ANNOTATE_HINT_LEFT   = "B: Done";
 static constexpr const char *IMG_ANNOTATE_HINT_RIGHT  = "Y: Eraser  L/R: Size  +: Hide UI";
+static constexpr const char *IMG_ANNOTATE_HINT_RIGHT_WIIMOTE = "A: Draw  Y: Eraser  L/R: Size  +: Hide UI";
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Back/Reset")                return Input::BUTTON_B;
@@ -83,11 +85,15 @@ const char* ImageViewerScreen::HintLeft() const {
 }
 
 const char* ImageViewerScreen::HintCenter() const {
-    return mAnnotateMode ? "" : IMG_HINT_CENTER;
+    if (mAnnotateMode) return "";
+    return Screen::GetActiveControllerType() == Input::CONTROLLER_TYPE_WIIMOTE
+               ? IMG_HINT_CENTER_WIIMOTE : IMG_HINT_CENTER;
 }
 
 const char* ImageViewerScreen::HintRight() const {
-    return mAnnotateMode ? IMG_ANNOTATE_HINT_RIGHT : IMG_HINT_RIGHT;
+    if (!mAnnotateMode) return IMG_HINT_RIGHT;
+    return Screen::GetActiveControllerType() == Input::CONTROLLER_TYPE_WIIMOTE
+               ? IMG_ANNOTATE_HINT_RIGHT_WIIMOTE : IMG_ANNOTATE_HINT_RIGHT;
 }
 
 void ImageViewerScreen::Draw() {
@@ -133,7 +139,11 @@ void ImageViewerScreen::Draw() {
         mAnnotations.DrawToolbar();
     }
 
-    if (mPointerValid) {
+    if (mAnnotateMode) {
+        if (mPointerValid) {
+            mAnnotations.DrawPointerRing(mPointerX, mPointerY, dstRect);
+        }
+    } else if (mPointerValid) {
         Gfx::DrawPointerCursor(mPointerX, mPointerY);
     }
 }
@@ -141,13 +151,14 @@ void ImageViewerScreen::Draw() {
 bool ImageViewerScreen::Update(Input &input) {
     ApplyTouch(input);
     ApplyPointer(input);
+    ApplyPointerAnnotation(input);
     ApplyHintPress(input, mPointerHintButton);
 
     if (input.data.buttons_d & Input::BUTTON_PLUS) {
         mBarsHidden = !mBarsHidden;
     }
 
-    if (input.data.buttons_d & Input::BUTTON_Y) {
+    if (input.data.buttons_d & (Input::BUTTON_Y | Input::BUTTON_MINUS)) {
         if (mAnnotateMode) {
             mAnnotations.SetEraser(!mAnnotations.IsEraser());
         } else if (mTexture && !mLoadError) {
@@ -275,16 +286,75 @@ void ImageViewerScreen::ApplyPointer(Input &input) {
     }
 }
 
+void ImageViewerScreen::ApplyPointerAnnotation(Input &input) {
+    if (!mAnnotateMode || !mTexture || mLoadError) {
+        return;
+    }
+
+    if (input.data.touched) {
+        return;
+    }
+
+    const bool pressed = (input.data.buttons_d & Input::BUTTON_A) != 0;
+    const bool held    = (input.data.buttons_h & Input::BUTTON_A) != 0;
+
+    if (!input.data.pointerValid) {
+        if (mAnnotations.IsToolbarDragging() && !held) {
+            mAnnotations.EndToolbarDrag();
+        }
+        if (mAnnotations.IsDrawing() && !held) {
+            mAnnotations.EndStroke();
+        }
+        return;
+    }
+
+    SDL_Rect docRect;
+    CalculateDisplayRect(docRect);
+
+    if (mAnnotations.IsToolbarDragging()) {
+        if (held) {
+            mAnnotations.DragToolbar(input.data.pointerX, input.data.pointerY);
+        } else {
+            mAnnotations.EndToolbarDrag();
+        }
+        return;
+    }
+
+    if (pressed) {
+        if (!mBarsHidden &&
+            mAnnotations.HandleToolbarTap(input.data.pointerX, input.data.pointerY)) {
+            return;
+        }
+        if (mAnnotations.IsFill()) {
+            mAnnotations.FillAt(input.data.pointerX, input.data.pointerY, docRect);
+        } else {
+            mAnnotations.BeginStroke(input.data.pointerX, input.data.pointerY, docRect);
+        }
+        return;
+    }
+
+    if (mAnnotations.IsDrawing()) {
+        if (held) {
+            mAnnotations.ExtendStroke(input.data.pointerX, input.data.pointerY, docRect);
+        } else {
+            mAnnotations.EndStroke();
+        }
+    }
+}
+
 void ImageViewerScreen::ApplyTouch(Input &input) {
     if (mAnnotateMode && mTexture && !mLoadError) {
         SDL_Rect docRect;
         CalculateDisplayRect(docRect);
 
-        if (!input.data.touched) {
+        if (!input.data.touched && !input.data.pointerValid) {
             mAnnotations.EndToolbarDrag();
             if (mAnnotations.IsDrawing()) {
                 mAnnotations.EndStroke();
             }
+            return;
+        }
+        if (!input.data.touched) {
             return;
         }
 

@@ -837,6 +837,22 @@ void AnnotationLayer::DrawOverlay(const SDL_Rect& docRect) {
     }
 }
 
+void AnnotationLayer::DrawPointerRing(int screenX, int screenY,
+                                     const SDL_Rect& docRect) const {
+    SDL_Renderer* renderer = Gfx::GetRenderer();
+
+    int radius = 14;
+    if (!mFill && docRect.w > 0) {
+        const float width = BRUSH_WIDTHS[mBrushSize] * (mEraser ? ERASER_SCALE : 1.0f);
+        radius = std::max(3, static_cast<int>(std::lround(width * docRect.w * 0.5f)));
+    }
+
+    DrawCircleOutline(renderer, screenX, screenY, radius,
+                      mEraser ? Gfx::COLOR_WHITE : mColor);
+    // A centre dot keeps the thinnest brush visible.
+    FillCircleRenderer(renderer, screenX, screenY, 1);
+}
+
 bool AnnotationLayer::SaveCopy(std::string& savedDisplayPath) {
     if (mStrokes.empty() || mSourcePath.empty()) return false;
 

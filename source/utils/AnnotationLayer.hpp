@@ -39,6 +39,7 @@ public:
     void EndToolbarDrag() { mPickMode = 0; }
     void DrawToolbar();
     void DrawOverlay(const SDL_Rect& docRect);
+    void DrawPointerRing(int screenX, int screenY, const SDL_Rect& docRect) const;
 
     bool SaveCopy(std::string& savedDisplayPath);
     bool SavedCopy() const { return mSavedCopy; }

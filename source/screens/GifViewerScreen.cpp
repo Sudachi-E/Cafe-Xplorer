@@ -89,7 +89,13 @@ GifViewerScreen::~GifViewerScreen() {
 
 static constexpr const char *GIF_HINT_LEFT   = "B: Back/Reset";
 static constexpr const char *GIF_HINT_CENTER = "A: Play/Pause  X: Reset  +: Toggle UI";
-static constexpr const char *GIF_HINT_RIGHT  = "Stick: Pan  DPad: Pan  Zoom: Zoom";
+static constexpr const char *GIF_HINT_RIGHT         = "Stick: Pan  Zoom: Zoom";
+static constexpr const char *GIF_HINT_RIGHT_WIIMOTE = "DPad: Pan  Zoom: Zoom";
+
+static const char *GifHintRight() {
+    return Screen::GetActiveControllerType() == Input::CONTROLLER_TYPE_WIIMOTE
+               ? GIF_HINT_RIGHT_WIIMOTE : GIF_HINT_RIGHT;
+}
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Back/Reset")                return Input::BUTTON_B;
@@ -106,7 +112,7 @@ void GifViewerScreen::Draw() {
         size_t slash = mGifPath.find_last_of('/');
         std::string filename = (slash != std::string::npos) ? mGifPath.substr(slash + 1) : mGifPath;
         DrawTopBar(filename.c_str());
-        DrawBottomBar(GIF_HINT_LEFT, GIF_HINT_CENTER, GIF_HINT_RIGHT, mPointerHint);
+        DrawBottomBar(GIF_HINT_LEFT, GIF_HINT_CENTER, GifHintRight(), mPointerHint);
     }
 
     if (mLoadError) {
@@ -276,7 +282,7 @@ void GifViewerScreen::ApplyPointer(Input& input) {
         return;
     }
 
-    const std::vector<HintBox> hints = BottomBarHints(GIF_HINT_LEFT, GIF_HINT_CENTER, GIF_HINT_RIGHT);
+    const std::vector<HintBox> hints = BottomBarHints(GIF_HINT_LEFT, GIF_HINT_CENTER, GifHintRight());
     for (size_t i = 0; i < hints.size(); i++) {
         if (!hints[i].Contains(mPointerX, mPointerY)) {
             continue;
@@ -296,7 +302,7 @@ void GifViewerScreen::ApplyTouch(Input& input) {
     }
 
     if (!mBarsHidden && ApplyHintTap(input, HintButtonForLabel, GIF_HINT_LEFT, GIF_HINT_CENTER,
-                                     GIF_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+                                     GifHintRight(), mPointerHint, mPointerHintButton)) {
         return;
     }
 

@@ -281,6 +281,7 @@ static constexpr const char *PDF_HINT_RIGHT  = "Stick: Pan  ZL/ZR: Rotate  Y: An
 
 static constexpr const char *PDF_ANNOTATE_HINT_LEFT  = "B: Done";
 static constexpr const char *PDF_ANNOTATE_HINT_RIGHT = "Y: Eraser  L/R: Size  +: Hide UI";
+static constexpr const char *PDF_ANNOTATE_HINT_RIGHT_WIIMOTE = "A: Draw  Y: Eraser  L/R: Size  +: Hide UI";
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Back/Reset" || label == "Done") return Input::BUTTON_B;
@@ -300,7 +301,9 @@ const char* PdfViewerScreen::HintCenter() const {
 }
 
 const char* PdfViewerScreen::HintRight() const {
-    return mAnnotateMode ? PDF_ANNOTATE_HINT_RIGHT : PDF_HINT_RIGHT;
+    if (!mAnnotateMode) return PDF_HINT_RIGHT;
+    return Screen::GetActiveControllerType() == Input::CONTROLLER_TYPE_WIIMOTE
+               ? PDF_ANNOTATE_HINT_RIGHT_WIIMOTE : PDF_ANNOTATE_HINT_RIGHT;
 }
 
 void PdfViewerScreen::Draw()
@@ -376,7 +379,11 @@ void PdfViewerScreen::Draw()
     Gfx::Print(sTopBarClockLeft - 30, 40, 26,
                Gfx::COLOR_TEXT, info, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
 
-    if (mPointerValid) {
+    if (mAnnotateMode) {
+        if (mPointerValid) {
+            mAnnotations.DrawPointerRing(mPointerX, mPointerY, dst);
+        }
+    } else if (mPointerValid) {
         Gfx::DrawPointerCursor(mPointerX, mPointerY);
     }
 }
@@ -421,6 +428,7 @@ bool PdfViewerScreen::Update(Input& input)
                      HintRight(), mPointerHint, mPointerHintButton);
     }
     ApplyPointer(input);
+    ApplyPointerAnnotation(input);
     ApplyHintPress(input, mPointerHintButton);
 
     auto pageTurnTap = [&](int tx, int ty) -> bool {
@@ -489,7 +497,7 @@ bool PdfViewerScreen::Update(Input& input)
         }
     }
 
-    if (input.data.buttons_d & Input::BUTTON_Y) {
+    if (input.data.buttons_d & (Input::BUTTON_Y | Input::BUTTON_MINUS)) {
         if (mAnnotateMode) {
             mAnnotations.SetEraser(!mAnnotations.IsEraser());
         } else if (mTexture && !mLoadError) {
@@ -539,7 +547,8 @@ bool PdfViewerScreen::Update(Input& input)
     }
 
     float zoomStep = 0.f;
-    if ((input.data.buttons_d & Input::BUTTON_A) && !pageTapConsumed) {
+
+    if ((input.data.buttons_d & Input::BUTTON_A) && !pageTapConsumed && !mAnnotateMode) {
         zoomStep = ZOOM_STEP;
     }
     if (input.data.buttons_d & Input::BUTTON_UP)   zoomStep =  ZOOM_DPAD_STEP;
@@ -657,6 +666,59 @@ void PdfViewerScreen::CalculateDisplayRect(SDL_Rect& rect)
     rect.y = centreY + (int)mOffsetY;
 }
 
+void PdfViewerScreen::ApplyPointerAnnotation(Input& input)
+{
+    if (!mAnnotateMode || !mTexture || mTexPage != mCurrentPage) return;
+
+    if (input.data.touched) return;
+
+    const bool pressed = (input.data.buttons_d & Input::BUTTON_A) != 0;
+    const bool held    = (input.data.buttons_h & Input::BUTTON_A) != 0;
+
+    if (!input.data.pointerValid) {
+        if (mAnnotations.IsToolbarDragging() && !held) {
+            mAnnotations.EndToolbarDrag();
+        }
+        if (mAnnotations.IsDrawing() && !held) {
+            mAnnotations.EndStroke();
+        }
+        return;
+    }
+
+    SDL_Rect docRect;
+    CalculateDisplayRect(docRect);
+
+    if (mAnnotations.IsToolbarDragging()) {
+        if (held) {
+            mAnnotations.DragToolbar(input.data.pointerX, input.data.pointerY);
+        } else {
+            mAnnotations.EndToolbarDrag();
+        }
+        return;
+    }
+
+    if (pressed) {
+        if (!mBarsHidden &&
+            mAnnotations.HandleToolbarTap(input.data.pointerX, input.data.pointerY)) {
+            return;
+        }
+        if (mAnnotations.IsFill()) {
+            mAnnotations.FillAt(input.data.pointerX, input.data.pointerY, docRect);
+        } else {
+            mAnnotations.BeginStroke(input.data.pointerX, input.data.pointerY, docRect);
+        }
+        return;
+    }
+
+    if (mAnnotations.IsDrawing()) {
+        if (held) {
+            mAnnotations.ExtendStroke(input.data.pointerX, input.data.pointerY, docRect);
+        } else {
+            mAnnotations.EndStroke();
+        }
+    }
+}
+
 void PdfViewerScreen::ApplyAnnotationTouch(Input& input)
 {
     if (!mAnnotateMode || !mTexture || mTexPage != mCurrentPage) return;
@@ -664,11 +726,14 @@ void PdfViewerScreen::ApplyAnnotationTouch(Input& input)
     SDL_Rect docRect;
     CalculateDisplayRect(docRect);
 
-    if (!input.data.touched) {
+    if (!input.data.touched && !input.data.pointerValid) {
         mAnnotations.EndToolbarDrag();
         if (mAnnotations.IsDrawing()) {
             mAnnotations.EndStroke();
         }
+        return;
+    }
+    if (!input.data.touched) {
         return;
     }
 
