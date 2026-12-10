@@ -37,6 +37,12 @@ static bool IsPdfFile(const std::string& filename) {
     return lower.ends_with(".pdf");
 }
 
+static bool IsEpubFile(const std::string& filename) {
+    std::string lower = filename;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    return lower.ends_with(".epub");
+}
+
 static std::string BaseName(const std::string& path) {
     size_t lastSlash = path.find_last_of('/');
     return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
@@ -814,7 +820,11 @@ bool FileManagerScreen::Update(Input &input) {
     
     if (mImageViewer) {
         if (!mImageViewer->Update(input) || mImageViewer->ShouldClose()) {
+            const bool savedCopy = mImageViewer->SavedCopy();
             mImageViewer.reset();
+            if (savedCopy) {
+                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            }
         }
         return true;
     }
@@ -828,7 +838,11 @@ bool FileManagerScreen::Update(Input &input) {
     
     if (mPdfViewer) {
         if (!mPdfViewer->Update(input) || mPdfViewer->ShouldClose()) {
+            const bool savedCopy = mPdfViewer->SavedCopy();
             mPdfViewer.reset();
+            if (savedCopy) {
+                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            }
         }
         return true;
     }
@@ -1155,20 +1169,17 @@ bool FileManagerScreen::Update(Input &input) {
                     else if (IsGifFile(entry.name)) {
                         mGifViewer = std::make_unique<GifViewerScreen>(entry.path);
                     }
-                    else if (IsPdfFile(entry.name)) {
+                    else if (IsPdfFile(entry.name) || IsEpubFile(entry.name)) {
                         mPdfViewer = std::make_unique<PdfViewerScreen>(entry.path);
                     }
                     else if (IsVideoFile(entry.name)) {
-                        WHBLogPrintf("===========================================");
                         WHBLogPrintf("VIDEO FILE SELECTED");
-                        WHBLogPrintf("===========================================");
                         WHBLogPrintf("File name: %s", entry.name.c_str());
                         WHBLogPrintf("Full path: %s", entry.path.c_str());
                         WHBLogPrintf("File size: %u bytes", (unsigned int)entry.size);
                         WHBLogPrintf("Creating VideoPlayerScreen...");
                         mVideoPlayer = std::make_unique<VideoPlayerScreen>(entry.path);
                         WHBLogPrintf("VideoPlayerScreen created");
-                        WHBLogPrintf("===========================================");
                     }
                     else if (IsAudioFile(entry.name)) {
                         mAudioPlayer = std::make_unique<AudioPlayerScreen>(entry.path);

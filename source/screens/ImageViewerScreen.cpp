@@ -7,17 +7,18 @@
 
 ImageViewerScreen::ImageViewerScreen(const std::string& imagePath)
     : mImagePath(imagePath), mTexture(nullptr), mImageWidth(0), mImageHeight(0),
-      mZoom(1.0f), mOffsetX(0), mOffsetY(0), mShouldClose(false), mLoadError(false), mBarsHidden(false) {
-    
+      mZoom(1.0f), mOffsetX(0), mOffsetY(0), mShouldClose(false), mLoadError(false),
+      mBarsHidden(false) {
+
     WHBLogPrintf("Loading image: %s", imagePath.c_str());
-    
+
     int imgFlags = IMG_INIT_PNG | IMG_INIT_JPG;
     if (!(IMG_Init(imgFlags) & imgFlags)) {
         WHBLogPrintf("SDL_image init failed: %s", IMG_GetError());
         mLoadError = true;
         return;
     }
-    
+
     std::string realPath = PathConverter::ToRealPath(imagePath);
     SDL_Surface* surface = IMG_Load(realPath.c_str());
     if (!surface) {
@@ -25,19 +26,19 @@ ImageViewerScreen::ImageViewerScreen(const std::string& imagePath)
         mLoadError = true;
         return;
     }
-    
+
     mImageWidth = surface->w;
     mImageHeight = surface->h;
-    
+
     mTexture = SDL_CreateTextureFromSurface(Gfx::GetRenderer(), surface);
     SDL_FreeSurface(surface);
-    
+
     if (!mTexture) {
         WHBLogPrintf("Failed to create texture: %s", SDL_GetError());
         mLoadError = true;
         return;
     }
-    
+
     WHBLogPrintf("Image loaded successfully: %dx%d", mImageWidth, mImageHeight);
 
     int topBar = TOP_BAR_HEIGHT;
@@ -47,24 +48,46 @@ ImageViewerScreen::ImageViewerScreen(const std::string& imagePath)
     float scaleX = (float)viewportW / mImageWidth;
     float scaleY = (float)viewportH / mImageHeight;
     mFitScale = (scaleX < scaleY) ? scaleX : scaleY;
+
+    mAnnotations.SetDocumentSize(mImageWidth, mImageHeight);
+    mAnnotations.SetSourceDisplayPath(imagePath);
 }
 
 ImageViewerScreen::~ImageViewerScreen() {
     if (mTexture) {
         SDL_DestroyTexture(mTexture);
     }
+    Screen::SetTouchCursorVisible(true);
     IMG_Quit();
 }
 
 static constexpr const char *IMG_HINT_LEFT   = "B: Back/Reset";
 static constexpr const char *IMG_HINT_CENTER = "Stick: Pan  DPad: Pan  Zoom: Right Stick";
-static constexpr const char *IMG_HINT_RIGHT  = "X: Reset  +: Toggle UI";
+static constexpr const char *IMG_HINT_RIGHT  = "X: Reset  Y: Annotate  +: Toggle UI";
+
+static constexpr const char *IMG_ANNOTATE_HINT_LEFT   = "B: Done";
+static constexpr const char *IMG_ANNOTATE_HINT_RIGHT  = "Y: Eraser  L/R: Size  +: Hide UI";
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Back/Reset")                return Input::BUTTON_B;
+    if (label == "Done")                      return Input::BUTTON_B;
     if (label == "Reset")                     return Input::BUTTON_X;
-    if (label == "Toggle UI")                 return Input::BUTTON_PLUS;
+    if (label == "Toggle UI" || label == "Hide UI") return Input::BUTTON_PLUS;
+    if (label == "Annotate" || label == "Eraser")   return Input::BUTTON_Y;
+    if (label == "Size")                      return Input::BUTTON_R;
     return 0;
+}
+
+const char* ImageViewerScreen::HintLeft() const {
+    return mAnnotateMode ? IMG_ANNOTATE_HINT_LEFT : IMG_HINT_LEFT;
+}
+
+const char* ImageViewerScreen::HintCenter() const {
+    return mAnnotateMode ? "" : IMG_HINT_CENTER;
+}
+
+const char* ImageViewerScreen::HintRight() const {
+    return mAnnotateMode ? IMG_ANNOTATE_HINT_RIGHT : IMG_HINT_RIGHT;
 }
 
 void ImageViewerScreen::Draw() {
@@ -74,9 +97,9 @@ void ImageViewerScreen::Draw() {
         size_t slash = mImagePath.find_last_of('/');
         std::string filename = (slash != std::string::npos) ? mImagePath.substr(slash + 1) : mImagePath;
         DrawTopBar(filename.c_str());
-        DrawBottomBar(IMG_HINT_LEFT, IMG_HINT_CENTER, IMG_HINT_RIGHT, mPointerHint);
+        DrawBottomBar(HintLeft(), HintCenter(), HintRight(), mPointerHint);
     }
-    
+
     if (mLoadError) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
                    Gfx::COLOR_WHITE, "Failed to load image", Gfx::ALIGN_CENTER);
@@ -85,14 +108,14 @@ void ImageViewerScreen::Draw() {
         }
         return;
     }
-    
+
     if (!mTexture) {
         if (mPointerValid) {
             Gfx::DrawPointerCursor(mPointerX, mPointerY);
         }
         return;
     }
-    
+
     SDL_Rect dstRect;
     CalculateDisplayRect(dstRect);
 
@@ -102,11 +125,13 @@ void ImageViewerScreen::Draw() {
     SDL_RenderSetClipRect(Gfx::GetRenderer(), &clip);
 
     SDL_RenderCopy(Gfx::GetRenderer(), mTexture, nullptr, &dstRect);
+    mAnnotations.DrawOverlay(dstRect);
 
     SDL_RenderSetClipRect(Gfx::GetRenderer(), nullptr);
-    
-    char zoomText[32];
-    snprintf(zoomText, sizeof(zoomText), "%.0f%%", mZoom * 100.0f);
+
+    if (mAnnotateMode && !mBarsHidden) {
+        mAnnotations.DrawToolbar();
+    }
 
     if (mPointerValid) {
         Gfx::DrawPointerCursor(mPointerX, mPointerY);
@@ -117,8 +142,26 @@ bool ImageViewerScreen::Update(Input &input) {
     ApplyTouch(input);
     ApplyPointer(input);
     ApplyHintPress(input, mPointerHintButton);
+
+    if (input.data.buttons_d & Input::BUTTON_PLUS) {
+        mBarsHidden = !mBarsHidden;
+    }
+
+    if (input.data.buttons_d & Input::BUTTON_Y) {
+        if (mAnnotateMode) {
+            mAnnotations.SetEraser(!mAnnotations.IsEraser());
+        } else if (mTexture && !mLoadError) {
+            mAnnotateMode = true;
+            Screen::SetTouchCursorVisible(false);
+        }
+    }
+
     if (input.data.buttons_d & Input::BUTTON_B) {
-        if (mZoom > ZOOM_MIN + 0.01f) {
+        if (mAnnotateMode) {
+            mAnnotations.EndStroke();
+            mAnnotateMode = false;
+            Screen::SetTouchCursorVisible(true);
+        } else if (mZoom > ZOOM_MIN + 0.01f) {
             mZoom = ZOOM_MIN;
             mOffsetX = 0.f;
             mOffsetY = 0.f;
@@ -128,19 +171,24 @@ bool ImageViewerScreen::Update(Input &input) {
         }
     }
 
-    if (input.data.buttons_d & Input::BUTTON_PLUS) {
-        mBarsHidden = !mBarsHidden;
-    }
+    // Button zoom (brush size while annotating)
+    if (mAnnotateMode) {
+        if (input.data.buttons_d & Input::BUTTON_L) {
+            mAnnotations.CycleBrushSize(-1);
+        }
+        if (input.data.buttons_d & Input::BUTTON_R) {
+            mAnnotations.CycleBrushSize(1);
+        }
+    } else {
+        if (input.data.buttons_d & Input::BUTTON_R) {
+            mZoom += ZOOM_STEP;
+            if (mZoom > ZOOM_MAX) mZoom = ZOOM_MAX;
+        }
 
-    // Button zoom
-    if (input.data.buttons_d & Input::BUTTON_R) {
-        mZoom += ZOOM_STEP;
-        if (mZoom > ZOOM_MAX) mZoom = ZOOM_MAX;
-    }
-
-    if (input.data.buttons_d & Input::BUTTON_L) {
-        mZoom -= ZOOM_STEP;
-        if (mZoom < ZOOM_MIN) mZoom = ZOOM_MIN;
+        if (input.data.buttons_d & Input::BUTTON_L) {
+            mZoom -= ZOOM_STEP;
+            if (mZoom < ZOOM_MIN) mZoom = ZOOM_MIN;
+        }
     }
 
     // Right stick zoom (vertical axis)
@@ -213,7 +261,7 @@ void ImageViewerScreen::ApplyPointer(Input &input) {
         return;
     }
 
-    const std::vector<HintBox> hints = BottomBarHints(IMG_HINT_LEFT, IMG_HINT_CENTER, IMG_HINT_RIGHT);
+    const std::vector<HintBox> hints = BottomBarHints(HintLeft(), HintCenter(), HintRight());
     for (size_t i = 0; i < hints.size(); i++) {
         if (!hints[i].Contains(mPointerX, mPointerY)) {
             continue;
@@ -228,12 +276,55 @@ void ImageViewerScreen::ApplyPointer(Input &input) {
 }
 
 void ImageViewerScreen::ApplyTouch(Input &input) {
+    if (mAnnotateMode && mTexture && !mLoadError) {
+        SDL_Rect docRect;
+        CalculateDisplayRect(docRect);
+
+        if (!input.data.touched) {
+            mAnnotations.EndToolbarDrag();
+            if (mAnnotations.IsDrawing()) {
+                mAnnotations.EndStroke();
+            }
+            return;
+        }
+
+        if (mAnnotations.IsToolbarDragging()) {
+            mAnnotations.DragToolbar(input.data.touchX, input.data.touchY);
+            return;
+        }
+
+        if (input.data.touchPressed && !mBarsHidden &&
+            ApplyHintTap(input, HintButtonForLabel, HintLeft(), HintCenter(), HintRight(),
+                         mPointerHint, mPointerHintButton)) {
+            return;
+        }
+
+        if (input.data.touchPressed && !mBarsHidden &&
+            mAnnotations.HandleToolbarTap(input.data.touchX, input.data.touchY)) {
+            return;
+        }
+
+        if (mAnnotations.IsDrawing()) {
+            mAnnotations.ExtendStroke(input.data.touchX, input.data.touchY, docRect);
+            return;
+        }
+
+        if (input.data.touchPressed) {
+            if (mAnnotations.IsFill()) {
+                mAnnotations.FillAt(input.data.touchX, input.data.touchY, docRect);
+            } else {
+                mAnnotations.BeginStroke(input.data.touchX, input.data.touchY, docRect);
+            }
+        }
+        return;
+    }
+
     if (!input.data.touchPressed || mLoadError || !mTexture) {
         return;
     }
 
-    if (!mBarsHidden && ApplyHintTap(input, HintButtonForLabel, IMG_HINT_LEFT, IMG_HINT_CENTER,
-                                     IMG_HINT_RIGHT, mPointerHint, mPointerHintButton)) {
+    if (!mBarsHidden && ApplyHintTap(input, HintButtonForLabel, HintLeft(), HintCenter(),
+                                     HintRight(), mPointerHint, mPointerHintButton)) {
         return;
     }
 

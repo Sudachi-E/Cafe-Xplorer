@@ -7,6 +7,7 @@
 
 Input::eControllerType Screen::sActiveControllerType = Input::CONTROLLER_TYPE_GAMEPAD;
 int Screen::sTopBarClockLeft = 0;
+bool Screen::sTouchCursorVisible = true;
 
 struct ButtonGlyph {
     const char* token;

@@ -156,7 +156,7 @@ int main(int argc, char const *argv[]) {
         UpdateChecker::DrawBanner();
         Keyboard::Draw();
 
-        if (!Keyboard::IsActive() && baseInput.data.touched) {
+        if (!Keyboard::IsActive() && baseInput.data.touched && Screen::TouchCursorVisible()) {
             Gfx::DrawPointerCursor(baseInput.data.touchX, baseInput.data.touchY, 0.0f);
         }
 

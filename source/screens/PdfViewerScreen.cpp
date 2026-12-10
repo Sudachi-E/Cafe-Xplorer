@@ -3,12 +3,16 @@
 #include "../filemanager/PathConverter.hpp"
 #include <whb/log.h>
 #include <algorithm>
-#include <cstring>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
 
-static constexpr int BAR_HEIGHT = 60;
-static constexpr int VIEWPORT_Y = BAR_HEIGHT;
-static constexpr int VIEWPORT_H = Gfx::SCREEN_HEIGHT - BAR_HEIGHT * 2;
+extern "C" {
+#include <mupdf/pdf.h>
+}
+
 static constexpr int VIEWPORT_W = Gfx::SCREEN_WIDTH;
 
 int PdfViewerScreen::RenderThreadEntry(int /*argc*/, const char** argv)
@@ -22,8 +26,8 @@ PdfViewerScreen::PdfViewerScreen(const std::string& pdfPath)
     : mPdfPath(pdfPath),
       mCtx(nullptr), mDoc(nullptr),
       mPageCount(0), mCurrentPage(0),
-      mTexture(nullptr), mTexWidth(0), mTexHeight(0),
-      mPendingW(0), mPendingH(0), mPendingStride(0), mResultReady(false),
+      mTexture(nullptr), mTexWidth(0), mTexHeight(0), mTexPage(-1),
+      mPendingPage(0), mPendingW(0), mPendingH(0), mPendingStride(0), mResultReady(false),
       mRequestPage(0), mRequestZoom(1.0f), mRequestRotation(0),
       mRenderThreadRunning(false), mStopThread(false),
       mThreadStack(nullptr),
@@ -35,6 +39,10 @@ PdfViewerScreen::PdfViewerScreen(const std::string& pdfPath)
     OSInitMutex(&mResultMutex);
     OSInitMutex(&mRequestMutex);
     OSInitSemaphore(&mRequestSem, 0);
+
+    mAnnotations.SetSaveHandler([this](std::string& saved) {
+        return SaveAnnotatedCopy(saved);
+    });
 
     std::string realPath = PathConverter::ToRealPath(pdfPath);
     WHBLogPrintf("PdfViewerScreen: Opening %s", realPath.c_str());
@@ -56,6 +64,23 @@ PdfViewerScreen::PdfViewerScreen(const std::string& pdfPath)
         mErrorMessage = std::string("Failed to open: ") + fz_caught_message(mCtx);
         WHBLogPrintf("PdfViewerScreen: open failed: %s", fz_caught_message(mCtx));
         return;
+    }
+
+    fz_try(mCtx) {
+        mIsPdf = pdf_specifics(mCtx, mDoc) != nullptr;
+    }
+    fz_catch(mCtx) {
+        mIsPdf = false;
+    }
+
+    if (!mIsPdf) {
+        // Reflow ePUB/HTML documents into readable pages before pagination.
+        fz_try(mCtx) {
+            fz_layout_document(mCtx, mDoc, 480, 700, 12);
+        }
+        fz_catch(mCtx) {
+            WHBLogPrintf("PdfViewerScreen: layout failed: %s", fz_caught_message(mCtx));
+        }
     }
 
     fz_try(mCtx) {
@@ -95,6 +120,8 @@ PdfViewerScreen::PdfViewerScreen(const std::string& pdfPath)
 
 PdfViewerScreen::~PdfViewerScreen()
 {
+    Screen::SetTouchCursorVisible(true);
+
     // Tells the render thread to stop and wake it
     if (mRenderThreadRunning) {
         OSLockMutex(&mRequestMutex);
@@ -165,8 +192,8 @@ void PdfViewerScreen::RenderWorker()
             float pageW = bounds.x1 - bounds.x0;
             float pageH = bounds.y1 - bounds.y0;
 
-            float scaleX   = (float)VIEWPORT_W / pageW;
-            float scaleY   = (float)VIEWPORT_H / pageH;
+            float scaleX   = (float)Gfx::SCREEN_WIDTH / pageW;
+            float scaleY   = (float)Gfx::SCREEN_HEIGHT / pageH;
             float fitScale = std::min(scaleX, scaleY) * zoom;
 
             fz_matrix matrix = fz_scale(fitScale, fitScale);
@@ -188,6 +215,7 @@ void PdfViewerScreen::RenderWorker()
             // Hand the result to the main thread
             OSLockMutex(&mResultMutex);
             mPendingPixels = std::move(pixels);
+            mPendingPage   = page;
             mPendingW      = w;
             mPendingH      = h;
             mPendingStride = stride;
@@ -213,6 +241,7 @@ void PdfViewerScreen::UploadPendingTexture()
     }
 
     std::vector<uint8_t> pixels = std::move(mPendingPixels);
+    int page   = mPendingPage;
     int w      = mPendingW;
     int h      = mPendingH;
     int stride = mPendingStride;
@@ -233,7 +262,12 @@ void PdfViewerScreen::UploadPendingTexture()
         mTexture   = SDL_CreateTextureFromSurface(Gfx::GetRenderer(), surface);
         mTexWidth  = w;
         mTexHeight = h;
+        mTexPage   = page;
         SDL_FreeSurface(surface);
+
+        if (page == mCurrentPage) {
+            mAnnotations.SetPageSize(w, h);
+        }
     } else {
         WHBLogPrintf("PdfViewerScreen: SDL_CreateRGBSurfaceFrom failed: %s", SDL_GetError());
     }
@@ -243,13 +277,30 @@ void PdfViewerScreen::UploadPendingTexture()
 
 static constexpr const char *PDF_HINT_LEFT   = "B: Back/Reset";
 static constexpr const char *PDF_HINT_CENTER = "DPad U/D: Zoom  DPad L/R: Page";
-static constexpr const char *PDF_HINT_RIGHT  = "Stick: Pan  ZL/ZR: Rotate  X: Reset  +: Toggle UI";
+static constexpr const char *PDF_HINT_RIGHT  = "Stick: Pan  ZL/ZR: Rotate  Y: Annotate  X: Reset  +: Toggle UI";
+
+static constexpr const char *PDF_ANNOTATE_HINT_LEFT  = "B: Done";
+static constexpr const char *PDF_ANNOTATE_HINT_RIGHT = "Y: Eraser  L/R: Size  +: Hide UI";
 
 static uint32_t HintButtonForLabel(const std::string &label) {
-    if (label == "Back/Reset")                return Input::BUTTON_B;
+    if (label == "Back/Reset" || label == "Done") return Input::BUTTON_B;
     if (label == "Reset")                     return Input::BUTTON_X;
-    if (label == "Toggle UI")                 return Input::BUTTON_PLUS;
+    if (label == "Toggle UI" || label == "Hide UI") return Input::BUTTON_PLUS;
+    if (label == "Annotate" || label == "Eraser")   return Input::BUTTON_Y;
+    if (label == "Size")                      return Input::BUTTON_R;
     return 0;
+}
+
+const char* PdfViewerScreen::HintLeft() const {
+    return mAnnotateMode ? PDF_ANNOTATE_HINT_LEFT : PDF_HINT_LEFT;
+}
+
+const char* PdfViewerScreen::HintCenter() const {
+    return mAnnotateMode ? "" : PDF_HINT_CENTER;
+}
+
+const char* PdfViewerScreen::HintRight() const {
+    return mAnnotateMode ? PDF_ANNOTATE_HINT_RIGHT : PDF_HINT_RIGHT;
 }
 
 void PdfViewerScreen::Draw()
@@ -266,12 +317,14 @@ void PdfViewerScreen::Draw()
                            ? mPdfPath.substr(slash + 1) : mPdfPath;
     snprintf(title, sizeof(title), "%s", filename.c_str());
 
-    if (!mBarsHidden) {
+    auto drawBars = [this, title]() {
+        if (mBarsHidden) return;
         DrawTopBar(title);
-        DrawBottomBar(PDF_HINT_LEFT, PDF_HINT_CENTER, PDF_HINT_RIGHT, mPointerHint);
-    }
+        DrawBottomBar(HintLeft(), HintCenter(), HintRight(), mPointerHint);
+    };
 
     if (mLoadError) {
+        drawBars();
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 40, 30,
                    Gfx::COLOR_WHITE, "Failed to load PDF", Gfx::ALIGN_CENTER);
         if (!mErrorMessage.empty())
@@ -284,6 +337,7 @@ void PdfViewerScreen::Draw()
     }
 
     if (!mTexture) {
+        drawBars();
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
                    Gfx::COLOR_ALT_TEXT, "Rendering...", Gfx::ALIGN_CENTER);
         if (mPointerValid) {
@@ -295,14 +349,17 @@ void PdfViewerScreen::Draw()
     SDL_Rect dst;
     CalculateDisplayRect(dst);
 
-    int topBar = mBarsHidden ? 0 : VIEWPORT_Y;
-    int bottomBar = mBarsHidden ? 0 : BAR_HEIGHT;
-    SDL_Rect clip = {0, topBar, VIEWPORT_W, Gfx::SCREEN_HEIGHT - topBar - bottomBar};
-    SDL_RenderSetClipRect(Gfx::GetRenderer(), &clip);
-
     SDL_RenderCopy(Gfx::GetRenderer(), mTexture, nullptr, &dst);
 
-    SDL_RenderSetClipRect(Gfx::GetRenderer(), nullptr);
+    if (mTexPage == mCurrentPage) {
+        mAnnotations.DrawOverlay(dst);
+    }
+
+    drawBars();
+
+    if (mAnnotateMode && !mBarsHidden && mTexPage == mCurrentPage) {
+        mAnnotations.DrawToolbar();
+    }
 
     // Top-right bar page indicator/zoom
     char info[64];
@@ -341,7 +398,7 @@ void PdfViewerScreen::ApplyPointer(Input& input) {
         return;
     }
 
-    const std::vector<HintBox> hints = BottomBarHints(PDF_HINT_LEFT, PDF_HINT_CENTER, PDF_HINT_RIGHT);
+    const std::vector<HintBox> hints = BottomBarHints(HintLeft(), HintCenter(), HintRight());
     for (size_t i = 0; i < hints.size(); i++) {
         if (!hints[i].Contains(mPointerX, mPointerY)) {
             continue;
@@ -357,15 +414,57 @@ void PdfViewerScreen::ApplyPointer(Input& input) {
 
 bool PdfViewerScreen::Update(Input& input)
 {
+    ApplyAnnotationTouch(input);
 
     if (!mBarsHidden) {
-        ApplyHintTap(input, HintButtonForLabel, PDF_HINT_LEFT, PDF_HINT_CENTER,
-                     PDF_HINT_RIGHT, mPointerHint, mPointerHintButton);
+        ApplyHintTap(input, HintButtonForLabel, HintLeft(), HintCenter(),
+                     HintRight(), mPointerHint, mPointerHintButton);
     }
     ApplyPointer(input);
     ApplyHintPress(input, mPointerHintButton);
 
-    bool pageChanged = false;
+    auto pageTurnTap = [&](int tx, int ty) -> bool {
+        if (mAnnotateMode || !mTexture || mLoadError) {
+            return false;
+        }
+        const int screenW = static_cast<int>(Gfx::SCREEN_WIDTH);
+        const int screenH = static_cast<int>(Gfx::SCREEN_HEIGHT);
+        const bool onBars = !mBarsHidden &&
+                            (ty < Screen::TOP_BAR_HEIGHT ||
+                             ty >= screenH - Screen::BOTTOM_BAR_HEIGHT);
+        if (onBars) {
+            return false;
+        }
+        if (tx < screenW / 3) {
+            if (mCurrentPage > 0) {
+                mCurrentPage--;
+                mOffsetX = 0.f;
+                mOffsetY = 0.f;
+            }
+            return true;
+        }
+        if (tx >= (screenW * 2) / 3) {
+            if (mCurrentPage < mPageCount - 1) {
+                mCurrentPage++;
+                mOffsetX = 0.f;
+                mOffsetY = 0.f;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    const int pageBeforeTap = mCurrentPage;
+    bool pageTapConsumed = false;
+    if (input.data.touchPressed) {
+        pageTapConsumed = pageTurnTap(input.data.touchX, input.data.touchY);
+    }
+    if (!pageTapConsumed && mPointerValid &&
+        (input.data.buttons_d & Input::BUTTON_A) != 0) {
+        pageTapConsumed = pageTurnTap(mPointerX, mPointerY);
+    }
+
+    bool pageChanged = pageTapConsumed && mCurrentPage != pageBeforeTap;
     bool zoomChanged = false;
 
     if (input.data.buttons_d & Input::BUTTON_PLUS) {
@@ -373,6 +472,12 @@ bool PdfViewerScreen::Update(Input& input)
     }
 
     if (input.data.buttons_d & Input::BUTTON_B) {
+        if (mAnnotateMode) {
+            mAnnotations.EndStroke();
+            mAnnotateMode = false;
+            Screen::SetTouchCursorVisible(true);
+            return true;
+        }
         if (mZoom > ZOOM_MIN + 0.01f) {
             mZoom = ZOOM_MIN;
             mOffsetX = 0.f;
@@ -383,28 +488,60 @@ bool PdfViewerScreen::Update(Input& input)
             return false;
         }
     }
-    const float deadzone = 0.2f;
 
-    if (input.data.buttons_d & (Input::BUTTON_R | Input::BUTTON_RIGHT)) {
-        if (mCurrentPage < mPageCount - 1) {
-            mCurrentPage++;
-            mOffsetX = 0.f;
-            mOffsetY = 0.f;
-            pageChanged = true;
+    if (input.data.buttons_d & Input::BUTTON_Y) {
+        if (mAnnotateMode) {
+            mAnnotations.SetEraser(!mAnnotations.IsEraser());
+        } else if (mTexture && !mLoadError) {
+
+            if (mRotation != 0) {
+                mRotation = 0;
+                mOffsetX = 0.f;
+                mOffsetY = 0.f;
+                mLastRequestedRotation = 0;
+                RequestRender(mCurrentPage, mZoom, mRotation);
+            }
+            mAnnotations.SetPage(mCurrentPage);
+            if (mTexPage == mCurrentPage) {
+                mAnnotations.SetPageSize(mTexWidth, mTexHeight);
+            }
+            mAnnotateMode = true;
+            Screen::SetTouchCursorVisible(false);
         }
     }
-    if (input.data.buttons_d & (Input::BUTTON_L | Input::BUTTON_LEFT)) {
-        if (mCurrentPage > 0) {
-            mCurrentPage--;
-            mOffsetX = 0.f;
-            mOffsetY = 0.f;
-            pageChanged = true;
+
+    const float deadzone = 0.2f;
+
+    if (mAnnotateMode) {
+        if (input.data.buttons_d & Input::BUTTON_L) {
+            mAnnotations.CycleBrushSize(-1);
+        }
+        if (input.data.buttons_d & Input::BUTTON_R) {
+            mAnnotations.CycleBrushSize(1);
+        }
+    } else {
+        if (input.data.buttons_d & (Input::BUTTON_R | Input::BUTTON_RIGHT)) {
+            if (mCurrentPage < mPageCount - 1) {
+                mCurrentPage++;
+                mOffsetX = 0.f;
+                mOffsetY = 0.f;
+                pageChanged = true;
+            }
+        }
+        if (input.data.buttons_d & (Input::BUTTON_L | Input::BUTTON_LEFT)) {
+            if (mCurrentPage > 0) {
+                mCurrentPage--;
+                mOffsetX = 0.f;
+                mOffsetY = 0.f;
+                pageChanged = true;
+            }
         }
     }
 
     float zoomStep = 0.f;
-    if (input.data.buttons_d & Input::BUTTON_A)    zoomStep =  ZOOM_STEP;
-    if (input.data.buttons_d & Input::BUTTON_Y)    zoomStep = -ZOOM_STEP;
+    if ((input.data.buttons_d & Input::BUTTON_A) && !pageTapConsumed) {
+        zoomStep = ZOOM_STEP;
+    }
     if (input.data.buttons_d & Input::BUTTON_UP)   zoomStep =  ZOOM_DPAD_STEP;
     if (input.data.buttons_d & Input::BUTTON_DOWN) zoomStep = -ZOOM_DPAD_STEP;
     if (zoomStep != 0.f) {
@@ -439,22 +576,25 @@ bool PdfViewerScreen::Update(Input& input)
         mOffsetY = 0.f;
     }
 
-    // Rotation (ZL = counter-clockwise, ZR = clockwise)
     bool rotChanged = false;
-    if (input.data.buttons_d & Input::BUTTON_ZR) {
-        mRotation = (mRotation + 90) % 360;
-        mOffsetX = 0.f;
-        mOffsetY = 0.f;
-        rotChanged = true;
-    }
-    if (input.data.buttons_d & Input::BUTTON_ZL) {
-        mRotation = (mRotation + 270) % 360;
-        mOffsetX = 0.f;
-        mOffsetY = 0.f;
-        rotChanged = true;
+    if (!mAnnotateMode && !mAnnotations.HasAnyStrokes()) {
+        if (input.data.buttons_d & Input::BUTTON_ZR) {
+            mRotation = (mRotation + 90) % 360;
+            mOffsetX = 0.f;
+            mOffsetY = 0.f;
+            rotChanged = true;
+        }
+        if (input.data.buttons_d & Input::BUTTON_ZL) {
+            mRotation = (mRotation + 270) % 360;
+            mOffsetX = 0.f;
+            mOffsetY = 0.f;
+            rotChanged = true;
+        }
     }
 
     if (pageChanged) {
+        mAnnotations.EndStroke();
+        mAnnotations.SetPage(mCurrentPage);
         mZoomSettleFrames = 0;
         mLastRequestedPage = mCurrentPage;
         mLastRequestedZoom = mZoom;
@@ -502,10 +642,9 @@ void PdfViewerScreen::CalculateDisplayRect(SDL_Rect& rect)
     rect.w = mTexWidth;
     rect.h = mTexHeight;
 
-    int topBar = mBarsHidden ? 0 : BAR_HEIGHT;
-    int viewportH = Gfx::SCREEN_HEIGHT - topBar * 2;
+    int viewportH = Gfx::SCREEN_HEIGHT;
     int centreX = (VIEWPORT_W - mTexWidth)  / 2;
-    int centreY = topBar + (viewportH - mTexHeight) / 2;
+    int centreY = (viewportH - mTexHeight) / 2;
 
     float maxOffsetX = (mTexWidth  > VIEWPORT_W) ? (mTexWidth  - VIEWPORT_W) * 0.5f : 0.f;
     float maxOffsetY = (mTexHeight > viewportH) ? (mTexHeight - viewportH) * 0.5f : 0.f;
@@ -516,4 +655,537 @@ void PdfViewerScreen::CalculateDisplayRect(SDL_Rect& rect)
 
     rect.x = centreX + (int)mOffsetX;
     rect.y = centreY + (int)mOffsetY;
+}
+
+void PdfViewerScreen::ApplyAnnotationTouch(Input& input)
+{
+    if (!mAnnotateMode || !mTexture || mTexPage != mCurrentPage) return;
+
+    SDL_Rect docRect;
+    CalculateDisplayRect(docRect);
+
+    if (!input.data.touched) {
+        mAnnotations.EndToolbarDrag();
+        if (mAnnotations.IsDrawing()) {
+            mAnnotations.EndStroke();
+        }
+        return;
+    }
+
+    if (mAnnotations.IsToolbarDragging()) {
+        mAnnotations.DragToolbar(input.data.touchX, input.data.touchY);
+        return;
+    }
+
+    if (input.data.touchPressed && !mBarsHidden &&
+        ApplyHintTap(input, HintButtonForLabel, HintLeft(), HintCenter(), HintRight(),
+                     mPointerHint, mPointerHintButton)) {
+        return;
+    }
+
+    if (input.data.touchPressed && !mBarsHidden &&
+        mAnnotations.HandleToolbarTap(input.data.touchX, input.data.touchY)) {
+        return;
+    }
+
+    if (mAnnotations.IsDrawing()) {
+        mAnnotations.ExtendStroke(input.data.touchX, input.data.touchY, docRect);
+        return;
+    }
+
+    if (input.data.touchPressed) {
+        if (mAnnotations.IsFill()) {
+            mAnnotations.FillAt(input.data.touchX, input.data.touchY, docRect);
+        } else {
+            mAnnotations.BeginStroke(input.data.touchX, input.data.touchY, docRect);
+        }
+    }
+}
+
+namespace {
+
+bool DisplayPathExists(const std::string& displayPath) {
+    const std::string realPath = PathConverter::ToRealPath(displayPath);
+
+    FILE* file = std::fopen(realPath.c_str(), "rb");
+    if (file) {
+        std::fclose(file);
+        return true;
+    }
+
+    DIR* dir = opendir(realPath.c_str());
+    if (dir) {
+        closedir(dir);
+        return true;
+    }
+    return false;
+}
+
+}
+
+namespace {
+
+void SplitDisplayPath(const std::string& path, std::string& dir, std::string& name) {
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) {
+        dir  = "/";
+        name = path;
+    } else {
+        dir  = path.substr(0, slash + 1);
+        name = path.substr(slash + 1);
+    }
+}
+
+std::string StripExtension(const std::string& name) {
+    const size_t dot = name.find_last_of('.');
+    return (dot != std::string::npos && dot > 0) ? name.substr(0, dot) : name;
+}
+
+bool SameColor(const SDL_Color& a, const SDL_Color& b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+float PointSegmentDistance(float px, float py, const fz_point& a, const fz_point& b) {
+    const float dx = b.x - a.x;
+    const float dy = b.y - a.y;
+    const float len2 = dx * dx + dy * dy;
+
+    float t = 0.0f;
+    if (len2 > 0.000001f) {
+        t = ((px - a.x) * dx + (py - a.y) * dy) / len2;
+        t = std::max(0.0f, std::min(1.0f, t));
+    }
+
+    const float ex = px - (a.x + t * dx);
+    const float ey = py - (a.y + t * dy);
+    return std::sqrt(ex * ex + ey * ey);
+}
+
+struct EraserShape {
+    std::vector<fz_point> points;
+    int   opIndex = 0;
+    float radius  = 0.0f;
+};
+
+bool CoveredByEraser(float x, float y, int opIndex,
+                     const std::vector<EraserShape>& erasers) {
+    for (const EraserShape& eraser : erasers) {
+        if (eraser.opIndex <= opIndex) continue; // only later erasers remove this ink
+
+        if (eraser.points.size() == 1) {
+            const float dx = x - eraser.points[0].x;
+            const float dy = y - eraser.points[0].y;
+            if (dx * dx + dy * dy <= eraser.radius * eraser.radius) return true;
+            continue;
+        }
+
+        for (size_t i = 1; i < eraser.points.size(); i++) {
+            if (PointSegmentDistance(x, y, eraser.points[i - 1], eraser.points[i])
+                    <= eraser.radius) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct InkGroup {
+    SDL_Color color{};
+    float width = 0.0f;
+    std::vector<std::vector<fz_point>> strokes;
+};
+
+struct FillGroup {
+    SDL_Color color{};
+    float height = 0.0f;
+    std::vector<std::vector<fz_point>> strokes;
+};
+
+InkGroup& FindInkGroup(std::vector<InkGroup>& groups, const SDL_Color& color, float width) {
+    for (InkGroup& group : groups) {
+        if (SameColor(group.color, color) && std::fabs(group.width - width) < 0.1f) {
+            return group;
+        }
+    }
+    groups.push_back(InkGroup{color, width, {}});
+    return groups.back();
+}
+
+FillGroup& FindFillGroup(std::vector<FillGroup>& groups, const SDL_Color& color, float height) {
+    for (FillGroup& group : groups) {
+        if (SameColor(group.color, color) && std::fabs(group.height - height) < 0.5f) {
+            return group;
+        }
+    }
+    groups.push_back(FillGroup{color, height, {}});
+    return groups.back();
+}
+
+}
+
+bool PdfViewerScreen::SaveAnnotatedCopy(std::string& savedDisplayPath)
+{
+    if (!mIsPdf) return SaveAnnotatedBookPdf(savedDisplayPath);
+
+    const std::vector<int> pages = mAnnotations.AnnotatedPages();
+    if (pages.empty() || mPdfPath.empty()) return false;
+
+    std::string dir, name;
+    SplitDisplayPath(mPdfPath, dir, name);
+    const std::string base = StripExtension(name);
+
+    std::string candidate = base + "_annotated.pdf";
+    for (int counter = 2; counter < 1000 && DisplayPathExists(dir + candidate); counter++) {
+        candidate = base + "_annotated(" + std::to_string(counter) + ").pdf";
+    }
+    if (DisplayPathExists(dir + candidate)) return false;
+
+    const std::string displayDest = dir + candidate;
+    const std::string realSource  = PathConverter::ToRealPath(mPdfPath);
+    const std::string realDest    = PathConverter::ToRealPath(displayDest);
+
+    fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    if (!ctx) return false;
+    fz_register_document_handlers(ctx);
+
+    fz_document* doc = nullptr;
+    bool ok = false;
+    fz_var(doc);
+
+    auto addInkAnnotation = [ctx](pdf_page* page, const SDL_Color& color, float width,
+                                  const std::vector<std::vector<fz_point>>& strokes) {
+        std::vector<int> counts;
+        std::vector<fz_point> vertices;
+        counts.reserve(strokes.size());
+        for (const std::vector<fz_point>& stroke : strokes) {
+            if (stroke.empty()) continue;
+            counts.push_back(static_cast<int>(stroke.size()));
+            vertices.insert(vertices.end(), stroke.begin(), stroke.end());
+        }
+        if (counts.empty()) return;
+
+        pdf_annot* annot = nullptr;
+        fz_var(annot);
+        fz_try(ctx) {
+            annot = pdf_create_annot(ctx, page, PDF_ANNOT_INK);
+            const float rgb[3] = {
+                static_cast<float>(color.r) / 255.0f,
+                static_cast<float>(color.g) / 255.0f,
+                static_cast<float>(color.b) / 255.0f
+            };
+            pdf_set_annot_color(ctx, annot, 3, rgb);
+            pdf_set_annot_border_width(ctx, annot, width);
+            pdf_set_annot_ink_list(ctx, annot, static_cast<int>(counts.size()),
+                                   counts.data(), vertices.data());
+            pdf_update_annot(ctx, annot);
+        }
+        fz_always(ctx) {
+            if (annot) pdf_drop_annot(ctx, annot);
+        }
+        fz_catch(ctx) {
+            fz_rethrow(ctx);
+        }
+    };
+
+    fz_try(ctx) {
+        doc = fz_open_document(ctx, realSource.c_str());
+
+        pdf_document* pdf = pdf_specifics(ctx, doc);
+        if (!pdf) fz_throw(ctx, FZ_ERROR_GENERIC, "not a PDF document");
+
+        for (int pageNo : pages) {
+            if (pageNo < 0 || pageNo >= mPageCount) continue;
+
+            pdf_page* page = nullptr;
+            fz_rect bounds = fz_empty_rect;
+            bool pageReady = false;
+            fz_var(page);
+            fz_var(bounds);
+
+            fz_try(ctx) {
+                page = pdf_load_page(ctx, pdf, pageNo);
+                bounds = pdf_bound_page(ctx, page, FZ_CROP_BOX);
+                pageReady = true;
+            }
+            fz_catch(ctx) {
+                WHBLogPrintf("PdfViewerScreen: page %d load failed: %s",
+                             pageNo + 1, fz_caught_message(ctx));
+            }
+
+            if (!pageReady) {
+                if (page) pdf_drop_page(ctx, page);
+                continue;
+            }
+
+            const float pageW = bounds.x1 - bounds.x0;
+            const float pageH = bounds.y1 - bounds.y0;
+            if (pageW <= 0.0f || pageH <= 0.0f) {
+                pdf_drop_page(ctx, page);
+                continue;
+            }
+
+            const std::vector<AnnotationLayer::ExportOp> ops =
+                mAnnotations.ExportPage(pageNo);
+
+            std::vector<EraserShape> erasers;
+            for (size_t i = 0; i < ops.size(); i++) {
+                if (!ops[i].eraser || ops[i].points.empty()) continue;
+
+                EraserShape shape;
+                shape.opIndex = static_cast<int>(i);
+                shape.radius  = std::max(0.5f, ops[i].width * pageW * 0.5f);
+                shape.points.reserve(ops[i].points.size());
+                for (const AnnotationLayer::ExportPoint& point : ops[i].points) {
+                    shape.points.push_back(fz_point{
+                        bounds.x0 + point.u * pageW,
+                        bounds.y0 + point.v * pageH
+                    });
+                }
+                erasers.push_back(std::move(shape));
+            }
+
+            std::vector<FillGroup> fillGroups;
+            std::vector<InkGroup>  inkGroups;
+
+            for (size_t i = 0; i < ops.size(); i++) {
+                const AnnotationLayer::ExportOp& op = ops[i];
+
+                if (op.fill) {
+                    for (const AnnotationLayer::ExportSpan& span : op.spans) {
+                        const float height = std::max(0.6f, (span.v1 - span.v0) * pageH);
+                        const float y = bounds.y0 + (span.v0 + span.v1) * 0.5f * pageH;
+                        const float x0 = bounds.x0 + span.u0 * pageW;
+                        const float x1 = bounds.x0 + span.u1 * pageW;
+                        if (x1 <= x0) continue;
+
+                        FindFillGroup(fillGroups, op.color, height)
+                            .strokes.push_back({fz_point{x0, y}, fz_point{x1, y}});
+                    }
+                    continue;
+                }
+
+                if (op.eraser) continue;
+
+                const float width = std::max(0.4f, op.width * pageW);
+                std::vector<fz_point> run;
+
+                for (const AnnotationLayer::ExportPoint& point : op.points) {
+                    const float x = bounds.x0 + point.u * pageW;
+                    const float y = bounds.y0 + point.v * pageH;
+
+                    if (CoveredByEraser(x, y, static_cast<int>(i), erasers)) {
+                        if (!run.empty()) {
+                            if (run.size() == 1) run.push_back(run.front());
+                            FindInkGroup(inkGroups, op.color, width).strokes.push_back(run);
+                            run.clear();
+                        }
+                    } else {
+                        run.push_back(fz_point{x, y});
+                    }
+                }
+
+                if (!run.empty()) {
+                    if (run.size() == 1) run.push_back(run.front());
+                    FindInkGroup(inkGroups, op.color, width).strokes.push_back(run);
+                }
+            }
+
+            fz_try(ctx) {
+                // Fills sit underneath every ink annotation.
+                for (const FillGroup& group : fillGroups) {
+                    addInkAnnotation(page, group.color, group.height, group.strokes);
+                }
+                for (const InkGroup& group : inkGroups) {
+                    addInkAnnotation(page, group.color, group.width, group.strokes);
+                }
+            }
+            fz_catch(ctx) {
+                WHBLogPrintf("PdfViewerScreen: page %d annotate failed: %s",
+                             pageNo + 1, fz_caught_message(ctx));
+            }
+
+            pdf_drop_page(ctx, page);
+        }
+
+        pdf_save_document(ctx, pdf, realDest.c_str(), &pdf_default_write_options);
+        ok = true;
+    }
+    fz_catch(ctx) {
+        WHBLogPrintf("PdfViewerScreen: save failed: %s", fz_caught_message(ctx));
+        ok = false;
+    }
+
+    if (doc) fz_drop_document(ctx, doc);
+    fz_drop_context(ctx);
+
+    if (ok) {
+        savedDisplayPath = displayDest;
+        mSavedCopy = true;
+    }
+    return ok;
+}
+
+bool PdfViewerScreen::SaveAnnotatedBookPdf(std::string& savedDisplayPath)
+{
+    const std::vector<int> pages = mAnnotations.AnnotatedPages();
+    if (pages.empty() || mPdfPath.empty()) return false;
+
+    std::string dir, name;
+    SplitDisplayPath(mPdfPath, dir, name);
+    const std::string base = StripExtension(name);
+
+    std::string candidate = base + "_annotated.pdf";
+    for (int counter = 2; counter < 1000 && DisplayPathExists(dir + candidate); counter++) {
+        candidate = base + "_annotated(" + std::to_string(counter) + ").pdf";
+    }
+    if (DisplayPathExists(dir + candidate)) return false;
+
+    const std::string displayDest = dir + candidate;
+    const std::string realSource  = PathConverter::ToRealPath(mPdfPath);
+    const std::string realDest    = PathConverter::ToRealPath(displayDest);
+
+    fz_context* ctx = fz_new_context(nullptr, nullptr, FZ_STORE_DEFAULT);
+    if (!ctx) return false;
+    fz_register_document_handlers(ctx);
+
+    fz_document*  src = nullptr;
+    pdf_document* out = nullptr;
+    std::vector<fz_image*> images;
+    fz_var(src);
+    fz_var(out);
+    bool ok = false;
+
+    fz_try(ctx) {
+        src = fz_open_document(ctx, realSource.c_str());
+        fz_layout_document(ctx, src, 480, 700, 12);
+        out = pdf_create_document(ctx);
+
+        int added = 0;
+        for (int pageNo : pages) {
+            if (pageNo < 0 || pageNo >= mPageCount) continue;
+
+            fz_page*   page      = nullptr;
+            fz_pixmap* pixmap    = nullptr;
+            fz_image*  image     = nullptr;
+            pdf_obj*   ref       = nullptr;
+            pdf_obj*   xobjects  = nullptr;
+            pdf_obj*   resources = nullptr;
+            fz_buffer* contents  = nullptr;
+
+            fz_var(page);
+            fz_var(pixmap);
+            fz_var(image);
+            fz_var(ref);
+            fz_var(xobjects);
+            fz_var(resources);
+            fz_var(contents);
+
+            fz_try(ctx) {
+                page = fz_load_page(ctx, src, pageNo);
+                const fz_rect bounds = fz_bound_page(ctx, page);
+                const float pageW = bounds.x1 - bounds.x0;
+                const float pageH = bounds.y1 - bounds.y0;
+                if (pageW <= 0.0f || pageH <= 0.0f) {
+                    fz_throw(ctx, FZ_ERROR_GENERIC, "empty page");
+                }
+
+                float scale = 1400.0f / std::max(pageW, pageH);
+                if (scale > 3.0f) scale = 3.0f;
+
+                pixmap = fz_new_pixmap_from_page(
+                    ctx, page, fz_scale(scale, scale), fz_device_rgb(ctx), 0);
+
+                const int w = fz_pixmap_width(ctx, pixmap);
+                const int h = fz_pixmap_height(ctx, pixmap);
+                const int stride = fz_pixmap_stride(ctx, pixmap);
+                unsigned char* samples = fz_pixmap_samples(ctx, pixmap);
+
+                std::vector<Uint8> overlay;
+                if (mAnnotations.RenderPageRaster(pageNo, w, h, overlay)) {
+                    for (int y = 0; y < h; y++) {
+                        unsigned char* row = samples + static_cast<size_t>(y) * stride;
+                        const Uint8* srcRow = overlay.data() + static_cast<size_t>(y) * w * 4;
+                        for (int x = 0; x < w; x++) {
+                            const Uint8 alpha = srcRow[x * 4 + 3];
+                            if (alpha == 0) continue;
+
+                            const float keep = 1.0f - alpha / 255.0f;
+                            for (int c = 0; c < 3; c++) {
+                                const float value = srcRow[x * 4 + c] + row[x * 3 + c] * keep;
+                                row[x * 3 + c] = static_cast<unsigned char>(
+                                    std::min(255.0f, value));
+                            }
+                        }
+                    }
+                }
+
+                image = fz_new_image_from_pixmap(ctx, pixmap, nullptr);
+                ref = pdf_add_image(ctx, out, image);
+
+                xobjects = pdf_new_dict(ctx, out, 2);
+                pdf_dict_puts(ctx, xobjects, "Im0", ref);
+
+                resources = pdf_new_dict(ctx, out, 2);
+                pdf_dict_put(ctx, resources, PDF_NAME(XObject), xobjects);
+
+                char cmds[128];
+                snprintf(cmds, sizeof(cmds),
+                         "q %.4f 0 0 %.4f 0 0 cm /Im0 Do Q\n", pageW, pageH);
+                contents = fz_new_buffer_from_copied_data(
+                    ctx, reinterpret_cast<const unsigned char*>(cmds),
+                    std::strlen(cmds));
+
+                pdf_obj* pageObj = pdf_add_page(ctx, out,
+                                                fz_make_rect(0, 0, pageW, pageH),
+                                                0, resources, contents);
+                pdf_insert_page(ctx, out, -1, pageObj);
+                pdf_drop_obj(ctx, pageObj);
+
+                images.push_back(image);
+                image = nullptr;
+                added++;
+            }
+            fz_always(ctx) {
+                if (contents)  fz_drop_buffer(ctx, contents);
+                if (resources) pdf_drop_obj(ctx, resources);
+                if (xobjects)  pdf_drop_obj(ctx, xobjects);
+                if (ref)       pdf_drop_obj(ctx, ref);
+                if (image)     fz_drop_image(ctx, image);
+                if (pixmap)    fz_drop_pixmap(ctx, pixmap);
+                if (page)      fz_drop_page(ctx, page);
+            }
+            fz_catch(ctx) {
+                WHBLogPrintf("PdfViewerScreen: export page %d failed: %s",
+                             pageNo + 1, fz_caught_message(ctx));
+            }
+        }
+
+        if (added == 0) {
+            fz_throw(ctx, FZ_ERROR_GENERIC, "no pages exported");
+        }
+
+        pdf_write_options opts = pdf_default_write_options;
+        opts.do_compress        = 1;
+        opts.do_compress_images = 1;
+        opts.do_compress_fonts  = 1;
+        pdf_save_document(ctx, out, realDest.c_str(), &opts);
+        ok = true;
+    }
+    fz_catch(ctx) {
+        WHBLogPrintf("PdfViewerScreen: export failed: %s", fz_caught_message(ctx));
+        ok = false;
+    }
+
+    for (fz_image* image : images) {
+        if (image) fz_drop_image(ctx, image);
+    }
+    if (out) pdf_drop_document(ctx, out);
+    if (src) fz_drop_document(ctx, src);
+    fz_drop_context(ctx);
+
+    if (ok) {
+        savedDisplayPath = displayDest;
+        mSavedCopy = true;
+    }
+    return ok;
 }

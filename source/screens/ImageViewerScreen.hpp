@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Screen.hpp"
+#include "../utils/AnnotationLayer.hpp"
 #include <SDL.h>
 #include <string>
 
@@ -11,6 +12,7 @@ public:
     void Draw() override;
     bool Update(Input &input) override;
     bool ShouldClose() const { return mShouldClose; }
+    bool SavedCopy() const { return mAnnotations.SavedCopy(); }
 
 private:
     std::string mImagePath;
@@ -30,6 +32,9 @@ private:
     bool mLoadError;
     bool mBarsHidden;
 
+    AnnotationLayer mAnnotations;
+    bool mAnnotateMode = false;
+
     bool mPointerValid = false;
     int  mPointerX = 0;
     int  mPointerY = 0;
@@ -39,4 +44,7 @@ private:
     void ApplyTouch(Input &input);
     void ApplyPointer(Input &input);
     void CalculateDisplayRect(SDL_Rect& rect);
+    const char* HintLeft() const;
+    const char* HintCenter() const;
+    const char* HintRight() const;
 };

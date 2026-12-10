@@ -166,8 +166,29 @@ bool GifViewerScreen::Update(Input& input) {
         }
     }
 
+    bool pointerFrameStep = false;
+    if (mPointerValid && mFrameCount > 0 &&
+        (input.data.buttons_d & Input::BUTTON_A) != 0) {
+        const int screenW = static_cast<int>(Gfx::SCREEN_WIDTH);
+        const int screenH = static_cast<int>(Gfx::SCREEN_HEIGHT);
+        const bool onBars = !mBarsHidden &&
+                            (mPointerY < Screen::TOP_BAR_HEIGHT ||
+                             mPointerY >= screenH - Screen::BOTTOM_BAR_HEIGHT);
+        if (!onBars) {
+            if (mPointerX < screenW / 3) {
+                mIsPlaying       = false;
+                mCurrentFrame    = (mCurrentFrame + mFrameCount - 1) % mFrameCount;
+                pointerFrameStep = true;
+            } else if (mPointerX >= (screenW * 2) / 3) {
+                mIsPlaying       = false;
+                mCurrentFrame    = (mCurrentFrame + 1) % mFrameCount;
+                pointerFrameStep = true;
+            }
+        }
+    }
+
     // Play / pause toggle
-    if (input.data.buttons_d & Input::BUTTON_A) {
+    if (!pointerFrameStep && (input.data.buttons_d & Input::BUTTON_A)) {
         mIsPlaying = !mIsPlaying;
         if (mIsPlaying) {
             mLastFrameTime = SDL_GetTicks();
@@ -279,7 +300,20 @@ void GifViewerScreen::ApplyTouch(Input& input) {
         return;
     }
 
-    // Tapping the animation plays or pauses it, the same as the A control.
+    const int tx      = input.data.touchX;
+    const int screenW = static_cast<int>(Gfx::SCREEN_WIDTH);
+    if (tx < screenW / 3) {
+        mIsPlaying     = false;
+        mCurrentFrame  = (mCurrentFrame + mFrameCount - 1) % mFrameCount;
+        return;
+    }
+    if (tx >= (screenW * 2) / 3) {
+        mIsPlaying     = false;
+        mCurrentFrame  = (mCurrentFrame + 1) % mFrameCount;
+        return;
+    }
+
+    // Tapping the middle plays or pauses it, the same as the A control.
     input.data.buttons_d |= Input::BUTTON_A;
 }
 

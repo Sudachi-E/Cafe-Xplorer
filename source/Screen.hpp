@@ -15,6 +15,9 @@ public:
     static void SetActiveControllerType(Input::eControllerType type) { sActiveControllerType = type; }
     static Input::eControllerType GetActiveControllerType() { return sActiveControllerType; }
 
+    static void SetTouchCursorVisible(bool visible) { sTouchCursorVisible = visible; }
+    static bool TouchCursorVisible() { return sTouchCursorVisible; }
+
     static constexpr int TOP_BAR_HEIGHT    = 80;
     static constexpr int BOTTOM_BAR_HEIGHT = 80;
 
@@ -55,6 +58,8 @@ protected:
                                   int iconSize, int textSize);
 
     static int sTopBarClockLeft;
+
+    static bool sTouchCursorVisible;
 
     static Input::eControllerType sActiveControllerType;
 };

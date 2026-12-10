@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Screen.hpp"
+#include "../utils/AnnotationLayer.hpp"
 #include <SDL.h>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@ public:
     bool Update(Input& input) override;
 
     bool ShouldClose() const { return mShouldClose; }
+    bool SavedCopy() const { return mSavedCopy; }
 
 private:
     void RequestRender(int page, float zoom, int rotation);
@@ -30,7 +32,15 @@ private:
 
     void CalculateDisplayRect(SDL_Rect& rect);
     void ApplyPointer(Input& input);
+    void ApplyAnnotationTouch(Input& input);
     void UploadPendingTexture();
+
+    const char* HintLeft() const;
+    const char* HintCenter() const;
+    const char* HintRight() const;
+
+    bool SaveAnnotatedCopy(std::string& savedDisplayPath);
+    bool SaveAnnotatedBookPdf(std::string& savedDisplayPath);
 
     std::string mPdfPath;
 
@@ -43,9 +53,11 @@ private:
     SDL_Texture* mTexture;
     int          mTexWidth;
     int          mTexHeight;
+    int          mTexPage;
 
     OSMutex              mResultMutex;
     std::vector<uint8_t> mPendingPixels; // RGB24
+    int                  mPendingPage;
     int                  mPendingW;
     int                  mPendingH;
     int                  mPendingStride;
@@ -91,4 +103,9 @@ private:
     int      mPointerHint = -1;
     uint32_t mPointerHintButton = 0;
     std::string mErrorMessage;
+
+    AnnotationLayer mAnnotations;
+    bool mAnnotateMode = false;
+    bool mSavedCopy = false;
+    bool mIsPdf = true;
 };
