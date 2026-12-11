@@ -518,6 +518,9 @@ void SettingsScreen::ApplyTouch(Input& input) {
 
     for (int i = 0; i < kCategoryCount; i++) {
         if (CategoryRect(i).Contains(tx, ty)) {
+            if (mSelectedCategory != i) {
+                sfx::play(sfx::Id::Move);
+            }
             mSelectedCategory = i;
             mSelectedRow = 0;
             mFocus = (RowCountForCategory(i) > 0) ? Focus::Content : Focus::Sidebar;
@@ -967,11 +970,13 @@ bool SettingsScreen::Update(Input& input) {
         }
 
         if (UpdateChecker::Result().available && (pressed & Input::BUTTON_A)) {
+            sfx::play(sfx::Id::Select);
             UpdateChecker::StartInstall();
             return true;
         }
 
         if ((pressed & Input::BUTTON_Y) && UpdateChecker::Result().available) {
+            sfx::play(mUpdateChangelog ? sfx::Id::Back : sfx::Id::Select);
             mUpdateChangelog = !mUpdateChangelog;
             mUpdateScroll = 0;
         }
@@ -980,14 +985,17 @@ bool SettingsScreen::Update(Input& input) {
             const int maxScroll = std::max(0, static_cast<int>(mUpdateLines.size()) -
                                                   UPDATE_CHANGELOG_ROWS);
             if (pressed & Input::BUTTON_DOWN) {
+                sfx::play(sfx::Id::Move);
                 mUpdateScroll = std::min(maxScroll, mUpdateScroll + 1);
             }
             if (pressed & Input::BUTTON_UP) {
+                sfx::play(sfx::Id::Move);
                 mUpdateScroll = std::max(0, mUpdateScroll - 1);
             }
         }
 
         if (pressed & Input::BUTTON_B) {
+            sfx::play(sfx::Id::Back);
             if (mUpdateChangelog) {
                 mUpdateChangelog = false;
                 mUpdateScroll = 0;
@@ -999,13 +1007,16 @@ bool SettingsScreen::Update(Input& input) {
     }
 
     if (mShowFtpResult) {
-        if (pressed & Input::BUTTON_LEFT) {
+        if ((pressed & Input::BUTTON_LEFT) && mFtpModalOption != 0) {
+            sfx::play(sfx::Id::Move);
             mFtpModalOption = 0;
         }
-        if (pressed & Input::BUTTON_RIGHT) {
+        if ((pressed & Input::BUTTON_RIGHT) && mFtpModalOption != 1) {
+            sfx::play(sfx::Id::Move);
             mFtpModalOption = 1;
         }
         if (pressed & Input::BUTTON_A) {
+            sfx::play(sfx::Id::Select);
             if (mFtpModalOption == 0) {
                 mShowFtpResult = false;
                 mShouldClose = true;
@@ -1021,21 +1032,25 @@ bool SettingsScreen::Update(Input& input) {
     }
 
     if (pressed & Input::BUTTON_B) {
+        sfx::play(sfx::Id::Back);
         mShouldClose = true;
         return true;
     }
 
     if (mFocus == Focus::Sidebar) {
         if (pressed & Input::BUTTON_DOWN) {
+            sfx::play(sfx::Id::Move);
             mSelectedCategory = (mSelectedCategory + 1) % kCategoryCount;
             mSelectedRow = 0;
         }
         if (pressed & Input::BUTTON_UP) {
+            sfx::play(sfx::Id::Move);
             mSelectedCategory = (mSelectedCategory - 1 + kCategoryCount) % kCategoryCount;
             mSelectedRow = 0;
         }
         if (pressed & (Input::BUTTON_RIGHT | Input::BUTTON_A)) {
             if (RowCountForCategory(mSelectedCategory) > 0) {
+                sfx::play(sfx::Id::Move);
                 mFocus = Focus::Content;
                 mSelectedRow = 0;
             }
@@ -1044,16 +1059,20 @@ bool SettingsScreen::Update(Input& input) {
         const int rows = RowCountForCategory(mSelectedCategory);
         if (rows > 0) {
             if (pressed & Input::BUTTON_DOWN) {
+                sfx::play(sfx::Id::Move);
                 mSelectedRow = (mSelectedRow + 1) % rows;
             }
             if (pressed & Input::BUTTON_UP) {
+                sfx::play(sfx::Id::Move);
                 mSelectedRow = (mSelectedRow - 1 + rows) % rows;
             }
         }
         if (pressed & (Input::BUTTON_LEFT | Input::BUTTON_L)) {
+            sfx::play(sfx::Id::Move);
             mFocus = Focus::Sidebar;
         }
         if (pressed & Input::BUTTON_A) {
+            sfx::play(sfx::Id::Select);
             ActivateRow(mSelectedCategory, mSelectedRow);
         }
     }

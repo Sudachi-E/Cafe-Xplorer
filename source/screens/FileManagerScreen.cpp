@@ -943,6 +943,7 @@ bool FileManagerScreen::Update(Input &input) {
     }
 
     if (input.data.buttons_d & (Input::BUTTON_Y | Input::BUTTON_MINUS)) {
+        sfx::play(sfx::Id::Select);
         mSettingsScreen = std::make_unique<SettingsScreen>();
         return true;
     }
