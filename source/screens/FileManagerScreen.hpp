@@ -39,6 +39,16 @@ private:
     FileManager mFileManager;
     size_t mSelectedIndex;
     size_t mScrollOffset;
+
+    FileManager mSplitManager;
+    size_t      mSplitSelectedIndex;
+    size_t      mSplitScrollOffset;
+    std::vector<std::string> mSplitVisitedDirStack;
+    bool        mSplitActive;
+    int         mSplitPane;
+    int         mSplitDividerX;
+    bool        mSplitDividerDragging;
+    bool        mPointerDividerDragging;
     std::unique_ptr<TextEditorScreen> mTextEditor;
     std::unique_ptr<ImageViewerScreen> mImageViewer;
     std::unique_ptr<GifViewerScreen> mGifViewer;
@@ -161,6 +171,24 @@ private:
     static ButtonRect ContextMenuPanelRect(int optionCount);
     static ButtonRect ContextMenuItemRect(const ButtonRect& panel, int index);
 
+    FileManager& CurrentManager();
+    size_t& CurrentSelection();
+    size_t& CurrentScroll();
+    std::vector<std::string>& CurrentVisitedStack();
+    int  ClampedSplitDividerX() const;
+    void SetSplitDivider(int x);
+    void PersistSplitDivider();
+    bool ApplySplitDividerTouch(Input &input);
+    void BeginSplit();
+    void CloseSplit();
+    void RefreshPanes();
+    void RecoverPane(FileManager& manager, size_t& selectedIndex, size_t& scrollOffset,
+                     std::vector<std::string>& visitedStack);
+    bool CanSplitSelectedEntry();
+    bool CanShowSplitOption();
+    int  ContextMenuOptionCount();
+    int  SplitMenuItemIndex();
+
     void ApplyTouch(Input &input);
     void ApplyListTouch(Input &input);
     void ApplyPointer(Input &input);
@@ -168,12 +196,16 @@ private:
     void ScrollListBy(int rows);
     static void DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color);
     void DrawContextMenu();
-    bool CanExtractSelectedEntry() const;
-    bool CanDeleteInCurrentPath() const;
-    bool CanRenameInCurrentPath() const;
-    bool CanSelectInCurrentPath() const;
-    bool CanPasteInCurrentPath() const;
-    bool CanCreateInCurrentPath() const;
+    void DrawPane(FileManager& manager, size_t& selectedIndex, size_t& scrollOffset,
+                  int paneX, int paneWidth, int visibleItems, bool active);
+    void DrawSplitDivider();
+    void DrawActivePaneBorder();
+    bool CanExtractSelectedEntry();
+    bool CanDeleteInCurrentPath();
+    bool CanRenameInCurrentPath();
+    bool CanSelectInCurrentPath();
+    bool CanPasteInCurrentPath();
+    bool CanCreateInCurrentPath();
     void DrawDeletionModal();
     void DrawDeleteConfirmModal();
     void DrawBrickWarningModal();

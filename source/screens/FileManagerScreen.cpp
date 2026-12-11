@@ -48,6 +48,21 @@ static std::string BaseName(const std::string& path) {
     return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
 }
 
+static std::string ParentPath(const std::string& path) {
+    if (path.size() < 2) {
+        return "/";
+    }
+    std::string trimmed = path;
+    if (trimmed.back() == '/') {
+        trimmed.pop_back();
+    }
+    const size_t lastSlash = trimmed.find_last_of('/');
+    if (lastSlash == std::string::npos || lastSlash == 0) {
+        return "/";
+    }
+    return trimmed.substr(0, lastSlash);
+}
+
 static std::string BrickSensitiveRoot(const std::string& path) {
     return FileManager::BrickSensitiveRoot(path);
 }
@@ -120,10 +135,18 @@ static constexpr uint32_t LIST_HOLD_MS = 450;
 static constexpr int NAME_FONT_SIZE = 28;
 static constexpr int DATE_FONT_SIZE = 26;
 
-FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mTouchTracking(false), mTouchScrolling(false),
+FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
+      mSplitSelectedIndex(0), mSplitScrollOffset(0), mSplitActive(false), mSplitPane(0),
+      mSplitDividerX(static_cast<int>(Gfx::SCREEN_WIDTH) / 2), mSplitDividerDragging(false),
+      mPointerDividerDragging(false), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mTouchTracking(false), mTouchScrolling(false),
       mTouchStartY(0), mTouchLastY(0), mTouchAccum(0), mTouchTapIndex(0), mLiveRenameIndex(static_cast<size_t>(-1)), mTouchHoldTick(0), mTouchHoldFired(false), mPointerValid(false), mPointerX(0), mPointerY(0), mPointerHint(-1), mPointerHintButton(0) {
     Settings::Initialize();
-    
+
+    const int savedDividerX = Settings::GetSplitDividerX();
+    if (savedDividerX > 0) {
+        SetSplitDivider(savedDividerX);
+    }
+
     mFileManager.ScanDirectory("/");
 }
 
@@ -172,104 +195,43 @@ void FileManagerScreen::Draw() {
     
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
     
-    DrawTopBar(mFileManager.GetCurrentPath().c_str());
+    DrawTopBar(CurrentManager().GetCurrentPath().c_str());
 
     if (mSelectionMode) {
         std::ostringstream sel;
-        sel << "Selected: " << mSelectedIndices.size() << " / " << mFileManager.GetEntries().size();
+        sel << "Selected: " << mSelectedIndices.size() << " / " << CurrentManager().GetEntries().size();
         Gfx::Print(sTopBarClockLeft - 30, 40, 26,
                    Gfx::COLOR_TEXT, sel.str(), Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
     }
     
     DrawBottomBar(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint);
     
-    const auto& entries = mFileManager.GetEntries();
-    
-    if (entries.empty()) {
-        Gfx::DrawRectFilled(Gfx::SCREEN_WIDTH / 2 - 200, Gfx::SCREEN_HEIGHT / 2 - 50, 400, 100, Gfx::COLOR_ALT_BACKGROUND);
-        Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
-                   Gfx::COLOR_ALT_TEXT, "Empty directory", Gfx::ALIGN_CENTER);
-    } else {
-        int y = 80;
-        int itemHeight = 60;
-        int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / itemHeight;
-        if (Keyboard::IsActive()) {
-            // Keep the list clear of the keyboard sheet.
-            const int listBottom = Keyboard::PanelTop() - 60;
-            if (listBottom > 160) {
-                visibleItems = (listBottom - 80) / itemHeight;
-            }
-        }
-        const int dateColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, DATE_TEXT_SAMPLE);
-        
-        if (mSelectedIndex < mScrollOffset) {
-            mScrollOffset = mSelectedIndex;
-        } else if (mSelectedIndex >= mScrollOffset + visibleItems) {
-            mScrollOffset = mSelectedIndex - visibleItems + 1;
-        }
-        
-        for (size_t i = mScrollOffset; i < entries.size() && i < mScrollOffset + visibleItems; i++) {
-            bool isSelected = (i == mSelectedIndex);
-            bool isCheckSelected = mSelectionMode && mSelectedIndices.count(i) > 0;
-            const auto& entry = entries[i];
-
-            if (isSelected) {
-                Gfx::DrawRectFilled(0, y - 5, Gfx::SCREEN_WIDTH, itemHeight, Gfx::COLOR_HIGHLIGHTED);
-            } else {
-                Gfx::DrawRectFilled(0, y - 5, Gfx::SCREEN_WIDTH, itemHeight, Gfx::COLOR_ALT_BACKGROUND);
-            }
-
-            int textX = 40;
-            int iconX = 20;
-            if (mSelectionMode) {
-                textX = 108;
-                iconX = 55;
-                int boxSize = 30;
-                int boxX = 15;
-                int boxY = y + (itemHeight - boxSize) / 2;
-                Gfx::DrawRectFilled(boxX, boxY, boxSize, boxSize, Gfx::COLOR_BACKGROUND);
-                if (isCheckSelected) {
-                    Gfx::DrawRectFilled(boxX + 4, boxY + 4, boxSize - 8, boxSize - 8, Gfx::COLOR_HIGHLIGHTED);
-                }
-                Gfx::DrawRectFilled(boxX, boxY, boxSize, 2, Gfx::COLOR_WHITE);
-                Gfx::DrawRectFilled(boxX, boxY + boxSize - 2, boxSize, 2, Gfx::COLOR_WHITE);
-                Gfx::DrawRectFilled(boxX, boxY, 2, boxSize, Gfx::COLOR_WHITE);
-                Gfx::DrawRectFilled(boxX + boxSize - 2, boxY, 2, boxSize, Gfx::COLOR_WHITE);
-            } else {
-                textX = 73;
-            }
-
-            SDL_Color nameColor = isSelected ? Gfx::COLOR_WHITE : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_TEXT);
-            SDL_Color iconColor = isSelected ? Gfx::COLOR_WHITE : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_WHITE);
-            SDL_Color detailColor = isSelected ? Gfx::COLOR_WHITE : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_WHITE);
-
-            DrawEntryIcon(entry, iconX, y + itemHeight / 2, 40, iconColor);
-
-            const bool liveRenaming = (i == mLiveRenameIndex);
-            const std::string& shownName = liveRenaming ? mLiveRenameName : entry.displayName;
-            const std::string truncatedName =
-                Gfx::TruncateToWidth(shownName, NAME_FONT_SIZE, DATE_COLUMN_X - 30 - dateColumnWidth - textX);
-            Gfx::Print(textX, y + 20, NAME_FONT_SIZE, nameColor, truncatedName,
-                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
-
-            if (liveRenaming && (SDL_GetTicks() / 500) % 2 == 0) {
-                const int caretX = textX + Gfx::GetTextWidth(NAME_FONT_SIZE, truncatedName);
-                Gfx::DrawRectFilled(caretX + 1, y + 20 - NAME_FONT_SIZE / 2, 3, NAME_FONT_SIZE,
-                                    Gfx::COLOR_WHITE);
-            }
-
-            Gfx::Print(DATE_COLUMN_X, y + 20, DATE_FONT_SIZE, detailColor,
-                       entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
-
-            if (!entry.isDirectory) {
-                Gfx::Print(Gfx::SCREEN_WIDTH - 60, y + 20, DATE_FONT_SIZE, detailColor,
-                           entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
-            }
-            
-            y += itemHeight;
+    int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
+    if (Keyboard::IsActive()) {
+        // Keep the list clear of the keyboard sheet.
+        const int listBottom = Keyboard::PanelTop() - 60;
+        if (listBottom > 160) {
+            visibleItems = (listBottom - 80) / LIST_ROW_HEIGHT;
         }
     }
-    
+    if (visibleItems < 1) {
+        visibleItems = 1;
+    }
+
+    if (mSplitActive) {
+        const int divider = ClampedSplitDividerX();
+        DrawPane(mFileManager, mSelectedIndex, mScrollOffset, 0, divider - 2,
+                 visibleItems, mSplitPane == 0);
+        DrawPane(mSplitManager, mSplitSelectedIndex, mSplitScrollOffset, divider + 2,
+                 static_cast<int>(Gfx::SCREEN_WIDTH) - divider - 2, visibleItems,
+                 mSplitPane == 1);
+        DrawActivePaneBorder();
+        DrawSplitDivider();
+    } else {
+        DrawPane(mFileManager, mSelectedIndex, mScrollOffset, 0,
+                 static_cast<int>(Gfx::SCREEN_WIDTH), visibleItems, true);
+    }
+
     if (mShowDeleteConfirmModal) {
         DrawDeleteConfirmModal();
     }
@@ -340,6 +302,10 @@ void FileManagerScreen::ApplyTouch(Input &input) {
 
     if (!(mShowLaunchConfirmModal || mShowBrickWarningModal || mShowDeleteConfirmModal ||
           mShowOverwriteModal || mShowContextMenu)) {
+        if (ApplySplitDividerTouch(input)) {
+            mTouchTracking = false;
+            return;
+        }
         if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
                          BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
                          mPointerHint, mPointerHintButton)) {
@@ -416,7 +382,7 @@ void FileManagerScreen::ApplyTouch(Input &input) {
     }
 
     if (mShowContextMenu) {
-        const int optionCount  = mSelectionMode ? 5 : (CanExtractSelectedEntry() ? 9 : 8);
+        const int optionCount  = ContextMenuOptionCount();
         const ButtonRect menu  = ContextMenuPanelRect(optionCount);
         for (int i = 0; i < optionCount; i++) {
             if (inside(ContextMenuItemRect(menu, i))) {
@@ -431,31 +397,43 @@ void FileManagerScreen::ApplyTouch(Input &input) {
 }
 
 void FileManagerScreen::ScrollListBy(int rows) {
-    const auto& entries = mFileManager.GetEntries();
+    const auto& entries = CurrentManager().GetEntries();
     if (entries.empty() || rows == 0) {
         return;
     }
 
-    const int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / LIST_ROW_HEIGHT;
+    const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
     const int maxOffset = (static_cast<int>(entries.size()) > visibleItems)
                         ? static_cast<int>(entries.size()) - visibleItems : 0;
-    int offset = static_cast<int>(mScrollOffset) + rows;
+    int offset = static_cast<int>(CurrentScroll()) + rows;
     if (offset < 0) offset = 0;
     if (offset > maxOffset) offset = maxOffset;
-    mScrollOffset = static_cast<size_t>(offset);
+    CurrentScroll() = static_cast<size_t>(offset);
 
-    if (mSelectedIndex < mScrollOffset) {
-        mSelectedIndex = mScrollOffset;
-    } else if (mSelectedIndex >= mScrollOffset + static_cast<size_t>(visibleItems)) {
-        mSelectedIndex = mScrollOffset + static_cast<size_t>(visibleItems) - 1;
+    if (CurrentSelection() < CurrentScroll()) {
+        CurrentSelection() = CurrentScroll();
+    } else if (CurrentSelection() >= CurrentScroll() + static_cast<size_t>(visibleItems)) {
+        CurrentSelection() = CurrentScroll() + static_cast<size_t>(visibleItems) - 1;
     }
-    if (mSelectedIndex >= entries.size()) {
-        mSelectedIndex = entries.size() - 1;
+    if (CurrentSelection() >= entries.size()) {
+        CurrentSelection() = entries.size() - 1;
     }
 }
 
 void FileManagerScreen::ApplyListTouch(Input &input) {
-    const auto& entries = mFileManager.GetEntries();
+    if (mSplitActive) {
+        const bool overRightPane = input.data.touchX >= ClampedSplitDividerX();
+        // A selection SHOULD only be on currently active pane, ignores touches on other ones.
+        if (mSelectionMode && overRightPane != (mSplitPane == 1)) {
+            mTouchTracking = false;
+            return;
+        }
+        if (input.data.touchPressed && !mSelectionMode && !Keyboard::IsActive()) {
+            mSplitPane = overRightPane ? 1 : 0;
+        }
+    }
+
+    const auto& entries = CurrentManager().GetEntries();
 
     if (input.data.touchPressed) {
         const int ty = input.data.touchY;
@@ -470,9 +448,9 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
 
         if (mTouchTracking) {
             const int row = (ty - LIST_ROW_TOP) / LIST_ROW_HEIGHT;
-            const int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / LIST_ROW_HEIGHT;
-            const size_t index = mScrollOffset + static_cast<size_t>(row);
-            if (row < visibleItems && index < entries.size()) {
+            const int touchVisibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
+            const size_t index = CurrentScroll() + static_cast<size_t>(row);
+            if (row < touchVisibleItems && index < entries.size()) {
                 mTouchTapIndex = index;
             }
         }
@@ -485,7 +463,7 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
 
     if (!input.data.touched) {
         if (!mTouchScrolling && !mTouchHoldFired && mTouchTapIndex < entries.size()) {
-            mSelectedIndex = mTouchTapIndex;
+            CurrentSelection() = mTouchTapIndex;
             input.data.buttons_d |= Input::BUTTON_A;
         }
         mTouchTracking  = false;
@@ -504,7 +482,7 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
             if (!mTouchHoldFired && mTouchTapIndex < entries.size() &&
                 SDL_GetTicks() - mTouchHoldTick >= LIST_HOLD_MS) {
                 mTouchHoldFired       = true;
-                mSelectedIndex        = mTouchTapIndex;
+                CurrentSelection()    = mTouchTapIndex;
                 mShowContextMenu      = true;
                 mContextMenuSelection = 0;
                 mHoldTimer            = 0.0f;
@@ -532,7 +510,13 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
 }
 
 const char *FileManagerScreen::BottomBarLeftHint() const {
-    return mSelectionMode ? "A: Toggle  X: Actions" : "A: Select  X: Menu  Y: Settings";
+    if (mSelectionMode) {
+        return "A: Toggle  X: Actions";
+    }
+    if (mSplitActive) {
+        return "A: Select  X: Menu  Y: Settings";
+    }
+    return "A: Select  X: Menu  Y: Settings";
 }
 
 void FileManagerScreen::ApplyPointer(Input &input) {
@@ -549,6 +533,10 @@ void FileManagerScreen::ApplyPointer(Input &input) {
     }
 
     if (!mPointerValid) {
+        if (mPointerDividerDragging) {
+            mPointerDividerDragging = false;
+            PersistSplitDivider();
+        }
         return;
     }
 
@@ -561,6 +549,27 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         mShowDeleteConfirmModal || mShowOverwriteModal || mShowContextMenu ||
         mShowDeletionModal || mShowLoadingModal || mShowCopyProgressModal) {
         return;
+    }
+
+    if (mSplitActive) {
+        const bool confirmHeld = (input.data.buttons_h & Input::BUTTON_A) != 0;
+        if (mPointerDividerDragging) {
+            if (confirmHeld) {
+                SetSplitDivider(mPointerX);
+                return;
+            }
+            mPointerDividerDragging = false;
+            PersistSplitDivider();
+        }
+        if (confirmHeld && mPointerY >= LIST_ROW_TOP &&
+            mPointerY < static_cast<int>(Gfx::SCREEN_HEIGHT) - BOTTOM_BAR_HEIGHT &&
+            std::abs(mPointerX - ClampedSplitDividerX()) <= 26) {
+            mPointerDividerDragging = true;
+            mPointerHint            = -1;
+            mPointerHintButton      = 0;
+            SetSplitDivider(mPointerX);
+            return;
+        }
     }
 
     const std::vector<Screen::HintBox> hints =
@@ -587,8 +596,19 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         return;
     }
 
-    const auto& entries = mFileManager.GetEntries();
-    const int visibleItems = (Gfx::SCREEN_HEIGHT - 160) / LIST_ROW_HEIGHT;
+    if (mSplitActive) {
+        const int divider = ClampedSplitDividerX();
+        if (std::abs(mPointerX - divider) <= 26) {
+            return;
+        }
+        const int hoveredPane = (mPointerX >= divider) ? 1 : 0;
+        if (hoveredPane != mSplitPane) {
+            return;
+        }
+    }
+
+    const auto& entries = CurrentManager().GetEntries();
+    const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
     if (mPointerY < LIST_ROW_TOP) {
         return;
     }
@@ -596,9 +616,9 @@ void FileManagerScreen::ApplyPointer(Input &input) {
     if (row >= visibleItems) {
         return;
     }
-    const size_t index = mScrollOffset + static_cast<size_t>(row);
+    const size_t index = CurrentScroll() + static_cast<size_t>(row);
     if (index < entries.size()) {
-        mSelectedIndex = index;
+        CurrentSelection() = index;
     }
 }
 
@@ -645,6 +665,10 @@ FileManagerScreen::ButtonRect FileManagerScreen::ContextMenuItemRect(const Butto
 bool FileManagerScreen::Update(Input &input) {
     ApplyPointer(input);
 
+    if (mPointerDividerDragging) {
+        input.data.buttons_d &= ~static_cast<uint32_t>(Input::BUTTON_A);
+    }
+
     const bool subScreenOpen = mSettingsScreen || mTextEditor || mImageViewer ||
                                mGifViewer || mPdfViewer || mVideoPlayer ||
                                mAudioPlayer || mArchiveViewer;
@@ -656,13 +680,13 @@ bool FileManagerScreen::Update(Input &input) {
         if (mSdCardRemoved) {
             if (sdEvent == FilesystemManager::SdCardEvent::Inserted) {
                 mSdCardRemoved = false;
-                const std::string currentPath = mFileManager.GetCurrentPath();
-                if (!mFileManager.ScanDirectory(currentPath)) {
-                    mVisitedDirStack.clear();
-                    mFileManager.ScanDirectory("/");
-                }
+                RefreshPanes();
                 mSelectedIndex = 0;
                 mScrollOffset = 0;
+                if (mSplitActive) {
+                    mSplitSelectedIndex = 0;
+                    mSplitScrollOffset = 0;
+                }
             } else {
                 return true;
             }
@@ -777,7 +801,7 @@ bool FileManagerScreen::Update(Input &input) {
             mOverwriteSelection = 0;
             RunPendingAction(action, duplicatePath, std::string());
         } else if (choosingReplace) {
-            mFileManager.ApproveOverwrite(mPendingOverwritePaths[mPendingOverwriteIndex]);
+            CurrentManager().ApproveOverwrite(mPendingOverwritePaths[mPendingOverwriteIndex]);
             mPendingOverwriteIndex++;
             
             if (mPendingOverwriteIndex < mPendingOverwritePaths.size()) {
@@ -792,12 +816,12 @@ bool FileManagerScreen::Update(Input &input) {
             mShowOverwriteModal = false;
             RunPendingAction(action, targetPath, targetName);
         } else if (confirmed || declined) {
-            mFileManager.ClearApprovedOverwrites();
+            CurrentManager().ClearApprovedOverwrites();
             ClearPendingPaste();
             ClearPendingOverwrite();
             mShowOverwriteModal = false;
             mOverwriteSelection = 0;
-            mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
         }
         
         return true;
@@ -806,13 +830,14 @@ bool FileManagerScreen::Update(Input &input) {
     if (mSettingsScreen) {
         if (!mSettingsScreen->Update(input) || mSettingsScreen->ShouldClose()) {
             if (mSettingsScreen->SettingsChanged()) {
+                CloseSplit();
                 PathConverter::ClearRootDirectory();
                 PathConverter::AddRootDirectory("fs");
                 
                 if (Settings::GetFullFilesystemAccess()) {
                     WHBLogPrintf("Mounting filesystems after settings change");
                     FilesystemManager::MountAllFilesystems();
-                    mFileManager.ScanDirectory("/");
+                    CurrentManager().ScanDirectory("/");
                 } else {
                     WHBLogPrintf("Switching to SD-only mode");
                     DIR* testSd = opendir("storage_sd:/");
@@ -827,11 +852,11 @@ bool FileManagerScreen::Update(Input &input) {
                     } else {
                         FilesystemManager::MountFatUsb();
                     }
-                    mFileManager.ScanDirectory("/");
+                    CurrentManager().ScanDirectory("/");
                 }
-                mVisitedDirStack.clear();
-                mSelectedIndex = 0;
-                mScrollOffset = 0;
+                CurrentVisitedStack().clear();
+                CurrentSelection() = 0;
+                CurrentScroll() = 0;
             }
             mSettingsScreen.reset();
         }
@@ -841,7 +866,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (mTextEditor) {
         if (!mTextEditor->Update(input) || mTextEditor->ShouldClose()) {
             mTextEditor.reset();
-            mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
         }
         return true;
     }
@@ -851,7 +876,7 @@ bool FileManagerScreen::Update(Input &input) {
             const bool savedCopy = mImageViewer->SavedCopy();
             mImageViewer.reset();
             if (savedCopy) {
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+                CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
             }
         }
         return true;
@@ -869,7 +894,7 @@ bool FileManagerScreen::Update(Input &input) {
             const bool savedCopy = mPdfViewer->SavedCopy();
             mPdfViewer.reset();
             if (savedCopy) {
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+                CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
             }
         }
         return true;
@@ -892,15 +917,31 @@ bool FileManagerScreen::Update(Input &input) {
     if (mArchiveViewer) {
         if (!mArchiveViewer->Update(input) || mArchiveViewer->ShouldClose()) {
             mArchiveViewer.reset();
-            mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
-            const auto& entries = mFileManager.GetEntries();
-            if (mSelectedIndex >= entries.size()) {
-                mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+            CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
+            const auto& entries = CurrentManager().GetEntries();
+            if (CurrentSelection() >= entries.size()) {
+                CurrentSelection() = entries.empty() ? 0 : entries.size() - 1;
             }
         }
         return true;
     }
     
+    if (mSplitActive && !Keyboard::IsActive() && !mTouchTracking &&
+        (input.data.buttons_d & (Input::BUTTON_LEFT | Input::BUTTON_RIGHT))) {
+        const int targetPane = (input.data.buttons_d & Input::BUTTON_RIGHT) ? 1 : 0;
+        if (targetPane != mSplitPane) {
+            mSplitPane = targetPane;
+            if (mSelectionMode) {
+                mSelectionMode = false;
+                mSelectedIndices.clear();
+            }
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+            sfx::play(sfx::Id::Move);
+        }
+        return true;
+    }
+
     if (input.data.buttons_d & (Input::BUTTON_Y | Input::BUTTON_MINUS)) {
         mSettingsScreen = std::make_unique<SettingsScreen>();
         return true;
@@ -915,7 +956,7 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
-    int contextMenuOptionCount = mSelectionMode ? 5 : (CanExtractSelectedEntry() ? 9 : 8);
+    int contextMenuOptionCount = ContextMenuOptionCount();
     
     if (mShowContextMenu) {
         uint32_t now = SDL_GetTicks();
@@ -967,7 +1008,7 @@ bool FileManagerScreen::Update(Input &input) {
             sfx::play(sfx::Id::Select);
             
             if (mSelectionMode) {
-                const auto& selEntries = mFileManager.GetEntries();
+                const auto& selEntries = CurrentManager().GetEntries();
                 if (selEntries.empty()) return true;
                 
                 if (mContextMenuSelection == 0) {
@@ -1012,7 +1053,7 @@ bool FileManagerScreen::Update(Input &input) {
                     mDeleteConfirmSelection = 0;
                     mSelectionMode = false;
                     mSelectedIndices.clear();
-                    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+                    CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
                 } else if (mContextMenuSelection == 3) {
                     // Select All / Deselect All
                     if (mSelectedIndices.size() == selEntries.size()) {
@@ -1040,22 +1081,22 @@ bool FileManagerScreen::Update(Input &input) {
                     // Select — enter selection mode and highlighted entry selected
                     mSelectionMode = true;
                     mSelectedIndices.clear();
-                    const auto& entries = mFileManager.GetEntries();
-                    if (!entries.empty() && mSelectedIndex < entries.size()) {
-                        mSelectedIndices.insert(mSelectedIndex);
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        mSelectedIndices.insert(CurrentSelection());
                     }
                 } else if (mContextMenuSelection == 3 && CanSelectInCurrentPath()) {
-                    const auto& entries = mFileManager.GetEntries();
-                    if (!entries.empty() && mSelectedIndex < entries.size()) {
-                        const auto& entry = entries[mSelectedIndex];
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        const auto& entry = entries[CurrentSelection()];
                         mClipboardPath = entry.path;
                         mClipboardIsDirectory = entry.isDirectory;
                         mClipboardIsMove = false;
                     }
                 } else if (mContextMenuSelection == 4 && CanSelectInCurrentPath()) {
-                    const auto& entries = mFileManager.GetEntries();
-                    if (!entries.empty() && mSelectedIndex < entries.size()) {
-                        const auto& entry = entries[mSelectedIndex];
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        const auto& entry = entries[CurrentSelection()];
                         mClipboardPath = entry.path;
                         mClipboardIsDirectory = entry.isDirectory;
                         mClipboardIsMove = true;
@@ -1063,9 +1104,9 @@ bool FileManagerScreen::Update(Input &input) {
                 } else if (mContextMenuSelection == 5 && CanPasteInCurrentPath()) {
                     StartPaste();
                 } else if (mContextMenuSelection == 6 && CanRenameInCurrentPath()) {
-                    const auto& entries = mFileManager.GetEntries();
-                    if (!entries.empty() && mSelectedIndex < entries.size()) {
-                        const auto& entry = entries[mSelectedIndex];
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        const auto& entry = entries[CurrentSelection()];
                         Keyboard::RequestKeyboard(entry.name, "Enter new name", [this, entry](bool confirmed, const std::string& text) {
                             if (!confirmed || text.empty() || text == entry.name) {
                                 return;
@@ -1087,19 +1128,25 @@ bool FileManagerScreen::Update(Input &input) {
                         });
                     }
                 } else if (mContextMenuSelection == 7 && CanDeleteInCurrentPath()) {
-                    const auto& entries = mFileManager.GetEntries();
-                    if (!entries.empty() && mSelectedIndex < entries.size()) {
-                        const auto& entry = entries[mSelectedIndex];
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        const auto& entry = entries[CurrentSelection()];
                         mPendingDeletePaths = {entry.path};
                         mPendingDeleteIsDirectories = {entry.isDirectory};
                         mPendingDeleteFileNames = {entry.name};
                         mShowDeleteConfirmModal = true;
                         mDeleteConfirmSelection = 0;
                     }
-                } else if (mContextMenuSelection == 8) {
-                    const auto& entries = mFileManager.GetEntries();
-                    if (!entries.empty() && mSelectedIndex < entries.size()) {
-                        ExtractArchiveEntry(entries[mSelectedIndex]);
+                } else if (mContextMenuSelection == 8 && CanExtractSelectedEntry()) {
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        ExtractArchiveEntry(entries[CurrentSelection()]);
+                    }
+                } else if (mContextMenuSelection == SplitMenuItemIndex()) {
+                    if (mSplitActive) {
+                        CloseSplit();
+                    } else {
+                        BeginSplit();
                     }
                 }
             }
@@ -1112,7 +1159,7 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
-    const auto& entries = mFileManager.GetEntries();
+    const auto& entries = CurrentManager().GetEntries();
     
     if (!entries.empty()) {
         uint32_t now = SDL_GetTicks();
@@ -1154,9 +1201,9 @@ bool FileManagerScreen::Update(Input &input) {
             int dir   = (navDelta > 0) ? 1 : -1;
             for (int s = 0; s < steps; s++) {
                 if (dir > 0) {
-                    mSelectedIndex = (mSelectedIndex + 1) % entries.size();
+                    CurrentSelection() = (CurrentSelection() + 1) % entries.size();
                 } else {
-                    mSelectedIndex = (mSelectedIndex == 0) ? entries.size() - 1 : mSelectedIndex - 1;
+                    CurrentSelection() = (CurrentSelection() == 0) ? entries.size() - 1 : CurrentSelection() - 1;
                 }
             }
 
@@ -1164,25 +1211,25 @@ bool FileManagerScreen::Update(Input &input) {
     }
     
     if (input.data.buttons_d & Input::BUTTON_A) {
-        if (!entries.empty() && mSelectedIndex < entries.size()) {
+        if (!entries.empty() && CurrentSelection() < entries.size()) {
             sfx::play(sfx::Id::Select);
             if (mSelectionMode) {
-                size_t idx = mSelectedIndex;
+                size_t idx = CurrentSelection();
                 if (mSelectedIndices.count(idx)) {
                     mSelectedIndices.erase(idx);
                 } else {
                     mSelectedIndices.insert(idx);
                 }
             } else {
-                const auto& entry = entries[mSelectedIndex];
+                const auto& entry = entries[CurrentSelection()];
                 if (entry.isDirectory) {
                     std::string dirPath = entry.path;
                     std::string dirName = entry.name;
                     
                     if (ScanDirectoryWithModal(dirPath)) {
-                        mVisitedDirStack.push_back(dirName);
-                        mSelectedIndex = 0;
-                        mScrollOffset = 0;
+                        CurrentVisitedStack().push_back(dirName);
+                        CurrentSelection() = 0;
+                        CurrentScroll() = 0;
                     }
                 } else {
                     if (ArchiveExtractor::IsArchive(entry.name)) {
@@ -1230,14 +1277,19 @@ bool FileManagerScreen::Update(Input &input) {
             sfx::play(sfx::Id::Back);
             return true;
         }
-        std::string currentPath = mFileManager.GetCurrentPath();
+        if (mSplitActive && mSplitPane == 1 && CurrentManager().GetCurrentPath() == "/") {
+            CloseSplit();
+            sfx::play(sfx::Id::Back);
+            return true;
+        }
+        std::string currentPath = CurrentManager().GetCurrentPath();
         if (currentPath != "/" && !currentPath.empty()) {
             sfx::play(sfx::Id::Back);
             mLoadingPath = "..";
             mLoadingStartTime = OSGetSystemTime();
             mShowLoadingModal = false;
             
-            mFileManager.SetProgressCallback([this]() {
+            CurrentManager().SetProgressCallback([this]() {
                 uint64_t currentTime = OSGetSystemTime();
                 uint64_t elapsedMs = OSTicksToMilliseconds(currentTime - mLoadingStartTime);
                 
@@ -1248,40 +1300,331 @@ bool FileManagerScreen::Update(Input &input) {
                 }
             });
             
-            if (mFileManager.NavigateUp()) {
+            if (CurrentManager().NavigateUp()) {
                 std::string lastVisitedDir;
-                if (!mVisitedDirStack.empty()) {
-                    lastVisitedDir = mVisitedDirStack.back();
-                    mVisitedDirStack.pop_back();
+                if (!CurrentVisitedStack().empty()) {
+                    lastVisitedDir = CurrentVisitedStack().back();
+                    CurrentVisitedStack().pop_back();
                 }
                 
-                mSelectedIndex = 0;
-                mScrollOffset = 0;
+                CurrentSelection() = 0;
+                CurrentScroll() = 0;
                 
                 if (!lastVisitedDir.empty()) {
-                    const auto& newEntries = mFileManager.GetEntries();
+                    const auto& newEntries = CurrentManager().GetEntries();
                     for (size_t i = 0; i < newEntries.size(); i++) {
                         if (newEntries[i].name == lastVisitedDir && newEntries[i].isDirectory) {
-                            mSelectedIndex = i;
-                            mScrollOffset = 0;
+                            CurrentSelection() = i;
+                            CurrentScroll() = 0;
                             break;
                         }
                     }
                 }
             }
             
-            mFileManager.SetProgressCallback(nullptr);
+            CurrentManager().SetProgressCallback(nullptr);
             mShowLoadingModal = false;
         }
     }
     
     if (FilesystemManager::PollDrives()) {
-        mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+        RefreshPanes();
     }
     
     return true;
 }
 
+
+FileManager& FileManagerScreen::CurrentManager() {
+    return (mSplitActive && mSplitPane == 1) ? mSplitManager : mFileManager;
+}
+
+size_t& FileManagerScreen::CurrentSelection() {
+    return (mSplitActive && mSplitPane == 1) ? mSplitSelectedIndex : mSelectedIndex;
+}
+
+size_t& FileManagerScreen::CurrentScroll() {
+    return (mSplitActive && mSplitPane == 1) ? mSplitScrollOffset : mScrollOffset;
+}
+
+std::vector<std::string>& FileManagerScreen::CurrentVisitedStack() {
+    return (mSplitActive && mSplitPane == 1) ? mSplitVisitedDirStack : mVisitedDirStack;
+}
+
+void FileManagerScreen::RecoverPane(FileManager& manager, size_t& selectedIndex,
+                                    size_t& scrollOffset, std::vector<std::string>& visitedStack) {
+    std::string path = manager.GetCurrentPath();
+    if (manager.ScanDirectory(path)) {
+        return;
+    }
+
+    int levelsUp = 0;
+    while (path != "/") {
+        path = ParentPath(path);
+        ++levelsUp;
+        if (manager.ScanDirectory(path)) {
+            for (int i = 0; i < levelsUp && !visitedStack.empty(); ++i) {
+                visitedStack.pop_back();
+            }
+            selectedIndex = 0;
+            scrollOffset  = 0;
+            return;
+        }
+    }
+
+    manager.ScanDirectory("/");
+    visitedStack.clear();
+    selectedIndex = 0;
+    scrollOffset  = 0;
+}
+
+void FileManagerScreen::RefreshPanes() {
+    RecoverPane(mFileManager, mSelectedIndex, mScrollOffset, mVisitedDirStack);
+    if (mSplitActive) {
+        RecoverPane(mSplitManager, mSplitSelectedIndex, mSplitScrollOffset, mSplitVisitedDirStack);
+    }
+}
+
+int FileManagerScreen::ClampedSplitDividerX() const {
+    constexpr int kMinPaneWidth = 480;
+    const int screenWidth = static_cast<int>(Gfx::SCREEN_WIDTH);
+    if (mSplitDividerX < kMinPaneWidth) {
+        return kMinPaneWidth;
+    }
+    if (mSplitDividerX > screenWidth - kMinPaneWidth) {
+        return screenWidth - kMinPaneWidth;
+    }
+    return mSplitDividerX;
+}
+
+void FileManagerScreen::SetSplitDivider(int x) {
+    constexpr int kMinPaneWidth = 480;
+    const int screenWidth = static_cast<int>(Gfx::SCREEN_WIDTH);
+    mSplitDividerX = std::clamp(x, kMinPaneWidth, screenWidth - kMinPaneWidth);
+}
+
+void FileManagerScreen::PersistSplitDivider() {
+    Settings::SetSplitDividerX(ClampedSplitDividerX());
+    Settings::Save();
+}
+
+bool FileManagerScreen::ApplySplitDividerTouch(Input &input) {
+    if (!mSplitActive) {
+        return false;
+    }
+
+    constexpr int kGrabDistance = 26;
+    const int tx = input.data.touchX;
+
+    if (mSplitDividerDragging) {
+        if (input.data.touched || input.data.touchPressed) {
+            SetSplitDivider(tx);
+        } else {
+            mSplitDividerDragging = false;
+            PersistSplitDivider();
+        }
+        return true;
+    }
+
+    if (input.data.touchPressed && input.data.touchY >= LIST_ROW_TOP &&
+        input.data.touchY < static_cast<int>(Gfx::SCREEN_HEIGHT) - BOTTOM_BAR_HEIGHT &&
+        std::abs(tx - ClampedSplitDividerX()) <= kGrabDistance) {
+        mSplitDividerDragging = true;
+        mTouchTracking        = false;
+        SetSplitDivider(tx);
+        return true;
+    }
+    return false;
+}
+
+bool FileManagerScreen::CanSplitSelectedEntry() {
+    if (mSelectionMode) {
+        return false;
+    }
+    const auto& entries = CurrentManager().GetEntries();
+    const size_t index = CurrentSelection();
+    return index < entries.size() && entries[index].isDirectory;
+}
+
+bool FileManagerScreen::CanShowSplitOption() {
+    return !mSelectionMode && (mSplitActive || CanSplitSelectedEntry());
+}
+
+int FileManagerScreen::SplitMenuItemIndex() {
+    return 8 + (CanExtractSelectedEntry() ? 1 : 0);
+}
+
+int FileManagerScreen::ContextMenuOptionCount() {
+    if (mSelectionMode) {
+        return 5;
+    }
+    return 8 + (CanExtractSelectedEntry() ? 1 : 0) + (CanShowSplitOption() ? 1 : 0);
+}
+
+void FileManagerScreen::BeginSplit() {
+    const auto& entries = CurrentManager().GetEntries();
+    const size_t index = CurrentSelection();
+    if (index >= entries.size() || !entries[index].isDirectory) {
+        return;
+    }
+
+    const std::string path = entries[index].path;
+    if (!mSplitManager.ScanDirectory(path)) {
+        ShowMessage("Split", "Could not open this folder.");
+        return;
+    }
+
+    mSplitActive        = true;
+    mSplitPane          = 1;
+    mSplitSelectedIndex = 0;
+    mSplitScrollOffset  = 0;
+    mSplitVisitedDirStack.clear();
+    SetSplitDivider(ClampedSplitDividerX());
+}
+
+void FileManagerScreen::CloseSplit() {
+    mSplitActive            = false;
+    mSplitPane              = 0;
+    mSplitDividerDragging   = false;
+    mPointerDividerDragging = false;
+    mSplitSelectedIndex     = 0;
+    mSplitScrollOffset      = 0;
+    mSplitVisitedDirStack.clear();
+}
+
+void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, size_t& scrollOffset,
+                                 int paneX, int paneWidth, int visibleItems, bool active) {
+    const auto& entries = manager.GetEntries();
+
+    if (entries.empty()) {
+        const int midY = 80 + (visibleItems * LIST_ROW_HEIGHT) / 2;
+        Gfx::DrawRectFilled(paneX + paneWidth / 2 - 190, midY - 40, 380, 80,
+                            Gfx::COLOR_ALT_BACKGROUND);
+        Gfx::Print(paneX + paneWidth / 2, midY, 26, Gfx::COLOR_ALT_TEXT,
+                   "Empty directory", Gfx::ALIGN_CENTER);
+        return;
+    }
+
+    if (selectedIndex >= entries.size()) {
+        selectedIndex = entries.size() - 1;
+    }
+    if (selectedIndex < scrollOffset) {
+        scrollOffset = selectedIndex;
+    } else if (selectedIndex >= scrollOffset + static_cast<size_t>(visibleItems)) {
+        scrollOffset = selectedIndex - static_cast<size_t>(visibleItems) + 1;
+    }
+    const size_t maxOffset = entries.size() > static_cast<size_t>(visibleItems)
+                           ? entries.size() - static_cast<size_t>(visibleItems) : 0;
+    if (scrollOffset > maxOffset) {
+        scrollOffset = maxOffset;
+    }
+
+    const int paneRight = paneX + paneWidth;
+    const int dateColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, DATE_TEXT_SAMPLE);
+    const int sizeColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.9 MB");
+    const bool showSize = paneWidth >= 560;
+    const bool showDate = paneWidth >= 820;
+    const int sizeRight = std::min(paneRight - 30, static_cast<int>(Gfx::SCREEN_WIDTH) - 60);
+    const int dateRight = showDate
+        ? std::min(DATE_COLUMN_X, paneRight - 20 - (showSize ? sizeColumnWidth + 40 : 0))
+        : paneRight - 20;
+    const bool showSelectionBoxes = mSelectionMode && active;
+    const int textX = paneX + (showSelectionBoxes ? 108 : 73);
+    const int iconX = paneX + (showSelectionBoxes ? 55 : 20);
+    const int nameRight = showDate
+        ? dateRight - dateColumnWidth - 30
+        : (showSize ? sizeRight - sizeColumnWidth - 30 : paneRight - 24);
+    const int nameMaxWidth = std::max(60, nameRight - textX);
+
+    int y = 80;
+    for (size_t i = scrollOffset;
+         i < entries.size() && i < scrollOffset + static_cast<size_t>(visibleItems); i++) {
+        const bool isSelected = active && (i == selectedIndex);
+        const bool isCheckSelected = showSelectionBoxes && mSelectedIndices.count(i) > 0;
+        const auto& entry = entries[i];
+
+        Gfx::DrawRectFilled(paneX, y - 5, paneWidth, LIST_ROW_HEIGHT,
+                            isSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
+
+        if (showSelectionBoxes) {
+            const int boxSize = 30;
+            const int boxX = paneX + 15;
+            const int boxY = y + (LIST_ROW_HEIGHT - boxSize) / 2;
+            Gfx::DrawRectFilled(boxX, boxY, boxSize, boxSize, Gfx::COLOR_BACKGROUND);
+            if (isCheckSelected) {
+                Gfx::DrawRectFilled(boxX + 4, boxY + 4, boxSize - 8, boxSize - 8,
+                                    Gfx::COLOR_HIGHLIGHTED);
+            }
+            Gfx::DrawRectFilled(boxX, boxY, boxSize, 2, Gfx::COLOR_WHITE);
+            Gfx::DrawRectFilled(boxX, boxY + boxSize - 2, boxSize, 2, Gfx::COLOR_WHITE);
+            Gfx::DrawRectFilled(boxX, boxY, 2, boxSize, Gfx::COLOR_WHITE);
+            Gfx::DrawRectFilled(boxX + boxSize - 2, boxY, 2, boxSize, Gfx::COLOR_WHITE);
+        }
+
+        const SDL_Color nameColor = isSelected ? Gfx::COLOR_WHITE
+                                 : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_TEXT);
+        const SDL_Color detailColor = isSelected ? Gfx::COLOR_WHITE
+                                   : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_WHITE);
+
+        DrawEntryIcon(entry, iconX, y + LIST_ROW_HEIGHT / 2, 40, detailColor);
+
+        const bool liveRenaming = active && (i == mLiveRenameIndex);
+        const std::string& shownName = liveRenaming ? mLiveRenameName : entry.displayName;
+        const std::string truncatedName =
+            Gfx::TruncateToWidth(shownName, NAME_FONT_SIZE, nameMaxWidth);
+        Gfx::Print(textX, y + 20, NAME_FONT_SIZE, nameColor, truncatedName,
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+
+        if (liveRenaming && (SDL_GetTicks() / 500) % 2 == 0) {
+            const int caretX = textX + Gfx::GetTextWidth(NAME_FONT_SIZE, truncatedName);
+            Gfx::DrawRectFilled(caretX + 1, y + 20 - NAME_FONT_SIZE / 2, 3, NAME_FONT_SIZE,
+                                Gfx::COLOR_WHITE);
+        }
+
+        if (showDate) {
+            Gfx::Print(dateRight, y + 20, DATE_FONT_SIZE, detailColor,
+                       entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        }
+        if (showSize && !entry.isDirectory) {
+            Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
+                       entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        }
+
+        y += LIST_ROW_HEIGHT;
+    }
+}
+
+void FileManagerScreen::DrawActivePaneBorder() {
+    constexpr int kThickness = 4;
+    const int divider = ClampedSplitDividerX();
+    const int top = TOP_BAR_HEIGHT - 5;
+    const int bottom = static_cast<int>(Gfx::SCREEN_HEIGHT) - BOTTOM_BAR_HEIGHT;
+    const bool leftPane = (mSplitPane == 0);
+    const int x = leftPane ? 0 : divider + 2;
+    const int width = leftPane ? divider - 2
+                               : static_cast<int>(Gfx::SCREEN_WIDTH) - divider - 2;
+    const int height = bottom - top;
+
+    Gfx::DrawRectFilled(x, top, width, kThickness, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(x, top + height - kThickness, width, kThickness, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(x, top, kThickness, height, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(x + width - kThickness, top, kThickness, height, Gfx::COLOR_WHITE);
+}
+
+void FileManagerScreen::DrawSplitDivider() {
+    const int divider = ClampedSplitDividerX();
+    const int top = TOP_BAR_HEIGHT;
+    const int bottom = static_cast<int>(Gfx::SCREEN_HEIGHT) - BOTTOM_BAR_HEIGHT;
+
+    Gfx::DrawRectFilled(divider - 2, top, 4, bottom - top, Gfx::COLOR_BARS);
+
+    const int gripY = (top + bottom) / 2 - 50;
+    Gfx::DrawRectFilled(divider - 8, gripY, 17, 100, Gfx::COLOR_HIGHLIGHTED);
+    for (int i = 0; i < 3; i++) {
+        Gfx::DrawRectFilled(divider - 3, gripY + 18 + i * 24, 7, 3, Gfx::COLOR_ALT_TEXT);
+    }
+
+}
 
 bool FileManagerScreen::IsTextFile(const std::string& filename) {
     std::string lower = filename;
@@ -1359,54 +1702,54 @@ static const char* ExtractMenuLabel(const std::string& fileName) {
         : "Extract ZIP";
 }
 
-bool FileManagerScreen::CanExtractSelectedEntry() const {
+bool FileManagerScreen::CanExtractSelectedEntry() {
     if (mSelectionMode) {
         return false;
     }
     
-    const auto& entries = mFileManager.GetEntries();
-    if (entries.empty() || mSelectedIndex >= entries.size()) {
+    const auto& entries = CurrentManager().GetEntries();
+    if (entries.empty() || CurrentSelection() >= entries.size()) {
         return false;
     }
     
-    const FileEntry& entry = entries[mSelectedIndex];
+    const FileEntry& entry = entries[CurrentSelection()];
     return !entry.isDirectory && ArchiveExtractor::IsArchive(entry.name);
 }
 
-bool FileManagerScreen::CanDeleteInCurrentPath() const {
-    const std::string& path = mFileManager.GetCurrentPath();
+bool FileManagerScreen::CanDeleteInCurrentPath() {
+    const std::string& path = CurrentManager().GetCurrentPath();
     if (IsEntryRestrictedPath(path)) {
         return false;
     }
     return !path.empty() && path != "/";
 }
 
-bool FileManagerScreen::CanRenameInCurrentPath() const {
-    const std::string& path = mFileManager.GetCurrentPath();
+bool FileManagerScreen::CanRenameInCurrentPath() {
+    const std::string& path = CurrentManager().GetCurrentPath();
     if (IsEntryRestrictedPath(path)) {
         return false;
     }
     return !path.empty() && path != "/";
 }
 
-bool FileManagerScreen::CanSelectInCurrentPath() const {
-    const std::string& path = mFileManager.GetCurrentPath();
+bool FileManagerScreen::CanSelectInCurrentPath() {
+    const std::string& path = CurrentManager().GetCurrentPath();
     if (IsEntryRestrictedPath(path)) {
         return false;
     }
     return !path.empty() && path != "/";
 }
 
-bool FileManagerScreen::CanPasteInCurrentPath() const {
-    const std::string& path = mFileManager.GetCurrentPath();
+bool FileManagerScreen::CanPasteInCurrentPath() {
+    const std::string& path = CurrentManager().GetCurrentPath();
     if (IsEntryRestrictedPath(path)) {
         return false;
     }
     return !path.empty() && path != "/";
 }
 
-bool FileManagerScreen::CanCreateInCurrentPath() const {
-    const std::string& path = mFileManager.GetCurrentPath();
+bool FileManagerScreen::CanCreateInCurrentPath() {
+    const std::string& path = CurrentManager().GetCurrentPath();
     if (IsEntryRestrictedPath(path)) {
         return false;
     }
@@ -1415,7 +1758,7 @@ bool FileManagerScreen::CanCreateInCurrentPath() const {
 
 void FileManagerScreen::DrawContextMenu() {
     bool canExtract = CanExtractSelectedEntry();
-    int optionCount = mSelectionMode ? 5 : (canExtract ? 9 : 8);
+    int optionCount = ContextMenuOptionCount();
     const ButtonRect menu = ContextMenuPanelRect(optionCount);
     int menuWidth = menu.w;
     int menuHeight = menu.h;
@@ -1446,8 +1789,8 @@ void FileManagerScreen::DrawContextMenu() {
     const int selectionDeleteItemIndex = 2;
     
     std::string extractLabel;
-    if (canExtract) {
-        extractLabel = ExtractMenuLabel(mFileManager.GetEntries()[mSelectedIndex].name);
+    if (canExtract && CurrentSelection() < CurrentManager().GetEntries().size()) {
+        extractLabel = ExtractMenuLabel(CurrentManager().GetEntries()[CurrentSelection()].name);
     }
     
     Gfx::Print(menuX + menuWidth / 2, menuY + 15, 26, Gfx::COLOR_WHITE,
@@ -1458,8 +1801,11 @@ void FileManagerScreen::DrawContextMenu() {
     
     for (int i = 0; i < optionCount; i++) {
         std::string label;
+        const int splitItemIndex = SplitMenuItemIndex();
         if (mSelectionMode) {
             label = selectionItems[i];
+        } else if (i == splitItemIndex) {
+            label = mSplitActive ? "Close Split" : "Split";
         } else if (i == extractItemIndex) {
             label = extractLabel;
         } else {
@@ -1502,29 +1848,29 @@ void FileManagerScreen::DrawContextMenu() {
 }
 
 void FileManagerScreen::BeginNewEntry(bool directory) {
-    const std::string currentPath = mFileManager.GetCurrentPath();
+    const std::string currentPath = CurrentManager().GetCurrentPath();
     const std::string defaultName =
         FileManager::GenerateUniqueName(currentPath, directory ? "New Folder" : "New File");
     const std::string fullPath = FileManager::JoinPath(currentPath, defaultName);
 
-    const bool created = directory ? mFileManager.CreateDirectory(fullPath)
-                                   : mFileManager.CreateFile(fullPath);
+    const bool created = directory ? CurrentManager().CreateDirectory(fullPath)
+                                   : CurrentManager().CreateFile(fullPath);
     if (!created) {
         WHBLogPrintf("Create failed: %s", fullPath.c_str());
         return;
     }
 
-    mFileManager.ScanDirectory(currentPath);
-    const auto& entries = mFileManager.GetEntries();
-    mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+    RefreshPanes();
+    const auto& entries = CurrentManager().GetEntries();
+    CurrentSelection() = entries.empty() ? 0 : entries.size() - 1;
     for (size_t i = 0; i < entries.size(); i++) {
         if (entries[i].path == fullPath) {
-            mSelectedIndex = i;
+            CurrentSelection() = i;
             break;
         }
     }
 
-    mLiveRenameIndex = mSelectedIndex;
+    mLiveRenameIndex = CurrentSelection();
     mLiveRenameName  = defaultName;
 
     Keyboard::RequestKeyboard(
@@ -1534,11 +1880,11 @@ void FileManagerScreen::BeginNewEntry(bool directory) {
             mLiveRenameIndex = static_cast<size_t>(-1);
             mLiveRenameName.clear();
             if (!confirmed) {
-                mFileManager.DeleteEntry(fullPath, directory);
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
-                const auto& remaining = mFileManager.GetEntries();
-                if (mSelectedIndex >= remaining.size()) {
-                    mSelectedIndex = remaining.empty() ? 0 : remaining.size() - 1;
+                CurrentManager().DeleteEntry(fullPath, directory);
+                RefreshPanes();
+                const auto& remaining = CurrentManager().GetEntries();
+                if (CurrentSelection() >= remaining.size()) {
+                    CurrentSelection() = remaining.empty() ? 0 : remaining.size() - 1;
                 }
                 return;
             }
@@ -1571,7 +1917,7 @@ void FileManagerScreen::BeginNewEntry(bool directory) {
 }
 
 void FileManagerScreen::CreateNewFile(const std::string& filename) {
-    std::string fullPath = FileManager::JoinPath(mFileManager.GetCurrentPath(), filename);
+    std::string fullPath = FileManager::JoinPath(CurrentManager().GetCurrentPath(), filename);
     
     // Never truncate an existing file without asking first
     if (FileManager::PathExists(fullPath)) {
@@ -1579,13 +1925,13 @@ void FileManagerScreen::CreateNewFile(const std::string& filename) {
         return;
     }
     
-    if (mFileManager.CreateFile(fullPath)) {
-        mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+    if (CurrentManager().CreateFile(fullPath)) {
+        RefreshPanes();
     }
 }
 
 void FileManagerScreen::CreateNewFolder(const std::string& foldername) {
-    std::string fullPath = FileManager::JoinPath(mFileManager.GetCurrentPath(), foldername);
+    std::string fullPath = FileManager::JoinPath(CurrentManager().GetCurrentPath(), foldername);
     
     // Never silently replace an existing entry with a folder of the same name
     if (FileManager::PathExists(fullPath)) {
@@ -1593,19 +1939,19 @@ void FileManagerScreen::CreateNewFolder(const std::string& foldername) {
         return;
     }
     
-    if (mFileManager.CreateDirectory(fullPath)) {
-        mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+    if (CurrentManager().CreateDirectory(fullPath)) {
+        RefreshPanes();
     }
 }
 
 void FileManagerScreen::AskToOverwrite(PendingAction action, const std::string& existingPath,
                                        const std::string& newName) {
-    mFileManager.ClearApprovedOverwrites();
+    CurrentManager().ClearApprovedOverwrites();
     mPendingOverwriteAction = action;
     mPendingTargetPath = existingPath;
     mPendingTargetName = newName;
     
-    std::string currentPath = mFileManager.GetCurrentPath();
+    std::string currentPath = CurrentManager().GetCurrentPath();
     mPendingDuplicatePath = FileManager::JoinPath(
         currentPath,
         FileManager::GenerateUniqueName(currentPath, BaseName(existingPath)));
@@ -1628,13 +1974,13 @@ void FileManagerScreen::RunPendingAction(PendingAction action, const std::string
             RequestRename(targetPath, targetName);
             break;
         case PendingAction::CreateFile:
-            if (mFileManager.CreateFile(targetPath)) {
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            if (CurrentManager().CreateFile(targetPath)) {
+                RefreshPanes();
             }
             break;
         case PendingAction::CreateFolder:
-            if (mFileManager.CreateDirectory(targetPath)) {
-                mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+            if (CurrentManager().CreateDirectory(targetPath)) {
+                RefreshPanes();
             }
             break;
         case PendingAction::Paste:
@@ -1679,15 +2025,15 @@ void FileManagerScreen::QueuePaste(const std::vector<std::string>& paths,
         return;
     }
     
-    mFileManager.ClearApprovedOverwrites();
+    CurrentManager().ClearApprovedOverwrites();
     ClearPendingOverwrite();
     mPendingOverwriteAction = PendingAction::Paste;
     mPendingTargetPath.clear();
     mPendingTargetName.clear();
     
-    std::string destDir = mFileManager.GetCurrentPath();
+    std::string destDir = CurrentManager().GetCurrentPath();
     for (size_t i = 0; i < mPendingPastePaths.size(); i++) {
-        mFileManager.CollectPasteConflicts(mPendingPastePaths[i], destDir, mPendingPasteIsDirectories[i],
+        CurrentManager().CollectPasteConflicts(mPendingPastePaths[i], destDir, mPendingPasteIsDirectories[i],
                                            mPendingOverwritePaths);
     }
     
@@ -1703,7 +2049,7 @@ void FileManagerScreen::QueuePaste(const std::vector<std::string>& paths,
 bool FileManagerScreen::PerformPaste() {
     bool cancelled = false;
     bool anySucceeded = false;
-    std::string destDir = mFileManager.GetCurrentPath();
+    std::string destDir = CurrentManager().GetCurrentPath();
     
     for (size_t i = 0; i < mPendingPastePaths.size(); i++) {
         const std::string& srcPath = mPendingPastePaths[i];
@@ -1717,19 +2063,19 @@ bool FileManagerScreen::PerformPaste() {
         Draw();
         Gfx::Render();
         
-        mFileManager.SetCopyProgressCallback([this](uint64_t copied, uint64_t total) {
+        CurrentManager().SetCopyProgressCallback([this](uint64_t copied, uint64_t total) {
             mCopyProgressBytes = copied; mCopyProgressTotal = total;
             Draw(); Gfx::Render();
         });
         
         FileManager::OpResult result;
         if (mPendingPasteIsMove) {
-            result = mFileManager.MoveEntry(srcPath, destDir, isDir);
+            result = CurrentManager().MoveEntry(srcPath, destDir, isDir);
         } else {
-            result = mFileManager.PasteEntry(srcPath, destDir, isDir);
+            result = CurrentManager().PasteEntry(srcPath, destDir, isDir);
         }
         
-        mFileManager.SetCopyProgressCallback(nullptr);
+        CurrentManager().SetCopyProgressCallback(nullptr);
         mShowCopyProgressModal = false;
         
         if (result == FileManager::OpResult::Success) {
@@ -1754,13 +2100,13 @@ bool FileManagerScreen::PerformPaste() {
     }
     
     ClearPendingPaste();
-    mFileManager.ClearApprovedOverwrites();
-    
-    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
-    
-    const auto& entries = mFileManager.GetEntries();
-    if (mSelectedIndex >= entries.size()) {
-        mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+    CurrentManager().ClearApprovedOverwrites();
+
+    RefreshPanes();
+
+    const auto& entries = CurrentManager().GetEntries();
+    if (CurrentSelection() >= entries.size()) {
+        CurrentSelection() = entries.empty() ? 0 : entries.size() - 1;
     }
     
     return !cancelled;
@@ -1840,20 +2186,20 @@ void FileManagerScreen::ClearPendingDelete() {
 
 void FileManagerScreen::PerformPendingDelete() {
     for (const auto& path : mPendingDeletePaths) {
-        mFileManager.ApproveBrickDelete(path);
+        CurrentManager().ApproveBrickDelete(path);
     }
     for (size_t i = 0; i < mPendingDeletePaths.size(); i++) {
         mDeletionFileName = mPendingDeleteFileNames[i];
         mShowDeletionModal = true;
         Draw();
         Gfx::Render();
-        if (!mFileManager.DeleteEntry(mPendingDeletePaths[i], mPendingDeleteIsDirectories[i])) {
+        if (!CurrentManager().DeleteEntry(mPendingDeletePaths[i], mPendingDeleteIsDirectories[i])) {
             WHBLogPrintf("Delete failed: %s", mPendingDeletePaths[i].c_str());
         }
         mShowDeletionModal = false;
     }
-    mFileManager.ClearApprovedBrickDeletes();
-    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+    CurrentManager().ClearApprovedBrickDeletes();
+    RefreshPanes();
     ClearPendingDelete();
 }
 
@@ -1904,7 +2250,7 @@ void FileManagerScreen::CancelPendingBrickAction() {
     if (mBrickWarningAction == BrickWarningAction::Rename) {
         mPendingRenamePath.clear();
         mPendingRenameName.clear();
-        mFileManager.ClearApprovedOverwrites();
+        CurrentManager().ClearApprovedOverwrites();
     } else {
         ClearPendingDelete();
     }
@@ -1925,11 +2271,11 @@ void FileManagerScreen::RequestRename(const std::string& oldPath, const std::str
 
 void FileManagerScreen::PerformRename(const std::string& oldPath, const std::string& newName) {
     if (IsBrickSensitivePath(oldPath)) {
-        mFileManager.ApproveBrickRename(oldPath);
+        CurrentManager().ApproveBrickRename(oldPath);
     }
-    bool renamed = mFileManager.RenameEntry(oldPath, newName);
-    mFileManager.ClearApprovedBrickRenames();
-    mFileManager.ClearApprovedOverwrites();
+    bool renamed = CurrentManager().RenameEntry(oldPath, newName);
+    CurrentManager().ClearApprovedBrickRenames();
+    CurrentManager().ClearApprovedOverwrites();
     mPendingRenamePath.clear();
     mPendingRenameName.clear();
     mBrickWarningAction = BrickWarningAction::Delete;
@@ -1937,7 +2283,7 @@ void FileManagerScreen::PerformRename(const std::string& oldPath, const std::str
         WHBLogPrintf("Rename failed: %s", oldPath.c_str());
         return;
     }
-    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
+    RefreshPanes();
 }
 
 void FileManagerScreen::DrawBrickWarningModal() {
@@ -2145,7 +2491,7 @@ bool FileManagerScreen::ScanDirectoryWithModal(const std::string& path) {
     mLoadingStartTime = OSGetSystemTime();
     mShowLoadingModal = false;
     
-    mFileManager.SetProgressCallback([this]() {
+    CurrentManager().SetProgressCallback([this]() {
         uint64_t currentTime = OSGetSystemTime();
         uint64_t elapsedMs = OSTicksToMilliseconds(currentTime - mLoadingStartTime);
         
@@ -2156,9 +2502,9 @@ bool FileManagerScreen::ScanDirectoryWithModal(const std::string& path) {
         }
     });
     
-    bool result = mFileManager.ScanDirectory(path);
+    bool result = CurrentManager().ScanDirectory(path);
     
-    mFileManager.SetProgressCallback(nullptr);
+    CurrentManager().SetProgressCallback(nullptr);
     
     mShowLoadingModal = false;
     
@@ -2368,7 +2714,7 @@ void FileManagerScreen::ExtractArchiveEntry(const FileEntry& entry) {
         return;
     }
     
-    std::string destination = FileManager::JoinPath(mFileManager.GetCurrentPath(), folderName);
+    std::string destination = FileManager::JoinPath(CurrentManager().GetCurrentPath(), folderName);
     if (FileManager::PathExists(destination)) {
         ShowMessage("Extract Failed", "The folder " + folderName + " already exists.");
         return;
@@ -2402,17 +2748,17 @@ void FileManagerScreen::ExtractArchiveEntry(const FileEntry& entry) {
         if (error.empty()) {
             error = "The archive could not be extracted.";
         }
-        mFileManager.DeleteEntry(destination, true);
+        CurrentManager().DeleteEntry(destination, true);
     }
     
-    mFileManager.ScanDirectory(mFileManager.GetCurrentPath());
-    
+    RefreshPanes();
+
     if (extracted) {
-        const auto& entries = mFileManager.GetEntries();
+        const auto& entries = CurrentManager().GetEntries();
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i].isDirectory && entries[i].name == folderName) {
-                mSelectedIndex = i;
-                mScrollOffset = 0;
+                CurrentSelection() = i;
+                CurrentScroll() = 0;
                 break;
             }
         }

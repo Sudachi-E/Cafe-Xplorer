@@ -33,6 +33,8 @@ public:
     static void SetBgmEnabled(bool enabled);
     static bool GetBrickWarningEnabled();
     static void SetBrickWarningEnabled(bool enabled);
+    static int GetSplitDividerX();
+    static void SetSplitDividerX(int x);
     
 private:
     static bool sFullFilesystemAccess;
@@ -43,6 +45,7 @@ private:
     static bool sSfxEnabled;
     static bool sBgmEnabled;
     static bool sBrickWarningEnabled;
+    static int sSplitDividerX;
     static bool sInitialized;
     static std::string GetSettingsPath();
     static std::string GetSavePath();

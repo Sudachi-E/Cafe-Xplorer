@@ -1,4 +1,5 @@
 #include "Settings.hpp"
+#include <cstdlib>
 #include <fstream>
 #include <whb/log.h>
 #include <sys/stat.h>
@@ -12,6 +13,7 @@ KeyboardType Settings::sKeyboardType = KeyboardType::System;
 bool Settings::sSfxEnabled = true;
 bool Settings::sBgmEnabled = true;
 bool Settings::sBrickWarningEnabled = true;
+int Settings::sSplitDividerX = 0;
 bool Settings::sInitialized = false;
 
 std::string Settings::GetSettingsPath() {
@@ -85,6 +87,10 @@ void Settings::Load() {
             std::string value = line.substr(22);
             sBrickWarningEnabled = (value == "1" || value == "true");
             WHBLogPrintf("Loaded setting: brick_warning_enabled = %d", sBrickWarningEnabled);
+        } else if (line.find("split_divider_x=") == 0) {
+            std::string value = line.substr(16);
+            sSplitDividerX = std::atoi(value.c_str());
+            WHBLogPrintf("Loaded setting: split_divider_x = %d", sSplitDividerX);
         }
     }
     
@@ -108,6 +114,7 @@ void Settings::Save() {
     file << "sfx_enabled=" << (sSfxEnabled ? "1" : "0") << std::endl;
     file << "bgm_enabled=" << (sBgmEnabled ? "1" : "0") << std::endl;
     file << "brick_warning_enabled=" << (sBrickWarningEnabled ? "1" : "0") << std::endl;
+    file << "split_divider_x=" << sSplitDividerX << std::endl;
     file.close();
 
     WHBLogPrintf("Settings saved successfully to: %s", settingsPath.c_str());
@@ -193,4 +200,13 @@ bool Settings::GetBrickWarningEnabled() {
 
 void Settings::SetBrickWarningEnabled(bool enabled) {
     sBrickWarningEnabled = enabled;
+}
+
+int Settings::GetSplitDividerX() {
+    if (!sInitialized) Initialize();
+    return sSplitDividerX;
+}
+
+void Settings::SetSplitDividerX(int x) {
+    sSplitDividerX = x;
 }
