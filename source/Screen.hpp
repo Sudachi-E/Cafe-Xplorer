@@ -34,7 +34,7 @@ public:
     };
 
 protected:
-    static void DrawTopBar(const char *title);
+    static void DrawTopBar(const char *title, const char *centerInfo = nullptr);
     static void DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
                               int highlightedHint = -1);
     static std::vector<HintBox> BottomBarHints(const char *leftHint, const char *centerHint,

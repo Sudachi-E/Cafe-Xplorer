@@ -164,9 +164,10 @@ std::vector<Screen::HintBox> Screen::CenteredHints(const char *hint, int centerX
     return boxes;
 }
 
-void Screen::DrawTopBar(const char *title) {
+void Screen::DrawTopBar(const char *title, const char *centerInfo) {
     constexpr int TITLE_SIZE = 35;
     constexpr int CLOCK_SIZE = 30;
+    constexpr int INFO_SIZE  = 30;
     constexpr int MARGIN     = 40;
 
     Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, TOP_BAR_HEIGHT, Gfx::COLOR_BARS);
@@ -193,10 +194,26 @@ void Screen::DrawTopBar(const char *title) {
     Gfx::Print(sTopBarClockLeft, 40, CLOCK_SIZE, Gfx::COLOR_ALT_TEXT,
                clockText, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
 
+    int infoLeft = 0;
+    if (centerInfo && centerInfo[0] != '\0') {
+        const int centerX   = static_cast<int>(Gfx::SCREEN_WIDTH) / 2;
+        const int infoWidth = Gfx::GetTextWidth(INFO_SIZE, centerInfo);
+        Gfx::Print(centerX, 40, INFO_SIZE, Gfx::COLOR_ALT_TEXT, centerInfo,
+                   Gfx::ALIGN_CENTER | Gfx::ALIGN_VERTICAL);
+        infoLeft = centerX - infoWidth / 2;
+    }
+
     if (title) {
-        Gfx::Print(MARGIN, 40, TITLE_SIZE, Gfx::COLOR_TEXT,
-                   Gfx::TruncateToWidth(title, TITLE_SIZE, sTopBarClockLeft - MARGIN - 60),
-                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        int titleWidth = sTopBarClockLeft - MARGIN - 60;
+        if (infoLeft > 0 && infoLeft - MARGIN - 40 < titleWidth) {
+            titleWidth = infoLeft - MARGIN - 40;
+        }
+        // keeps the whole text when the budget is tiny
+        if (titleWidth >= 60) {
+            Gfx::Print(MARGIN, 40, TITLE_SIZE, Gfx::COLOR_TEXT,
+                       Gfx::TruncateToWidth(title, TITLE_SIZE, titleWidth),
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        }
     }
 }
 

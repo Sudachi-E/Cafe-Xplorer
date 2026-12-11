@@ -17,6 +17,7 @@ struct FileEntry {
     std::string sizeText;
     time_t modifiedTime = 0;
     std::string dateText;
+    std::string spaceText;
 };
 
 class FileManager {
@@ -57,6 +58,10 @@ public:
     static bool PathExists(const std::string& path, bool* isDirectory = nullptr);
 
     static std::string JoinPath(const std::string& dir, const std::string& name);
+
+    static uint32_t VolumeSpaceVersion();
+
+    static std::string VolumeSpaceText(const std::string& path);
 
     static std::string GenerateUniqueName(const std::string& dir, const std::string& filename);
 

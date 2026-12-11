@@ -195,7 +195,19 @@ void FileManagerScreen::Draw() {
     
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
     
-    DrawTopBar(CurrentManager().GetCurrentPath().c_str());
+    const std::string topBarPath = CurrentManager().GetCurrentPath();
+    std::string topBarSpace;
+    
+    if (topBarPath != "/") {
+        std::string topBarSpacePath = topBarPath;
+        const std::vector<FileEntry>& topBarEntries = CurrentManager().GetEntries();
+        const size_t topBarSelection = CurrentSelection();
+        if (topBarSelection < topBarEntries.size()) {
+            topBarSpacePath = topBarEntries[topBarSelection].path;
+        }
+        topBarSpace = FileManager::VolumeSpaceText(topBarSpacePath);
+    }
+    DrawTopBar(topBarPath.c_str(), topBarSpace.c_str());
 
     if (mSelectionMode) {
         std::ostringstream sel;
@@ -673,6 +685,12 @@ bool FileManagerScreen::Update(Input &input) {
                                mGifViewer || mPdfViewer || mVideoPlayer ||
                                mAudioPlayer || mArchiveViewer;
     if (!subScreenOpen) {
+        const uint32_t spaceVersion = FileManager::VolumeSpaceVersion();
+        if (spaceVersion != mVolumeSpaceVersion) {
+            mVolumeSpaceVersion = spaceVersion;
+            RefreshPanes();
+        }
+
         const FilesystemManager::SdCardEvent sdEvent = FilesystemManager::PollSdCard();
         if (sdEvent == FilesystemManager::SdCardEvent::Removed) {
             mSdCardRemoved = true;
@@ -1523,18 +1541,29 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
     const int paneRight = paneX + paneWidth;
     const int dateColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, DATE_TEXT_SAMPLE);
     const int sizeColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.9 MB");
+    const int spaceColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.99 GB free / 999.99 GB");
+    bool hasVolumeSpace = false;
+    for (size_t i = scrollOffset;
+         i < entries.size() && i < scrollOffset + static_cast<size_t>(visibleItems); i++) {
+        if (!entries[i].spaceText.empty()) {
+            hasVolumeSpace = true;
+            break;
+        }
+    }
+    const int detailColumnWidth = hasVolumeSpace ? std::max(sizeColumnWidth, spaceColumnWidth)
+                                                 : sizeColumnWidth;
     const bool showSize = paneWidth >= 560;
     const bool showDate = paneWidth >= 820;
     const int sizeRight = std::min(paneRight - 30, static_cast<int>(Gfx::SCREEN_WIDTH) - 60);
     const int dateRight = showDate
-        ? std::min(DATE_COLUMN_X, paneRight - 20 - (showSize ? sizeColumnWidth + 40 : 0))
+        ? std::min(DATE_COLUMN_X, paneRight - 20 - (showSize ? detailColumnWidth + 40 : 0))
         : paneRight - 20;
     const bool showSelectionBoxes = mSelectionMode && active;
     const int textX = paneX + (showSelectionBoxes ? 108 : 73);
     const int iconX = paneX + (showSelectionBoxes ? 55 : 20);
     const int nameRight = showDate
         ? dateRight - dateColumnWidth - 30
-        : (showSize ? sizeRight - sizeColumnWidth - 30 : paneRight - 24);
+        : (showSize ? sizeRight - detailColumnWidth - 30 : paneRight - 24);
     const int nameMaxWidth = std::max(60, nameRight - textX);
 
     int y = 80;
@@ -1586,7 +1615,10 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
             Gfx::Print(dateRight, y + 20, DATE_FONT_SIZE, detailColor,
                        entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
         }
-        if (showSize && !entry.isDirectory) {
+        if (showSize && !entry.spaceText.empty()) {
+            Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
+                       entry.spaceText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        } else if (showSize && !entry.isDirectory) {
             Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
                        entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
         }

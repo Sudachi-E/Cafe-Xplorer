@@ -7,19 +7,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <map>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <vector>
 #include <whb/log.h>
 #include <cerrno>
+#include <cstring>
+#include <sys/statvfs.h>
+#include <coreinit/filesystem_fsa.h>
+#include <coreinit/thread.h>
+#include <coreinit/time.h>
+#include <mocha/mocha.h>
 
-static std::string FormatSizeText(size_t bytes) {
-    const char* units[] = {"B", "KB", "MB", "GB"};
+static std::string FormatSizeText(uint64_t bytes) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
     int unitIndex = 0;
     double size = static_cast<double>(bytes);
 
-    while (size >= 1024.0 && unitIndex < 3) {
+    while (size >= 1024.0 && unitIndex < 4) {
         size /= 1024.0;
         unitIndex++;
     }
@@ -46,6 +53,182 @@ static void PopulateFileEntryDisplay(FileEntry& fileEntry) {
     fileEntry.displayName = fileEntry.name;
     fileEntry.sizeText = fileEntry.isDirectory ? std::string() : FormatSizeText(fileEntry.size);
     fileEntry.dateText = FormatDateText(fileEntry.modifiedTime);
+}
+
+static FSAClientHandle SpaceQueryClient() {
+    static FSAClientHandle sClient = -1;
+    if (sClient < 0) {
+        sClient = FSAAddClient(nullptr);
+        if (sClient >= 0) {
+            Mocha_UnlockFSClientEx(sClient);
+        }
+    }
+    return sClient;
+}
+
+static bool QueryFsaVolumeSpace(const char* mountPath, uint64_t& freeBytes, uint64_t& totalBytes) {
+    FSAClientHandle client = SpaceQueryClient();
+    if (client < 0) {
+        return false;
+    }
+
+    FSADeviceInfo deviceInfo;
+    memset(&deviceInfo, 0, sizeof(deviceInfo));
+    uint64_t freeSpace = 0;
+    if (FSAGetFreeSpaceSize(client, mountPath, &freeSpace) < 0) {
+        return false;
+    }
+    if (FSAGetDeviceInfo(client, mountPath, &deviceInfo) < 0 ||
+        deviceInfo.deviceSectorSize == 0 || deviceInfo.deviceSizeInSectors == 0) {
+        return false;
+    }
+
+    freeBytes = freeSpace;
+    totalBytes = deviceInfo.deviceSizeInSectors * deviceInfo.deviceSectorSize;
+    return totalBytes > 0;
+}
+
+static constexpr const char* kSdVolumeRealPath  = "storage_sd:/";
+static constexpr const char* kSdVolumeMountPath = "/vol/external01";
+
+static OSThread       sSdSpaceThread;
+static uint8_t        sSdSpaceStack[32 * 1024];
+static volatile bool  sSdSpaceStarted  = false;
+static volatile bool  sSdSpaceReady    = false;
+static uint64_t       sSdFreeBytes     = 0;
+static uint64_t       sSdTotalBytes    = 0;
+static volatile uint32_t sVolumeSpaceVersion = 0;
+
+static int SdSpaceQueryThread(int, const char*[]) {
+    uint64_t freeBytes  = 0;
+    uint64_t totalBytes = 0;
+    const bool ok = QueryFsaVolumeSpace(kSdVolumeMountPath, freeBytes, totalBytes);
+    if (ok) {
+        sSdFreeBytes  = freeBytes;
+        sSdTotalBytes = totalBytes;
+    }
+    sSdSpaceReady   = true;
+    sVolumeSpaceVersion = sVolumeSpaceVersion + 1;
+    WHBLogPrintf("[space] SD volume space query %s: %llu free / %llu total",
+                 ok ? "ok" : "failed",
+                 (unsigned long long)freeBytes, (unsigned long long)totalBytes);
+    return 0;
+}
+
+static void StartSdSpaceQuery() {
+    if (sSdSpaceStarted) {
+        return;
+    }
+    sSdSpaceStarted = true;
+    if (!OSCreateThread(&sSdSpaceThread, (OSThreadEntryPointFn)SdSpaceQueryThread, 0, nullptr,
+                        sSdSpaceStack + sizeof(sSdSpaceStack), sizeof(sSdSpaceStack), 16,
+                        OS_THREAD_ATTRIB_DETACHED)) {
+        WHBLogPrintf("[space] could not start the SD volume space query");
+        return;
+    }
+    OSResumeThread(&sSdSpaceThread);
+}
+
+static void PopulateVolumeSpace(FileEntry& fileEntry) {
+    if (!fileEntry.isDirectory) {
+        return;
+    }
+
+    const std::string realPath = PathConverter::ToRealPath(fileEntry.path);
+    if (realPath.size() < 2 || realPath.compare(realPath.size() - 2, 2, ":/") != 0) {
+        return;
+    }
+
+    if (realPath == kSdVolumeRealPath) {
+        StartSdSpaceQuery();
+        if (!sSdSpaceReady || sSdTotalBytes == 0) {
+            return;
+        }
+        fileEntry.spaceText = FormatSizeText(sSdFreeBytes) + " free / " +
+                              FormatSizeText(sSdTotalBytes);
+        return;
+    }
+
+    struct statvfs vfs;
+    memset(&vfs, 0, sizeof(vfs));
+    if (statvfs(realPath.c_str(), &vfs) != 0 || vfs.f_frsize == 0 || vfs.f_blocks == 0) {
+        return;
+    }
+
+    const uint64_t totalBytes = static_cast<uint64_t>(vfs.f_blocks) *
+                                static_cast<uint64_t>(vfs.f_frsize);
+    if (totalBytes == 0) {
+        return;
+    }
+    const uint64_t freeBlocks = std::max(vfs.f_bfree, vfs.f_bavail);
+    const uint64_t freeBytes = static_cast<uint64_t>(freeBlocks) *
+                               static_cast<uint64_t>(vfs.f_frsize);
+
+    fileEntry.spaceText = FormatSizeText(freeBytes) + " free / " + FormatSizeText(totalBytes);
+}
+
+namespace {
+
+struct VolumeSpaceTextCache {
+    std::string text;
+    uint64_t    tick = 0;
+};
+
+std::map<std::string, VolumeSpaceTextCache> sVolumeSpaceTextCache;
+
+uint64_t SpaceCacheNow() {
+    return OSTicksToMilliseconds(OSGetSystemTime());
+}
+
+std::string ComputeVolumeSpaceText(const std::string& volumeRealPath) {
+    if (volumeRealPath == kSdVolumeRealPath) {
+        StartSdSpaceQuery();
+        if (!sSdSpaceReady || sSdTotalBytes == 0) {
+            return std::string();
+        }
+        return FormatSizeText(sSdFreeBytes) + " free / " + FormatSizeText(sSdTotalBytes);
+    }
+
+    struct statvfs vfs;
+    memset(&vfs, 0, sizeof(vfs));
+    if (statvfs(volumeRealPath.c_str(), &vfs) != 0 || vfs.f_frsize == 0 || vfs.f_blocks == 0) {
+        return std::string();
+    }
+
+    const uint64_t totalBytes = static_cast<uint64_t>(vfs.f_blocks) *
+                                static_cast<uint64_t>(vfs.f_frsize);
+    if (totalBytes == 0) {
+        return std::string();
+    }
+    const uint64_t freeBlocks = std::max(vfs.f_bfree, vfs.f_bavail);
+    const uint64_t freeBytes = static_cast<uint64_t>(freeBlocks) *
+                               static_cast<uint64_t>(vfs.f_frsize);
+    return FormatSizeText(freeBytes) + " free / " + FormatSizeText(totalBytes);
+}
+
+}
+
+std::string FileManager::VolumeSpaceText(const std::string& path) {
+    const std::string realPath = PathConverter::ToRealPath(path);
+
+    std::string volumeRealPath = kSdVolumeRealPath;
+    const size_t deviceSeparator = realPath.find(":/");
+    if (deviceSeparator != std::string::npos) {
+        volumeRealPath = realPath.substr(0, deviceSeparator + 2);
+    }
+
+    VolumeSpaceTextCache& cached = sVolumeSpaceTextCache[volumeRealPath];
+    const uint64_t now = SpaceCacheNow();
+    const uint64_t maxAge = cached.text.empty() ? 1000 : 5000;
+    if (cached.tick == 0 || now < cached.tick || now - cached.tick >= maxAge) {
+        cached.tick = now;
+        cached.text = ComputeVolumeSpaceText(volumeRealPath);
+    }
+    return cached.text;
+}
+
+uint32_t FileManager::VolumeSpaceVersion() {
+    return sVolumeSpaceVersion;
 }
 
 std::string FileManager::JoinPath(const std::string& dir, const std::string& name) {
@@ -118,6 +301,7 @@ bool FileManager::ScanDirectory(const std::string& path) {
                 fileEntry.isDirectory = true;
                 fileEntry.size = 0;
                 PopulateFileEntryDisplay(fileEntry);
+                PopulateVolumeSpace(fileEntry);
                 mEntries.push_back(fileEntry);
             }
             
@@ -150,6 +334,7 @@ bool FileManager::ScanDirectory(const std::string& path) {
                 fileEntry.isDirectory = true;
                 fileEntry.size = 0;
                 PopulateFileEntryDisplay(fileEntry);
+                PopulateVolumeSpace(fileEntry);
                 mEntries.push_back(fileEntry);
             }
             
@@ -197,6 +382,7 @@ bool FileManager::ScanDirectory(const std::string& path) {
         }
 
         PopulateFileEntryDisplay(fileEntry);
+        PopulateVolumeSpace(fileEntry);
 
         mEntries.push_back(fileEntry);
     }

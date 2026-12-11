@@ -39,6 +39,7 @@ private:
     FileManager mFileManager;
     size_t mSelectedIndex;
     size_t mScrollOffset;
+    uint32_t mVolumeSpaceVersion = 0;
 
     FileManager mSplitManager;
     size_t      mSplitSelectedIndex;
