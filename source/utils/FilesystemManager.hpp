@@ -29,6 +29,7 @@ private:
     static int sNtfsUsbDriveIndex;
     static bool sWfsMounted[2];
     static uint64_t sLastPollTick;
+    static uint64_t sLastWfsPollTick;
     static bool sSdMounted;
     static bool sSdAwaitingInsert;
     static int sSdFailCount;

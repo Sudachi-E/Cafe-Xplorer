@@ -108,7 +108,7 @@ namespace Gfx {
             return false;
         }
 
-        sWindow = SDL_CreateWindow("WiiUXplorer", 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0);
+        sWindow = SDL_CreateWindow("CafeXplorer", 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, 0);
         if (!sWindow) {
             TTF_Quit();
             SDL_Quit();

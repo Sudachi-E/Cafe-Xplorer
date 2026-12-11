@@ -12,6 +12,7 @@ int FilesystemManager::sFatUsbDriveIndex = -1;
 int FilesystemManager::sNtfsUsbDriveIndex = -1;
 bool FilesystemManager::sWfsMounted[2] = {false, false};
 uint64_t FilesystemManager::sLastPollTick = 0;
+uint64_t FilesystemManager::sLastWfsPollTick = 0;
 bool FilesystemManager::sSdMounted = false;
 bool FilesystemManager::sSdAwaitingInsert = false;
 int FilesystemManager::sSdFailCount = 0;
@@ -155,24 +156,26 @@ bool FilesystemManager::MountFatUsb() {
     }
 
     WHBLogPrintf("Attempting to mount FAT32 USB drive...");
-    if (FatUsbManager::MountUSBDrive(1)) {
-        sFatUsbDriveIndex = 1;
-        return true;
-    }
-    if (FatUsbManager::MountUSBDrive(2)) {
-        sFatUsbDriveIndex = 2;
-        return true;
+    for (int slot = 1; slot <= 2; slot++) {
+        if (sWfsMounted[slot - 1]) {
+            continue;
+        }
+        if (FatUsbManager::MountUSBDrive(slot)) {
+            sFatUsbDriveIndex = slot;
+            return true;
+        }
     }
     sFatUsbDriveIndex = -1;
 
     WHBLogPrintf("No FAT32 volume found, attempting NTFS...");
-    if (NtfsUsbManager::MountUSBDrive(1)) {
-        sNtfsUsbDriveIndex = 1;
-        return true;
-    }
-    if (NtfsUsbManager::MountUSBDrive(2)) {
-        sNtfsUsbDriveIndex = 2;
-        return true;
+    for (int slot = 1; slot <= 2; slot++) {
+        if (sWfsMounted[slot - 1]) {
+            continue;
+        }
+        if (NtfsUsbManager::MountUSBDrive(slot)) {
+            sNtfsUsbDriveIndex = slot;
+            return true;
+        }
     }
     sNtfsUsbDriveIndex = -1;
 
@@ -295,66 +298,77 @@ bool FilesystemManager::IsNtfsUsbMounted() {
 }
 
 bool FilesystemManager::PollDrives() {
-    uint64_t now = OSTicksToMilliseconds(OSGetSystemTime());
-    bool anyDriveFound = sFatUsbDriveIndex >= 0 || sNtfsUsbDriveIndex >= 0 || sWfsMounted[0] || sWfsMounted[1];
-    uint64_t interval = anyDriveFound ? 3000 : 60000;
-    if (now - sLastPollTick < interval)
-        return false;
-    sLastPollTick = now;
+    const uint64_t now = OSTicksToMilliseconds(OSGetSystemTime());
+    const bool anyDriveFound = sFatUsbDriveIndex >= 0 || sNtfsUsbDriveIndex >= 0 ||
+                               sWfsMounted[0] || sWfsMounted[1];
+    const uint64_t interval = anyDriveFound ? 3000 : 60000;
 
     bool changed = false;
 
-    // Checks mounted FAT32 drive for removal
-    if (sFatUsbDriveIndex >= 0 && !FatUsbManager::ProbeDrive(sFatUsbDriveIndex)) {
-        WHBLogPrintf("[hotplug] FAT32 drive %d removed", sFatUsbDriveIndex);
-        FatUsbManager::UnmountUSBDrive(sFatUsbDriveIndex);
-        PathConverter::RemoveRootDirectory("fat_usb");
-        sFatUsbDriveIndex = -1;
-        changed = true;
-    }
+    if (now - sLastPollTick >= interval) {
+        sLastPollTick = now;
 
-    // Checks mounted NTFS drive for removal
-    if (sNtfsUsbDriveIndex >= 0 && !NtfsUsbManager::IsDriveAlive(sNtfsUsbDriveIndex)) {
-        WHBLogPrintf("[hotplug] NTFS drive %d removed", sNtfsUsbDriveIndex);
-        NtfsUsbManager::UnmountUSBDrive(sNtfsUsbDriveIndex);
-        PathConverter::RemoveRootDirectory("ntfs_usb");
-        sNtfsUsbDriveIndex = -1;
-        changed = true;
-    }
+        // Checks mounted FAT32 drive for removal
+        if (sFatUsbDriveIndex >= 0 && !FatUsbManager::ProbeDrive(sFatUsbDriveIndex)) {
+            WHBLogPrintf("[hotplug] FAT32 drive %d removed", sFatUsbDriveIndex);
+            FatUsbManager::UnmountUSBDrive(sFatUsbDriveIndex);
+            PathConverter::RemoveRootDirectory("fat_usb");
+            sFatUsbDriveIndex = -1;
+            changed = true;
+        }
 
-    // Detect new drive (skip slots where WFS is mounted)
-    if (sFatUsbDriveIndex < 0 && sNtfsUsbDriveIndex < 0) {
-        for (int slot = 1; slot <= 2 && sFatUsbDriveIndex < 0 && sNtfsUsbDriveIndex < 0; slot++) {
-            bool detected = FatUsbManager::ProbeDrive(slot) || NtfsUsbManager::ProbeDrive(slot);
-            if (sWfsMounted[slot - 1] || !detected) {
-                continue;
-            }
+        // Checks mounted NTFS drive for removal
+        if (sNtfsUsbDriveIndex >= 0 && !NtfsUsbManager::IsDriveAlive(sNtfsUsbDriveIndex)) {
+            WHBLogPrintf("[hotplug] NTFS drive %d removed", sNtfsUsbDriveIndex);
+            NtfsUsbManager::UnmountUSBDrive(sNtfsUsbDriveIndex);
+            PathConverter::RemoveRootDirectory("ntfs_usb");
+            sNtfsUsbDriveIndex = -1;
+            changed = true;
+        }
 
-            WHBLogPrintf("[hotplug] drive detected on slot %d, mounting...", slot);
-            if (FatUsbManager::MountUSBDrive(slot)) {
-                sFatUsbDriveIndex = slot;
-                changed = true;
-            } else if (NtfsUsbManager::MountUSBDrive(slot)) {
-                sNtfsUsbDriveIndex = slot;
-                changed = true;
+        // Detect new drive (skip slots where WFS is mounted)
+        if (sFatUsbDriveIndex < 0 && sNtfsUsbDriveIndex < 0) {
+            for (int slot = 1; slot <= 2 && sFatUsbDriveIndex < 0 && sNtfsUsbDriveIndex < 0; slot++) {
+
+                if (sWfsMounted[slot - 1]) {
+                    continue;
+                }
+
+                bool detected = FatUsbManager::ProbeDrive(slot) || NtfsUsbManager::ProbeDrive(slot);
+                if (!detected) {
+                    continue;
+                }
+
+                WHBLogPrintf("[hotplug] drive detected on slot %d, mounting...", slot);
+                if (FatUsbManager::MountUSBDrive(slot)) {
+                    sFatUsbDriveIndex = slot;
+                    changed = true;
+                } else if (NtfsUsbManager::MountUSBDrive(slot)) {
+                    sNtfsUsbDriveIndex = slot;
+                    changed = true;
+                }
             }
         }
     }
 
-    // Check mounted WFS drives for removal
-    const char* wfsNames[] = {"storage_usb01", "storage_usb02"};
-    for (int i = 0; i < 2; i++) {
-        if (!sWfsMounted[i]) continue;
-        std::string testPath = std::string(wfsNames[i]) + ":/";
-        DIR* d = opendir(testPath.c_str());
-        if (d) {
-            closedir(d);
-        } else {
-            WHBLogPrintf("[hotplug] WFS %s removed", wfsNames[i]);
-            Mocha_UnmountFS(wfsNames[i]);
-            PathConverter::RemoveRootDirectory(wfsNames[i]);
-            sWfsMounted[i] = false;
-            changed = true;
+    constexpr uint64_t kWfsPollIntervalMs = 30000;
+    if (now - sLastWfsPollTick >= kWfsPollIntervalMs) {
+        sLastWfsPollTick = now;
+
+        const char* wfsNames[] = {"storage_usb01", "storage_usb02"};
+        for (int i = 0; i < 2; i++) {
+            if (!sWfsMounted[i]) continue;
+            std::string testPath = std::string(wfsNames[i]) + ":/";
+            DIR* d = opendir(testPath.c_str());
+            if (d) {
+                closedir(d);
+            } else {
+                WHBLogPrintf("[hotplug] WFS %s removed", wfsNames[i]);
+                Mocha_UnmountFS(wfsNames[i]);
+                PathConverter::RemoveRootDirectory(wfsNames[i]);
+                sWfsMounted[i] = false;
+                changed = true;
+            }
         }
     }
 

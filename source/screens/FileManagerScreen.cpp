@@ -207,6 +207,7 @@ void FileManagerScreen::Draw() {
         }
         topBarSpace = FileManager::VolumeSpaceText(topBarSpacePath);
     }
+
     DrawTopBar(topBarPath.c_str(), topBarSpace.c_str());
 
     if (mSelectionMode) {
@@ -691,7 +692,9 @@ bool FileManagerScreen::Update(Input &input) {
             RefreshPanes();
         }
 
-        const FilesystemManager::SdCardEvent sdEvent = FilesystemManager::PollSdCard();
+        const FilesystemManager::SdCardEvent sdEvent =
+            FileManager::SdSpaceQueryPending() ? FilesystemManager::SdCardEvent::None
+                                               : FilesystemManager::PollSdCard();
         if (sdEvent == FilesystemManager::SdCardEvent::Removed) {
             mSdCardRemoved = true;
         }
@@ -1540,7 +1543,7 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
 
     const int paneRight = paneX + paneWidth;
     const int dateColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, DATE_TEXT_SAMPLE);
-    const int sizeColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.9 MB");
+    const int sizeColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.99 GB");
     const int spaceColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.99 GB free / 999.99 GB");
     bool hasVolumeSpace = false;
     for (size_t i = scrollOffset;
@@ -1611,6 +1614,11 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
                                 Gfx::COLOR_WHITE);
         }
 
+        // Only the highlighted row is measured, selecting anything else stops the walk.
+        if (isSelected) {
+            FileManager::RequestFolderSize(entry.isDirectory ? entry.path : std::string());
+        }
+
         if (showDate) {
             Gfx::Print(dateRight, y + 20, DATE_FONT_SIZE, detailColor,
                        entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
@@ -1621,6 +1629,12 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
         } else if (showSize && !entry.isDirectory) {
             Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
                        entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        } else if (showSize && entry.isDirectory) {
+            const std::string folderSize = FileManager::FolderSizeText(entry.path);
+            if (!folderSize.empty()) {
+                Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
+                           folderSize, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+            }
         }
 
         y += LIST_ROW_HEIGHT;

@@ -28,7 +28,7 @@ int main(int argc, char const *argv[]) {
     WHBProcInit();
     
     initLogging();
-    WHBLogPrintf("WiiUXplorer starting... (UDP logging enabled)");
+    WHBLogPrintf("CafeXplorer starting... (UDP logging enabled)");
 
     Settings::Initialize();
     
