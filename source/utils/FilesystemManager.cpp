@@ -12,6 +12,10 @@ int FilesystemManager::sFatUsbDriveIndex = -1;
 int FilesystemManager::sNtfsUsbDriveIndex = -1;
 bool FilesystemManager::sWfsMounted[2] = {false, false};
 uint64_t FilesystemManager::sLastPollTick = 0;
+bool FilesystemManager::sSdMounted = false;
+bool FilesystemManager::sSdAwaitingInsert = false;
+int FilesystemManager::sSdFailCount = 0;
+uint64_t FilesystemManager::sLastSdPollTick = 0;
 
 void FilesystemManager::Initialize() {
     if (!sMochaInitialized) {
@@ -130,10 +134,14 @@ void FilesystemManager::MountAllFilesystems() {
             WHBLogPrintf("SD card accessible via storage_sd:/");
             PathConverter::AddRootDirectory("storage_sd");
             PathConverter::AddPathAlias("/fs/vol/external01", "storage_sd:/");
+            sSdMounted = true;
+            sSdAwaitingInsert = false;
         } else {
             WHBLogPrintf("SD card /vol/external01 not accessible via FSA — cleaning up");
             if (!sDevoptabsInitialized)
                 Mocha_UnmountFS("storage_sd");
+            sSdAwaitingInsert = sSdMounted;
+            sSdMounted = false;
         }
     }
 
@@ -171,25 +179,94 @@ bool FilesystemManager::MountFatUsb() {
     return false;
 }
 
-void FilesystemManager::MountSdCard() {
+bool FilesystemManager::MountSdCard() {
     if (!sMochaInitialized) {
         WHBLogPrintf("Cannot mount SD card - Mocha not initialized");
-        return;
+        return false;
     }
 
-    MochaUtilsStatus mountRes = Mocha_MountFS("storage_sd", nullptr, "/vol/external01");
-    if (mountRes == MOCHA_RESULT_SUCCESS || mountRes == MOCHA_RESULT_ALREADY_EXISTS) {
+    auto tryMount = []() -> bool {
+        MochaUtilsStatus mountRes = Mocha_MountFS("storage_sd", nullptr, "/vol/external01");
+        if (mountRes != MOCHA_RESULT_SUCCESS && mountRes != MOCHA_RESULT_ALREADY_EXISTS) {
+            WHBLogPrintf("Mocha_MountFS(storage_sd) failed: %d", mountRes);
+            return false;
+        }
+        DIR* testDir = opendir("storage_sd:/");
+        if (!testDir) return false;
+        closedir(testDir);
+        return true;
+    };
+
+    bool mounted = tryMount();
+    if (!mounted) {
+        Mocha_UnmountFS("storage_sd");
+        mounted = tryMount();
+    }
+    if (!mounted) {
+        WHBLogPrintf("SD card /vol/external01 not accessible via FSA — cleaning up");
+        Mocha_UnmountFS("storage_sd");
+        sSdMounted = false;
+        return false;
+    }
+
+    WHBLogPrintf("SD card accessible via storage_sd:/");
+    PathConverter::AddRootDirectory("storage_sd");
+    PathConverter::AddPathAlias("/fs/vol/external01", "storage_sd:/");
+    sSdMounted = true;
+    sSdAwaitingInsert = false;
+    sSdFailCount = 0;
+    return true;
+}
+
+void FilesystemManager::UnmountSdCard() {
+    WHBLogPrintf("[sd] Unmounting SD card...");
+    PathConverter::RemoveRootDirectory("storage_sd");
+    PathConverter::RemovePathAlias("/fs/vol/external01");
+    if (sMochaInitialized) {
+        MochaUtilsStatus status = Mocha_UnmountFS("storage_sd");
+        if (status != MOCHA_RESULT_SUCCESS) {
+            WHBLogPrintf("[sd] Mocha_UnmountFS(storage_sd) returned %d", status);
+        }
+    }
+    sSdMounted = false;
+}
+
+bool FilesystemManager::IsSdCardMounted() {
+    return sSdMounted;
+}
+
+FilesystemManager::SdCardEvent FilesystemManager::PollSdCard() {
+    uint64_t now = OSTicksToMilliseconds(OSGetSystemTime());
+    if (now - sLastSdPollTick < 1000)
+        return SdCardEvent::None;
+    sLastSdPollTick = now;
+
+    if (sSdMounted) {
         DIR* testDir = opendir("storage_sd:/");
         if (testDir) {
             closedir(testDir);
-            WHBLogPrintf("SD card accessible via storage_sd:/");
-            PathConverter::AddRootDirectory("storage_sd");
-            PathConverter::AddPathAlias("/fs/vol/external01", "storage_sd:/");
-        } else {
-            WHBLogPrintf("SD card /vol/external01 not accessible via FSA — cleaning up");
-            Mocha_UnmountFS("storage_sd");
+            sSdFailCount = 0;
+            return SdCardEvent::None;
         }
+
+        if (++sSdFailCount < 2)
+            return SdCardEvent::None;
+
+        WHBLogPrintf("[sd] SD card removed");
+        UnmountSdCard();
+        sSdAwaitingInsert = true;
+        sSdFailCount = 0;
+        return SdCardEvent::Removed;
     }
+
+    if (!sSdAwaitingInsert)
+        return SdCardEvent::None;
+
+    if (MountSdCard()) {
+        WHBLogPrintf("[sd] SD card inserted — remounted");
+        return SdCardEvent::Inserted;
+    }
+    return SdCardEvent::None;
 }
 
 void FilesystemManager::UnmountFatUsb() {
@@ -310,6 +387,8 @@ void FilesystemManager::UnmountAllFilesystems() {
     Mocha_UnmountFS("storage_usb02"); WHBLogPrintf("[unmount] storage_usb02 done");
     PathConverter::RemovePathAlias("/fs/vol/external01");
     Mocha_UnmountFS("storage_sd"); WHBLogPrintf("[unmount] storage_sd done");
+    sSdMounted = false;
+    sSdAwaitingInsert = false;
     Mocha_UnmountFS("slccmpt01"); WHBLogPrintf("[unmount] slccmpt01 done");
     Mocha_UnmountFS("storage_slc"); WHBLogPrintf("[unmount] storage_slc done");
     Mocha_UnmountFS("storage_mlc"); WHBLogPrintf("[unmount] storage_mlc done");

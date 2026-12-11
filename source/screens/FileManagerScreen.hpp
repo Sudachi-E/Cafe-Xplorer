@@ -108,6 +108,8 @@ private:
     std::string mMessageTitle;
     std::string mMessageText;
 
+    bool mSdCardRemoved = false;
+
     bool mShowFtpModal;
     std::string mFtpIp;
 
@@ -189,6 +191,7 @@ private:
     void DrawLaunchConfirmModal();
     void DrawCopyProgressModal();
     void DrawMessageModal();
+    void DrawSdCardModal();
     void DrawFtpModal();
     void CreateNewFile(const std::string& filename);
     void CreateNewFolder(const std::string& foldername);

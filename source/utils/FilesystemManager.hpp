@@ -3,10 +3,19 @@
 
 class FilesystemManager {
 public:
+    enum class SdCardEvent {
+        None,
+        Removed,
+        Inserted
+    };
+
     static void Initialize();
     static void MountAllFilesystems();
     static bool MountFatUsb();
-    static void MountSdCard();
+    static bool MountSdCard();
+    static void UnmountSdCard();
+    static bool IsSdCardMounted();
+    static SdCardEvent PollSdCard();
     static void UnmountFatUsb();
     static bool IsFatUsbMounted();
     static bool IsNtfsUsbMounted();
@@ -20,4 +29,8 @@ private:
     static int sNtfsUsbDriveIndex;
     static bool sWfsMounted[2];
     static uint64_t sLastPollTick;
+    static bool sSdMounted;
+    static bool sSdAwaitingInsert;
+    static int sSdFailCount;
+    static uint64_t sLastSdPollTick;
 };

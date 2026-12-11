@@ -306,6 +306,10 @@ void FileManagerScreen::Draw() {
         DrawMessageModal();
     }
 
+    if (mSdCardRemoved) {
+        DrawSdCardModal();
+    }
+
     if (mPointerValid && !Keyboard::IsActive()) {
         Gfx::DrawPointerCursor(mPointerX, mPointerY);
     }
@@ -639,9 +643,33 @@ FileManagerScreen::ButtonRect FileManagerScreen::ContextMenuItemRect(const Butto
 }
 
 bool FileManagerScreen::Update(Input &input) {
-    ApplyTouch(input);
-
     ApplyPointer(input);
+
+    const bool subScreenOpen = mSettingsScreen || mTextEditor || mImageViewer ||
+                               mGifViewer || mPdfViewer || mVideoPlayer ||
+                               mAudioPlayer || mArchiveViewer;
+    if (!subScreenOpen) {
+        const FilesystemManager::SdCardEvent sdEvent = FilesystemManager::PollSdCard();
+        if (sdEvent == FilesystemManager::SdCardEvent::Removed) {
+            mSdCardRemoved = true;
+        }
+        if (mSdCardRemoved) {
+            if (sdEvent == FilesystemManager::SdCardEvent::Inserted) {
+                mSdCardRemoved = false;
+                const std::string currentPath = mFileManager.GetCurrentPath();
+                if (!mFileManager.ScanDirectory(currentPath)) {
+                    mVisitedDirStack.clear();
+                    mFileManager.ScanDirectory("/");
+                }
+                mSelectedIndex = 0;
+                mScrollOffset = 0;
+            } else {
+                return true;
+            }
+        }
+    }
+
+    ApplyTouch(input);
 
     if ((input.data.buttons_d & Input::BUTTON_A) != 0 && mPointerHintButton != 0) {
         input.data.buttons_d = (input.data.buttons_d & ~static_cast<uint32_t>(Input::BUTTON_A)) |
@@ -2420,4 +2448,27 @@ void FileManagerScreen::DrawMessageModal() {
     
     DrawCenteredHints("A: OK  B: Back", modalX + modalWidth / 2,
                       modalY + modalHeight - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawSdCardModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 200});
+
+    int modalWidth = 900;
+    int modalHeight = 280;
+    int modalX = (Gfx::SCREEN_WIDTH - modalWidth) / 2;
+    int modalY = (Gfx::SCREEN_HEIGHT - modalHeight) / 2;
+
+    Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 55, 30,
+               Gfx::COLOR_WHITE, "SD Card Ejected", Gfx::ALIGN_CENTER);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 125, 26,
+               Gfx::COLOR_TEXT,
+               Gfx::TruncateToWidth("Insert the SD card back in or swap it for another card.",
+                                    26, modalWidth - 80),
+               Gfx::ALIGN_CENTER);
+
+    Gfx::Print(modalX + modalWidth / 2, modalY + 195, 24,
+               Gfx::COLOR_ALT_TEXT, "Waiting for SD card...", Gfx::ALIGN_CENTER);
 }
