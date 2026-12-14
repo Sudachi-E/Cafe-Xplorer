@@ -1,5 +1,7 @@
 #include "CustomKeyboard.hpp"
 #include "../Gfx.hpp"
+#include "../audio/Sfx.hpp"
+#include "../input/Haptics.hpp"
 #include "../input/Input.h"
 #include <SDL.h>
 #include <cmath>
@@ -434,6 +436,10 @@ namespace {
     }
 
     void PressKey(const Key& key) {
+        
+        sfx::play(sfx::Id::Move);
+        haptics::pulse();
+
         switch (key.type) {
         case KeyType::Character:
             if (!key.label.empty()) InsertChar(KeyLabel(key));

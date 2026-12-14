@@ -1558,8 +1558,9 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
     const bool showSize = paneWidth >= 560;
     const bool showDate = paneWidth >= 820;
     const int sizeRight = std::min(paneRight - 30, static_cast<int>(Gfx::SCREEN_WIDTH) - 60);
+    
     const int dateRight = showDate
-        ? std::min(DATE_COLUMN_X, paneRight - 20 - (showSize ? detailColumnWidth + 40 : 0))
+        ? std::min(DATE_COLUMN_X, showSize ? sizeRight - detailColumnWidth - 40 : paneRight - 20)
         : paneRight - 20;
     const bool showSelectionBoxes = mSelectionMode && active;
     const int textX = paneX + (showSelectionBoxes ? 108 : 73);
@@ -1575,6 +1576,8 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
         const bool isSelected = active && (i == selectedIndex);
         const bool isCheckSelected = showSelectionBoxes && mSelectedIndices.count(i) > 0;
         const auto& entry = entries[i];
+
+        const int rowCenterY = y + LIST_ROW_HEIGHT / 2 - 5;
 
         Gfx::DrawRectFilled(paneX, y - 5, paneWidth, LIST_ROW_HEIGHT,
                             isSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
@@ -1599,18 +1602,18 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
         const SDL_Color detailColor = isSelected ? Gfx::COLOR_WHITE
                                    : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_WHITE);
 
-        DrawEntryIcon(entry, iconX, y + LIST_ROW_HEIGHT / 2, 40, detailColor);
+        DrawEntryIcon(entry, iconX, rowCenterY, 40, detailColor);
 
         const bool liveRenaming = active && (i == mLiveRenameIndex);
         const std::string& shownName = liveRenaming ? mLiveRenameName : entry.displayName;
         const std::string truncatedName =
             Gfx::TruncateToWidth(shownName, NAME_FONT_SIZE, nameMaxWidth);
-        Gfx::Print(textX, y + 20, NAME_FONT_SIZE, nameColor, truncatedName,
+        Gfx::Print(textX, rowCenterY, NAME_FONT_SIZE, nameColor, truncatedName,
                    Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
 
         if (liveRenaming && (SDL_GetTicks() / 500) % 2 == 0) {
             const int caretX = textX + Gfx::GetTextWidth(NAME_FONT_SIZE, truncatedName);
-            Gfx::DrawRectFilled(caretX + 1, y + 20 - NAME_FONT_SIZE / 2, 3, NAME_FONT_SIZE,
+            Gfx::DrawRectFilled(caretX + 1, rowCenterY - NAME_FONT_SIZE / 2, 3, NAME_FONT_SIZE,
                                 Gfx::COLOR_WHITE);
         }
 
@@ -1620,19 +1623,19 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
         }
 
         if (showDate) {
-            Gfx::Print(dateRight, y + 20, DATE_FONT_SIZE, detailColor,
+            Gfx::Print(dateRight, rowCenterY, DATE_FONT_SIZE, detailColor,
                        entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
         }
         if (showSize && !entry.spaceText.empty()) {
-            Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
+            Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
                        entry.spaceText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
         } else if (showSize && !entry.isDirectory) {
-            Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
+            Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
                        entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
         } else if (showSize && entry.isDirectory) {
             const std::string folderSize = FileManager::FolderSizeText(entry.path);
             if (!folderSize.empty()) {
-                Gfx::Print(sizeRight, y + 20, DATE_FONT_SIZE, detailColor,
+                Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
                            folderSize, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
             }
         }

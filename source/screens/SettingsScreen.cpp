@@ -123,6 +123,7 @@ SettingsScreen::SettingsScreen()
     , mShowHiddenFiles(false)
     , mDateFormat(DateFormat::DayMonthYear)
     , mKeyboardType(KeyboardType::System)
+    , mVibrationEnabled(true)
     , mSfxEnabled(true)
     , mBgmEnabled(true)
     , mBgmAvailable(false)
@@ -150,6 +151,7 @@ void SettingsScreen::LoadSettings() {
     mShowHiddenFiles = Settings::GetShowHiddenFiles();
     mDateFormat = Settings::GetDateFormat();
     mKeyboardType = Settings::GetKeyboardType();
+    mVibrationEnabled = Settings::GetVibrationEnabled();
     mSfxEnabled = Settings::GetSfxEnabled();
     mBgmEnabled = Settings::GetBgmEnabled();
     mBgmAvailable = bgm::available();
@@ -163,6 +165,7 @@ void SettingsScreen::SaveSettings() {
     Settings::SetShowHiddenFiles(mShowHiddenFiles);
     Settings::SetDateFormat(mDateFormat);
     Settings::SetKeyboardType(mKeyboardType);
+    Settings::SetVibrationEnabled(mVibrationEnabled);
     Settings::SetSfxEnabled(mSfxEnabled);
     Settings::SetBgmEnabled(mBgmEnabled);
     Settings::SetBrickWarningEnabled(mBrickWarningEnabled);
@@ -176,6 +179,7 @@ void SettingsScreen::SaveSettings() {
                  mDateFormat == DateFormat::DayMonthYear ? "DD/MM/YYYY" : "MM/DD/YYYY",
                  mKeyboardType == KeyboardType::Custom ? "Custom" : "System",
                  mSfxEnabled);
+    WHBLogPrintf("Settings saved: vibration_enabled=%d", mVibrationEnabled);
 }
 
 void SettingsScreen::ToggleFullFilesystemAccess() {
@@ -205,6 +209,12 @@ void SettingsScreen::ToggleKeyboardType() {
                       : KeyboardType::System;
     WHBLogPrintf("Toggled keyboard type: %s",
                  mKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+    SaveSettings();
+}
+
+void SettingsScreen::ToggleVibration() {
+    mVibrationEnabled = !mVibrationEnabled;
+    WHBLogPrintf("Toggled vibration: %d", mVibrationEnabled);
     SaveSettings();
 }
 
@@ -294,6 +304,7 @@ int SettingsScreen::RowCountForCategory(int category) const {
         case CAT_SYSTEM:  return 3;
         case CAT_NETWORK: return 2;
         case CAT_AUDIO:   return mBgmAvailable ? 2 : 1;
+        case CAT_INPUT:   return 2;
         default:         return 1;
     }
 }
@@ -313,7 +324,8 @@ void SettingsScreen::ActivateRow(int category, int row) {
             ToggleDateFormat();
             break;
         case CAT_INPUT:
-            ToggleKeyboardType();
+            if (row == 0) ToggleKeyboardType();
+            else          ToggleVibration();
             break;
         case CAT_AUDIO:
             if (row == 0) ToggleSfx();
@@ -386,7 +398,7 @@ SettingsScreen::SettingRect SettingsScreen::FtpButtonRect(int index) {
                        modalY + BUTTON_TOP, BUTTON_W, BUTTON_H};
 }
 
-static constexpr const char *BOTTOM_BAR_CENTER_HINT = "B: Back";
+static constexpr const char *BOTTOM_BAR_LEFT_HINT   = "B: Back";
 static constexpr const char *BOTTOM_BAR_RIGHT_HINT  = "HOME: Exit";
 
 static constexpr const char *UPDATE_HINT_ACTIONS   = "A: Install  Y: Changelog  B: Close";
@@ -410,7 +422,7 @@ static uint32_t HintButtonForLabel(const std::string &label) {
     return 0;
 }
 
-const char* SettingsScreen::BottomBarLeftHint() const {
+const char* SettingsScreen::BottomBarCenterHint() const {
     return (mFocus == Focus::Sidebar) ? "A: Open" : "A: Toggle";
 }
 
@@ -510,8 +522,8 @@ void SettingsScreen::ApplyTouch(Input& input) {
         return;
     }
 
-    if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
-                     BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
+    if (ApplyHintTap(input, HintButtonForLabel, BOTTOM_BAR_LEFT_HINT,
+                     BottomBarCenterHint(), BOTTOM_BAR_RIGHT_HINT,
                      mPointerHint, mPointerHintButton)) {
         return;
     }
@@ -561,8 +573,8 @@ void SettingsScreen::ApplyPointer(Input& input) {
     }
 
     if (!mShowFtpResult && !mShowUpdateModal) {
-        const std::vector<HintBox> hints = BottomBarHints(BottomBarLeftHint(),
-                                                          BOTTOM_BAR_CENTER_HINT,
+        const std::vector<HintBox> hints = BottomBarHints(BOTTOM_BAR_LEFT_HINT,
+                                                          BottomBarCenterHint(),
                                                           BOTTOM_BAR_RIGHT_HINT);
         for (size_t i = 0; i < hints.size(); i++) {
             if (!hints[i].Contains(mPointerX, mPointerY)) {
@@ -901,6 +913,8 @@ void SettingsScreen::Draw() {
         { CAT_INPUT,   "Keyboard", "Change On-screen keyboard",
           mKeyboardType == KeyboardType::Custom, "",
           mKeyboardType == KeyboardType::Custom ? "Custom" : "System" },
+        { CAT_INPUT,   "Vibration", "Vibrate the GamePad on keyboard touch",
+          mVibrationEnabled, "", nullptr },
         { CAT_AUDIO,   "Sound Effects", "Blips for moving and selecting",
           mSfxEnabled, "", nullptr },
         { CAT_AUDIO,   "Background Music", "Loop backgroundmusic.mp3 from the app folder",
@@ -934,7 +948,7 @@ void SettingsScreen::Draw() {
         visibleRow++;
     }
 
-    DrawBottomBar(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
+    DrawBottomBar(BOTTOM_BAR_LEFT_HINT, BottomBarCenterHint(), BOTTOM_BAR_RIGHT_HINT,
                   mPointerHint);
 
     if (mPointerValid) {

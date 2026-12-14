@@ -29,6 +29,8 @@ public:
     static void SetKeyboardType(KeyboardType type);
     static bool GetSfxEnabled();
     static void SetSfxEnabled(bool enabled);
+    static bool GetVibrationEnabled();
+    static void SetVibrationEnabled(bool enabled);
     static bool GetBgmEnabled();
     static void SetBgmEnabled(bool enabled);
     static bool GetBrickWarningEnabled();
@@ -43,6 +45,7 @@ private:
     static DateFormat sDateFormat;
     static KeyboardType sKeyboardType;
     static bool sSfxEnabled;
+    static bool sVibrationEnabled;
     static bool sBgmEnabled;
     static bool sBrickWarningEnabled;
     static int sSplitDividerX;

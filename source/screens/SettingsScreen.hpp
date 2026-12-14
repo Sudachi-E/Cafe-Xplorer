@@ -32,6 +32,7 @@ private:
     bool mShowHiddenFiles;
     DateFormat mDateFormat;
     KeyboardType mKeyboardType;
+    bool mVibrationEnabled;
     bool mSfxEnabled;
     bool mBgmEnabled;
     bool mBgmAvailable;
@@ -53,7 +54,7 @@ private:
     int  mUpdateScroll;
     std::vector<std::string> mUpdateLines;
     
-    const char* BottomBarLeftHint() const;
+    const char* BottomBarCenterHint() const;
     bool ApplyCenteredHintTap(Input& input, const char* hint, int centerX, int y,
                               int iconSize, int textSize);
     uint32_t PollStickButtons(const Input& input);
@@ -85,6 +86,7 @@ private:
     void ToggleShowHiddenFiles();
     void ToggleDateFormat();
     void ToggleKeyboardType();
+    void ToggleVibration();
     void ToggleSfx();
     void ToggleBgm();
     void ToggleBrickWarning();

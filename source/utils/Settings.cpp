@@ -11,6 +11,7 @@ bool Settings::sShowHiddenFiles = false;
 DateFormat Settings::sDateFormat = DateFormat::DayMonthYear;
 KeyboardType Settings::sKeyboardType = KeyboardType::System;
 bool Settings::sSfxEnabled = true;
+bool Settings::sVibrationEnabled = true;
 bool Settings::sBgmEnabled = true;
 bool Settings::sBrickWarningEnabled = true;
 int Settings::sSplitDividerX = 0;
@@ -42,6 +43,7 @@ void Settings::Load() {
         sDateFormat = DateFormat::DayMonthYear;
         sKeyboardType = KeyboardType::System;
         sSfxEnabled = true;
+        sVibrationEnabled = true;
         sBgmEnabled = true;
         sBrickWarningEnabled = true;
         return;
@@ -79,6 +81,10 @@ void Settings::Load() {
             std::string value = line.substr(12);
             sSfxEnabled = (value == "1" || value == "true");
             WHBLogPrintf("Loaded setting: sfx_enabled = %d", sSfxEnabled);
+        } else if (line.find("vibration_enabled=") == 0) {
+            std::string value = line.substr(18);
+            sVibrationEnabled = (value == "1" || value == "true");
+            WHBLogPrintf("Loaded setting: vibration_enabled = %d", sVibrationEnabled);
         } else if (line.find("bgm_enabled=") == 0) {
             std::string value = line.substr(12);
             sBgmEnabled = (value == "1" || value == "true");
@@ -112,6 +118,7 @@ void Settings::Save() {
     file << "date_format=" << (sDateFormat == DateFormat::DayMonthYear ? "1" : "0") << std::endl;
     file << "keyboard_type=" << (sKeyboardType == KeyboardType::Custom ? "1" : "0") << std::endl;
     file << "sfx_enabled=" << (sSfxEnabled ? "1" : "0") << std::endl;
+    file << "vibration_enabled=" << (sVibrationEnabled ? "1" : "0") << std::endl;
     file << "bgm_enabled=" << (sBgmEnabled ? "1" : "0") << std::endl;
     file << "brick_warning_enabled=" << (sBrickWarningEnabled ? "1" : "0") << std::endl;
     file << "split_divider_x=" << sSplitDividerX << std::endl;
@@ -182,6 +189,15 @@ bool Settings::GetSfxEnabled() {
 
 void Settings::SetSfxEnabled(bool enabled) {
     sSfxEnabled = enabled;
+}
+
+bool Settings::GetVibrationEnabled() {
+    if (!sInitialized) Initialize();
+    return sVibrationEnabled;
+}
+
+void Settings::SetVibrationEnabled(bool enabled) {
+    sVibrationEnabled = enabled;
 }
 
 bool Settings::GetBgmEnabled() {
