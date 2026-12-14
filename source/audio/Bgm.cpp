@@ -37,6 +37,7 @@ size_t g_read = 0;
 
 SDL_Thread* g_thread = nullptr;
 std::atomic<bool> g_running{false};
+std::atomic<int> g_available{-1};
 std::atomic<bool> g_enabled{true};
 bool g_started = false;
 
@@ -274,12 +275,17 @@ int producer(void*) {
 }
 
 bool available() {
-    FILE* probe = fopen(TRACK_PATH, "rb");
-    if (!probe) {
-        return false;
+    const int cached = g_available.load();
+    if (cached >= 0) {
+        return cached == 1;
     }
-    fclose(probe);
-    return true;
+
+    FILE* probe = fopen(TRACK_PATH, "rb");
+    if (probe) {
+        fclose(probe);
+    }
+    g_available.store(probe ? 1 : 0);
+    return probe != nullptr;
 }
 
 bool enabled() {

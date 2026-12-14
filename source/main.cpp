@@ -12,8 +12,6 @@
 #include "utils/config/Settings.hpp"
 #include "utils/fs/FilesystemManager.hpp"
 #include "utils/network/FtpServer.hpp"
-#include "utils/network/UpdateChecker.hpp"
-#include "utils/network/UpdateNet.hpp"
 #include "filemanager/PathConverter.hpp"
 #include <coreinit/title.h>
 #include <memory>
@@ -47,6 +45,8 @@ int main(int argc, char const *argv[]) {
         FilesystemManager::MountSdCard();
     }
 
+    WHBLogPrintf("Background music file found: %d", bgm::available() ? 1 : 0);
+
     AXInit();
     AXQuit();
 
@@ -73,10 +73,6 @@ int main(int argc, char const *argv[]) {
     Keyboard::Init();
     WHBLogPrintf("Keyboard initialized");
 
-    UpdateNet::Start();
-
-    UpdateChecker::StartLaunchCheck(10000);
-
     std::unique_ptr<Screen> fileManagerScreen = std::make_unique<FileManagerScreen>();
     WHBLogPrintf("FileManagerScreen created");
 
@@ -89,18 +85,8 @@ int main(int argc, char const *argv[]) {
         WPADInput(WPAD_CHAN_3)
     };
 
-    bool exitIssued = false;
-
     while (true) {
         if (!WHBProcIsRunning()) break;
-
-        UpdateChecker::Update();
-
-        if (UpdateChecker::ExitRequested() && !exitIssued) {
-            exitIssued = true;
-            SYSLaunchMenu();
-            break;
-        }
 
         Keyboard::Update();
         
@@ -153,7 +139,6 @@ int main(int argc, char const *argv[]) {
         }
 
         fileManagerScreen->Draw();
-        UpdateChecker::DrawBanner();
         Keyboard::Draw();
 
         if (!Keyboard::IsActive() && baseInput.data.touched && Screen::TouchCursorVisible()) {

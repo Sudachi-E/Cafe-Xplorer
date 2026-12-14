@@ -965,7 +965,11 @@ bool FileManagerScreen::Update(Input &input) {
 
     if (input.data.buttons_d & (Input::BUTTON_Y | Input::BUTTON_MINUS)) {
         sfx::play(sfx::Id::Select);
+        const uint64_t openStart = OSTicksToMilliseconds(OSGetSystemTime());
         mSettingsScreen = std::make_unique<SettingsScreen>();
+        WHBLogPrintf("[settings] open took %llu ms",
+                     static_cast<unsigned long long>(
+                         OSTicksToMilliseconds(OSGetSystemTime()) - openStart));
         return true;
     }
     
