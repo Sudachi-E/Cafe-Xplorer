@@ -62,7 +62,7 @@ volatile int sInstallKbValue      = 0;
 volatile int sInstallTotalKbValue = 0;
 volatile bool sInstallCancel      = false;
 std::string  sInstallMessage;
-bool         sRestartRequested = false;
+bool         sExitRequested = false;
 
 UpdateInfo *volatile sPendingCheck = nullptr;
 uint32_t sLaunchNoticeMs = 0;
@@ -854,12 +854,12 @@ const std::string &InstallMessage() {
     return sInstallMessage;
 }
 
-void RequestRestart() {
-    sRestartRequested = true;
+void RequestExit() {
+    sExitRequested = true;
 }
 
-bool RestartRequested() {
-    return sRestartRequested;
+bool ExitRequested() {
+    return sExitRequested;
 }
 
 }

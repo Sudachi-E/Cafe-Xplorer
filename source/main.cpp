@@ -89,17 +89,17 @@ int main(int argc, char const *argv[]) {
         WPADInput(WPAD_CHAN_3)
     };
 
-    bool restartIssued = false;
+    bool exitIssued = false;
 
     while (true) {
         if (!WHBProcIsRunning()) break;
 
         UpdateChecker::Update();
 
-        if (UpdateChecker::RestartRequested() && !restartIssued) {
-            restartIssued = true;
-            WHBLogPrintf("[Update] restarting to load the installed bundle");
-            SYSRelaunchTitle(0, nullptr);
+        if (UpdateChecker::ExitRequested() && !exitIssued) {
+            exitIssued = true;
+            SYSLaunchMenu();
+            break;
         }
 
         Keyboard::Update();

@@ -48,6 +48,6 @@ namespace UpdateChecker {
     int  InstallTotalKb();
     const std::string &InstallMessage();
 
-    void RequestRestart();
-    bool RestartRequested();
+    void RequestExit();
+    bool ExitRequested();
 }

@@ -405,13 +405,13 @@ static constexpr const char *UPDATE_HINT_ACTIONS   = "A: Install  Y: Changelog  
 static constexpr const char *UPDATE_HINT_CHANGELOG = "Y: Hide Changelog  A: Install  B: Close";
 static constexpr const char *UPDATE_HINT_CLOSE     = "B: Close";
 static constexpr const char *UPDATE_HINT_CANCEL    = "B: Cancel download";
-static constexpr const char *UPDATE_HINT_RESTART   = "A: Restart";
+static constexpr const char *UPDATE_HINT_CLOSE_APP = "A: Close";
 static constexpr const char *UPDATE_HINT_RETRY     = "A: Retry  B: Close";
 static constexpr const char *FTP_HINT_CONFIRM      = "A: Confirm";
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Open" || label == "Toggle" ||
-        label == "Install" || label == "Restart" || label == "Retry" ||
+        label == "Install" || label == "Close" || label == "Retry" ||
         label == "Confirm") {
         return Input::BUTTON_A;
     }
@@ -470,11 +470,8 @@ void SettingsScreen::ApplyTouch(Input& input) {
             return;
         }
         if (state == InstallState::Done) {
-            if (ApplyCenteredHintTap(input, UPDATE_HINT_RESTART, hintX, hintY, 26, 20)) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_CLOSE_APP, hintX, hintY, 26, 20)) {
                 return;
-            }
-            if (modal.Contains(tx, ty)) {
-                UpdateChecker::RequestRestart();
             }
             return;
         }
@@ -742,8 +739,8 @@ void SettingsScreen::DrawUpdateModal() {
         Gfx::Print(modal.x + modal.w / 2, modal.y + 180, 30, Gfx::COLOR_WHITE,
                    UpdateChecker::InstallMessage(), Gfx::ALIGN_CENTER);
         Gfx::Print(modal.x + modal.w / 2, modal.y + 260, 26, Gfx::COLOR_ALT_TEXT,
-                   "Press A to restart and start using it", Gfx::ALIGN_CENTER);
-        DrawCenteredHints(UPDATE_HINT_RESTART, modal.x + modal.w / 2,
+                   "Close, then open it again to use the new version", Gfx::ALIGN_CENTER);
+        DrawCenteredHints(UPDATE_HINT_CLOSE_APP, modal.x + modal.w / 2,
                           modal.y + modal.h - 34, 26, 20);
         return;
     }
@@ -978,7 +975,7 @@ bool SettingsScreen::Update(Input& input) {
         }
         if (state == InstallState::Done) {
             if (pressed & Input::BUTTON_A) {
-                UpdateChecker::RequestRestart();
+                UpdateChecker::RequestExit();
             }
             return true;
         }
