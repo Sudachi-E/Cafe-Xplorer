@@ -1,7 +1,7 @@
 #pragma once
 #include "Screen.hpp"
 #include "../input/Input.h"
-#include "../utils/Settings.hpp"
+#include "../utils/config/Settings.hpp"
 #include <string>
 #include <vector>
 

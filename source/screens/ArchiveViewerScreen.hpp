@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../Screen.hpp"
-#include "../utils/ArchiveExtractor.hpp"
+#include "../utils/archive/ArchiveExtractor.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>

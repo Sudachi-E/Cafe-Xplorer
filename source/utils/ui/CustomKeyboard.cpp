@@ -1,8 +1,8 @@
 #include "CustomKeyboard.hpp"
-#include "../Gfx.hpp"
-#include "../audio/Sfx.hpp"
-#include "../input/Haptics.hpp"
-#include "../input/Input.h"
+#include "../../Gfx.hpp"
+#include "../../audio/Sfx.hpp"
+#include "../../input/Haptics.hpp"
+#include "../../input/Input.h"
 #include <SDL.h>
 #include <cmath>
 #include <vector>

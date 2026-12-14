@@ -1,5 +1,5 @@
 #include "Haptics.hpp"
-#include "../utils/Settings.hpp"
+#include "../utils/config/Settings.hpp"
 #include <vpad/input.h>
 
 namespace haptics {

@@ -1,6 +1,6 @@
 #include "ArchiveExtractor.hpp"
 #include "RarExtractor.hpp"
-#include "../filemanager/PathConverter.hpp"
+#include "../../filemanager/PathConverter.hpp"
 
 #include <algorithm>
 #include <cerrno>

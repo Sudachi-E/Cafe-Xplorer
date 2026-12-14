@@ -2,7 +2,7 @@
 
 #include "UpdateChecker.hpp"
 
-#include "../Gfx.hpp"
+#include "../../Gfx.hpp"
 #include "FtpServer.hpp"
 #include "UpdateNet.hpp"
 
@@ -25,7 +25,7 @@
 
 namespace {
 
-const std::string kCurrentVersion = "v3.0";
+const std::string kCurrentVersion = "v3.1.0";
 
 constexpr const char *kReleaseApiUrl =
     "https://api.github.com/repos/Sudachi-E/Cafe-Xplorer/releases/latest";

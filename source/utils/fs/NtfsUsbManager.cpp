@@ -1,7 +1,7 @@
 #include "NtfsUsbManager.hpp"
 #include "FilesystemManager.hpp"
-#include "../filemanager/PathConverter.hpp"
-#include "ntfs/ntfs.h"
+#include "../../filemanager/PathConverter.hpp"
+#include "../ntfs/ntfs.h"
 #include "FatUsbManager.hpp"
 
 #include <whb/log.h>

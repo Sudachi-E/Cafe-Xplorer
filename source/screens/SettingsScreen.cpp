@@ -2,9 +2,9 @@
 #include "../Gfx.hpp"
 #include "../audio/Bgm.hpp"
 #include "../audio/Sfx.hpp"
-#include "../utils/Settings.hpp"
-#include "../utils/FtpServer.hpp"
-#include "../utils/UpdateChecker.hpp"
+#include "../utils/config/Settings.hpp"
+#include "../utils/network/FtpServer.hpp"
+#include "../utils/network/UpdateChecker.hpp"
 #include <whb/log.h>
 #include <algorithm>
 #include <cmath>

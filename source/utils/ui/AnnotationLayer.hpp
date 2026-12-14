@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../Gfx.hpp"
+#include "../../Gfx.hpp"
 #include <SDL.h>
 #include <functional>
 #include <string>

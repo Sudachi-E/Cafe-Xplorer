@@ -1,6 +1,6 @@
 #include "TextEditorScreen.hpp"
 #include "../Gfx.hpp"
-#include "../utils/Keyboard.hpp"
+#include "../utils/ui/Keyboard.hpp"
 #include "../filemanager/PathConverter.hpp"
 #include <fstream>
 #include <sstream>

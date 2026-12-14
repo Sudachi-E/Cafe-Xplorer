@@ -1,7 +1,7 @@
 #include "RarExtractor.hpp"
 
-#include "unrar/rar.hpp"
-#include "unrar/dll.hpp"
+#include "../unrar/rar.hpp"
+#include "../unrar/dll.hpp"
 
 #include <algorithm>
 #include <cstring>

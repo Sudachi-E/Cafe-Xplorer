@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../Screen.hpp"
-#include "../utils/AnnotationLayer.hpp"
+#include "../utils/ui/AnnotationLayer.hpp"
 #include <SDL.h>
 #include <string>
 #include <vector>

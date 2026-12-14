@@ -1,7 +1,7 @@
 #include "FtpServer.hpp"
-#include "../filemanager/PathConverter.hpp"
-#include "../filemanager/FileManager.h"
-#include "Settings.hpp"
+#include "../../filemanager/PathConverter.hpp"
+#include "../../filemanager/FileManager.h"
+#include "../config/Settings.hpp"
 #include <coreinit/time.h>
 #include <nn/acp.h>
 #include <whb/log.h>

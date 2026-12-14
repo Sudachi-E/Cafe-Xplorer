@@ -2,7 +2,7 @@
 #include "PathConverter.hpp"
 #include "../utils/DateTimeUtils.hpp"
 #include "../utils/logger.h"
-#include "../utils/Settings.hpp"
+#include "../utils/config/Settings.hpp"
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>

@@ -44,7 +44,8 @@ include $(DEVKITPRO)/wut/share/wut_rules
 #-------------------------------------------------------------------------------
 TARGET		:=	Cafe-Xplorer
 BUILD		:=	build
-SOURCES		:=	source source/screens source/input source/utils source/utils/fatfs source/utils/unrar source/filemanager source/video source/audio
+SOURCES		:=	source source/screens source/input source/utils source/utils/fatfs source/utils/unrar source/filemanager source/video source/audio \
+			source/utils/archive source/utils/config source/utils/fs source/utils/network source/utils/ui
 DATA		:=	data
 INCLUDES	:=	source include source/screens
 

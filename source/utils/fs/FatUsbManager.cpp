@@ -1,9 +1,9 @@
 #include "FatUsbManager.hpp"
 #include "FatFsDevoptab.hpp"
 #include "FilesystemManager.hpp"
-#include "fatfs/ff.h"
-#include "fatfs/diskio.h"
-#include "../filemanager/PathConverter.hpp"
+#include "../fatfs/ff.h"
+#include "../fatfs/diskio.h"
+#include "../../filemanager/PathConverter.hpp"
 #include <whb/log.h>
 #include <mocha/mocha.h>
 #include <cstring>

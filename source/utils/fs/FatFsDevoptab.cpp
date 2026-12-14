@@ -1,6 +1,6 @@
 #include "FatFsDevoptab.hpp"
-#include "fatfs/ff.h"
-#include "fatfs/diskio.h"
+#include "../fatfs/ff.h"
+#include "../fatfs/diskio.h"
 #include <coreinit/debug.h>
 #include <sys/iosupport.h>
 #include <sys/errno.h>

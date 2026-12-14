@@ -6,7 +6,7 @@
 #include <sstream>
 #include <string>
 
-#include "Settings.hpp"
+#include "config/Settings.hpp"
 
 inline const char* WeekdayAbbreviation(int dayOfWeek) {
     static const char* const names[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
