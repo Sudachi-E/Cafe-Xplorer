@@ -29,7 +29,6 @@ public:
     };
 
     FileManager();
-    ~FileManager();
     bool ScanDirectory(const std::string& path);
     const std::vector<FileEntry>& GetEntries() const { return mEntries; }
     std::string GetCurrentPath() const { return mCurrentPath; }
@@ -62,13 +61,7 @@ public:
 
     static uint32_t VolumeSpaceVersion();
 
-    static bool SdSpaceQueryPending();
-
     static std::string VolumeSpaceText(const std::string& path);
-
-    static std::string FolderSizeText(const std::string& directoryPath);
-
-    static void RequestFolderSize(const std::string& directoryPath);
 
     static std::string GenerateUniqueName(const std::string& dir, const std::string& filename);
 

@@ -45,8 +45,9 @@ include $(DEVKITPRO)/wut/share/wut_rules
 TARGET		:=	Cafe-Xplorer
 BUILD		:=	build
 SOURCES		:=	source source/screens source/input source/utils source/utils/fatfs source/utils/unrar source/filemanager source/video source/audio \
-			source/utils/archive source/utils/config source/utils/fs source/utils/network source/utils/ui
-DATA		:=	data
+			source/utils/archive source/utils/config source/utils/fs source/utils/network source/utils/ui source/utils/store \
+			source/utils/wup
+DATA		:=	data meta
 INCLUDES	:=	source include source/screens
 
 #-------------------------------------------------------------------------------
@@ -62,9 +63,9 @@ CFLAGS	+=	-DRARDLL -DSILENT -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE
 CXXFLAGS	:= $(CFLAGS) -std=gnu++20
 
 ASFLAGS	:=	$(ARCH)
-LDFLAGS	=	$(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	$(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fcntl
 
-LIBS	:=	-lrpxloader -lmocha -lSDL2_mixer -lmpg123 -lmodplug -logg -lavformat -lavcodec -lavfilter -lswscale -lavutil -lswresample -lm -lSDL2_image -lwebp -lSDL2 -lSDL2_ttf -lmupdf -lmupdf-third -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lbrotlidec -lbrotlicommon -lz -lzstd -lwut
+LIBS	:=	-lrpxloader -lmocha -lSDL2_mixer -lmpg123 -lmodplug -logg -lavformat -lavcodec -lavfilter -lswscale -lavutil -lswresample -lm -lSDL2_image -lwebp -lSDL2 -lSDL2_ttf -lmupdf -lmupdf-third -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lbrotlidec -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lbrotlicommon -lz -lzstd -lwut
 
 #-------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level
@@ -84,7 +85,9 @@ export OUTPUT	:=	$(CURDIR)/$(TARGET)
 export TOPDIR	:=	$(CURDIR)
 
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-			$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+			$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
+			$(CURDIR)/forwarder \
+			$(CURDIR)/return_helper
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
@@ -92,6 +95,7 @@ CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+BINFILES	:=	$(filter-out bootSound.btsnd,$(BINFILES)) forwarder_loader.rpx CafeXplorerReturnHelper.wps
 
 #-------------------------------------------------------------------------------
 # use CXX for linking C++ projects, CC for standard C
@@ -131,6 +135,8 @@ export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 all: $(BUILD)
 
 $(BUILD):
+	@$(MAKE) -C forwarder DEVKITPRO=$(DEVKITPRO) DEVKITPPC=$(DEVKITPPC)
+	@$(MAKE) -C return_helper DEVKITPRO=$(DEVKITPRO) DEVKITPPC=$(DEVKITPPC)
 	@$(shell [ ! -d $(BUILD) ] && mkdir -p $(BUILD))
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
@@ -138,6 +144,8 @@ $(BUILD):
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).wuhb $(TARGET).rpx $(TARGET).elf
+	@$(MAKE) -C forwarder clean DEVKITPRO=$(DEVKITPRO) DEVKITPPC=$(DEVKITPPC)
+	@$(MAKE) -C return_helper clean DEVKITPRO=$(DEVKITPRO) DEVKITPPC=$(DEVKITPPC)
 
 #-------------------------------------------------------------------------------
 else
@@ -197,6 +205,30 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 
 #-------------------------------------------------------------------------------
 %.bdf.o	%_bdf.h :	%.bdf
+#-------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+#-------------------------------------------------------------------------------
+%.tga.o	%_tga.h :	%.tga
+#-------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+#-------------------------------------------------------------------------------
+%.h264.o	%_h264.h :	%.h264
+#-------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+#-------------------------------------------------------------------------------
+%.rpx.o	%_rpx.h :	%.rpx
+#-------------------------------------------------------------------------------
+	@echo $(notdir $<)
+	@$(bin2o)
+
+#-------------------------------------------------------------------------------
+%.wps.o	%_wps.h :	%.wps
 #-------------------------------------------------------------------------------
 	@echo $(notdir $<)
 	@$(bin2o)

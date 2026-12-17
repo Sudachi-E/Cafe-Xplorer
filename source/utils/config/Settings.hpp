@@ -35,6 +35,10 @@ public:
     static void SetBgmEnabled(bool enabled);
     static bool GetBrickWarningEnabled();
     static void SetBrickWarningEnabled(bool enabled);
+    static bool GetReturnToFileManager();
+    static void SetReturnToFileManager(bool enabled);
+    static bool GetDebugLogEnabled();
+    static void SetDebugLogEnabled(bool enabled);
     static int GetSplitDividerX();
     static void SetSplitDividerX(int x);
     
@@ -48,6 +52,8 @@ private:
     static bool sVibrationEnabled;
     static bool sBgmEnabled;
     static bool sBrickWarningEnabled;
+    static bool sReturnToFileManager;
+    static bool sDebugLogEnabled;
     static int sSplitDividerX;
     static bool sInitialized;
     static std::string GetSettingsPath();

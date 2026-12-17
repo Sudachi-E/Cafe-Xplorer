@@ -7,9 +7,11 @@
 #include "AudioPlayerScreen.hpp"
 #include "SettingsScreen.hpp"
 #include "ArchiveViewerScreen.hpp"
+#include "AppStoreScreen.hpp"
 #include "../Gfx.hpp"
 #include "../utils/ui/Keyboard.hpp"
 #include "../utils/config/Settings.hpp"
+#include "../utils/config/HomebrewReturn.hpp"
 #include "../utils/fs/FilesystemManager.hpp"
 #include "../utils/archive/ArchiveExtractor.hpp"
 #include "../filemanager/PathConverter.hpp"
@@ -46,6 +48,19 @@ static bool IsEpubFile(const std::string& filename) {
 static std::string BaseName(const std::string& path) {
     size_t lastSlash = path.find_last_of('/');
     return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
+}
+
+static std::string FormatInfoSize(uint64_t bytes) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    int unitIndex = 0;
+    double size = static_cast<double>(bytes);
+    while (size >= 1024.0 && unitIndex < 4) {
+        size /= 1024.0;
+        unitIndex++;
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2) << size << " " << units[unitIndex];
+    return oss.str();
 }
 
 static std::string ParentPath(const std::string& path) {
@@ -118,11 +133,22 @@ static bool IsEntryRestrictedPath(const std::string& path) {
 static constexpr const char *BOTTOM_BAR_CENTER_HINT = "B: Back";
 static constexpr const char *BOTTOM_BAR_RIGHT_HINT  = "HOME: Exit";
 
+static int sStoreHintX = 0;
+static int sStoreHintW = 0;
+static int sHomebrewHintX = 0;
+static int sHomebrewHintW = 0;
+static int sFileManagerHintX = 0;
+static int sFileManagerHintW = 0;
+
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Select" || label == "Toggle") return Input::BUTTON_A;
     if (label == "Menu" || label == "Actions")   return Input::BUTTON_X;
     if (label == "Settings")                     return Input::BUTTON_Y;
     if (label == "Back")                         return Input::BUTTON_B;
+    if (label == "Open")                         return Input::BUTTON_A;
+    if (label == "Forwarder")                    return Input::BUTTON_Y;
+    if (label == "File manager")                  return Input::BUTTON_R;
+    if (label == "Homebrew")                      return Input::BUTTON_L;
     return 0;
 }
 
@@ -138,7 +164,7 @@ static constexpr int DATE_FONT_SIZE = 26;
 FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
       mSplitSelectedIndex(0), mSplitScrollOffset(0), mSplitActive(false), mSplitPane(0),
       mSplitDividerX(static_cast<int>(Gfx::SCREEN_WIDTH) / 2), mSplitDividerDragging(false),
-      mPointerDividerDragging(false), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mTouchTracking(false), mTouchScrolling(false),
+      mPointerDividerDragging(false), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mShowForwarderTargetModal(false), mForwarderTargetSelection(0), mShowForwarderProgressModal(false), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mShowInfoModal(false), mTouchTracking(false), mTouchScrolling(false),
       mTouchStartY(0), mTouchLastY(0), mTouchAccum(0), mTouchTapIndex(0), mLiveRenameIndex(static_cast<size_t>(-1)), mTouchHoldTick(0), mTouchHoldFired(false), mPointerValid(false), mPointerX(0), mPointerY(0), mPointerHint(-1), mPointerHintButton(0) {
     Settings::Initialize();
 
@@ -148,9 +174,19 @@ FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
     }
 
     mFileManager.ScanDirectory("/");
+
+    const std::string resumeFolder = HomebrewReturn::TakeResumeFolder();
+    if (!resumeFolder.empty() && !mFileManager.ScanDirectory(resumeFolder)) {
+        WHBLogPrintf("[return] cannot open saved folder: %s", resumeFolder.c_str());
+        mFileManager.ScanDirectory("/");
+    }
+
+    AppStoreScreen::Prefetch();
 }
 
-FileManagerScreen::~FileManagerScreen() = default;
+FileManagerScreen::~FileManagerScreen() {
+    CloseHomebrewView();
+}
 
 void FileManagerScreen::Draw() {
     if (mSettingsScreen) {
@@ -192,9 +228,40 @@ void FileManagerScreen::Draw() {
         mArchiveViewer->Draw();
         return;
     }
+
+    if (mAppStore) {
+        mAppStore->Draw();
+        return;
+    }
     
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
     
+    if (mHomebrewView) {
+        std::string info;
+        if (!mHomebrewItems.empty()) {
+            info = std::to_string(mHomebrewSelected + 1) + " / " +
+                   std::to_string(mHomebrewItems.size());
+        }
+        DrawTopBar("Homebrew", info.c_str());
+        {
+            static constexpr const char *kFileManagerHintLabel = "File manager";
+            static constexpr const char *kFileManagerHintGlyph = "\xee\x80\x85"; // R
+            const int fmLabelWidth = Gfx::GetTextWidth(26, kFileManagerHintLabel);
+            const int fmGlyphWidth = Gfx::GetIconTextWidth(26, kFileManagerHintGlyph);
+            const int fmRightX     = sTopBarClockLeft - 30;
+            const int fmGlyphX     = fmRightX - fmLabelWidth - 8 - fmGlyphWidth;
+            Gfx::PrintIcon(fmGlyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kFileManagerHintGlyph,
+                           Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            Gfx::Print(fmGlyphX + fmGlyphWidth + 8, 40, 26, Gfx::COLOR_TEXT,
+                       kFileManagerHintLabel, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            sFileManagerHintX = fmGlyphX - 10;
+            sFileManagerHintW = fmGlyphWidth + 8 + fmLabelWidth + 20;
+        }
+        DrawHomebrewGrid();
+        DrawBottomBar(BottomBarLeftHint(), "B: Back", nullptr, mPointerHint);
+        sStoreHintW = 0;
+        sHomebrewHintW = 0;
+    } else {
     const std::string topBarPath = CurrentManager().GetCurrentPath();
     std::string topBarSpace;
     
@@ -215,6 +282,36 @@ void FileManagerScreen::Draw() {
         sel << "Selected: " << mSelectedIndices.size() << " / " << CurrentManager().GetEntries().size();
         Gfx::Print(sTopBarClockLeft - 30, 40, 26,
                    Gfx::COLOR_TEXT, sel.str(), Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        sStoreHintW = 0;
+        sHomebrewHintW = 0;
+        sFileManagerHintW = 0;
+    } else {
+
+        static constexpr const char *kStoreHintLabel = "App Store";
+        static constexpr const char *kStoreHintGlyph = "\xee\x80\x85";
+        const int labelWidth = Gfx::GetTextWidth(26, kStoreHintLabel);
+        const int glyphWidth = Gfx::GetIconTextWidth(26, kStoreHintGlyph);
+        const int rightX     = sTopBarClockLeft - 30;
+        const int glyphX     = rightX - labelWidth - 8 - glyphWidth;
+        Gfx::PrintIcon(glyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kStoreHintGlyph,
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        Gfx::Print(glyphX + glyphWidth + 8, 40, 26, Gfx::COLOR_TEXT, kStoreHintLabel,
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        sStoreHintX = glyphX - 10;
+        sStoreHintW = glyphWidth + 8 + labelWidth + 20;
+
+        static constexpr const char *kHomebrewHintLabel = "Homebrew";
+        static constexpr const char *kHomebrewHintGlyph = "\xee\x80\x84"; // L
+        const int homeLabelWidth = Gfx::GetTextWidth(26, kHomebrewHintLabel);
+        const int homeGlyphWidth = Gfx::GetIconTextWidth(26, kHomebrewHintGlyph);
+        const int homeRightX     = glyphX - 28;
+        const int homeGlyphX     = homeRightX - homeLabelWidth - 8 - homeGlyphWidth;
+        Gfx::PrintIcon(homeGlyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kHomebrewHintGlyph,
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        Gfx::Print(homeGlyphX + homeGlyphWidth + 8, 40, 26, Gfx::COLOR_TEXT,
+                   kHomebrewHintLabel, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        sHomebrewHintX = homeGlyphX - 10;
+        sHomebrewHintW = homeGlyphWidth + 8 + homeLabelWidth + 20;
     }
     
     DrawBottomBar(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint);
@@ -243,6 +340,7 @@ void FileManagerScreen::Draw() {
     } else {
         DrawPane(mFileManager, mSelectedIndex, mScrollOffset, 0,
                  static_cast<int>(Gfx::SCREEN_WIDTH), visibleItems, true);
+    }
     }
 
     if (mShowDeleteConfirmModal) {
@@ -273,12 +371,24 @@ void FileManagerScreen::Draw() {
         DrawLaunchConfirmModal();
     }
     
+    if (mShowForwarderTargetModal) {
+        DrawForwarderTargetModal();
+    }
+    
+    if (mShowForwarderProgressModal) {
+        DrawForwarderProgressModal();
+    }
+    
     if (mShowCopyProgressModal) {
         DrawCopyProgressModal();
     }
     
     if (mShowMessageModal) {
         DrawMessageModal();
+    }
+
+    if (mShowInfoModal) {
+        DrawInfoModal();
     }
 
     if (mSdCardRemoved) {
@@ -297,8 +407,14 @@ void FileManagerScreen::ApplyTouch(Input &input) {
 
     // The screens run their own touch handling.
     if (mSettingsScreen || mTextEditor || mImageViewer || mGifViewer ||
-        mPdfViewer || mVideoPlayer || mAudioPlayer || mArchiveViewer) {
+        mPdfViewer || mVideoPlayer || mAudioPlayer || mArchiveViewer || mAppStore) {
         mTouchTracking = false;
+        return;
+    }
+
+    if (mShowInfoModal) {
+        mTouchTracking = false;
+        input.data.buttons_d |= Input::BUTTON_A;
         return;
     }
 
@@ -314,7 +430,51 @@ void FileManagerScreen::ApplyTouch(Input &input) {
     }
 
     if (!(mShowLaunchConfirmModal || mShowBrickWarningModal || mShowDeleteConfirmModal ||
-          mShowOverwriteModal || mShowContextMenu)) {
+          mShowOverwriteModal || mShowContextMenu || mShowForwarderTargetModal ||
+          mShowForwarderProgressModal)) {
+        if (mHomebrewView) {
+            if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+                             "B: Back", "",
+                             mPointerHint, mPointerHintButton)) {
+                mTouchTracking = false;
+                return;
+            }
+            const bool fmHintTap = input.data.touchPressed
+                                || (input.data.touched && !mTouchTracking);
+            if (sFileManagerHintW > 0 && fmHintTap && !Keyboard::IsActive()
+                && input.data.touchY < TOP_BAR_HEIGHT
+                && input.data.touchX >= sFileManagerHintX
+                && input.data.touchX < sFileManagerHintX + sFileManagerHintW) {
+                mTouchTracking = false;
+                sfx::play(sfx::Id::Back);
+                CloseHomebrewView();
+                return;
+            }
+            ApplyHomebrewTouch(input);
+            return;
+        }
+
+        const bool hintTap = input.data.touchPressed
+                          || (input.data.touched && !mTouchTracking);
+        if (sHomebrewHintW > 0 && hintTap && !Keyboard::IsActive()
+            && input.data.touchY < TOP_BAR_HEIGHT
+            && input.data.touchX >= sHomebrewHintX
+            && input.data.touchX < sHomebrewHintX + sHomebrewHintW) {
+            mTouchTracking = false;
+            sfx::play(sfx::Id::Select);
+            OpenHomebrewView();
+            return;
+        }
+        if (sStoreHintW > 0 && hintTap && !Keyboard::IsActive()
+            && input.data.touchY < TOP_BAR_HEIGHT
+            && input.data.touchX >= sStoreHintX
+            && input.data.touchX < sStoreHintX + sStoreHintW) {
+            mTouchTracking = false;
+            sfx::play(sfx::Id::Select);
+            HomebrewReturn::SetCurrentFolder(CurrentManager().GetCurrentPath());
+            mAppStore = std::make_unique<AppStoreScreen>();
+            return;
+        }
         if (ApplySplitDividerTouch(input)) {
             mTouchTracking = false;
             return;
@@ -331,6 +491,30 @@ void FileManagerScreen::ApplyTouch(Input &input) {
 
     mTouchTracking = false;
     if (!input.data.touchPressed) return;
+
+    if (mShowForwarderProgressModal) {
+        const ButtonRect panel = ModalPanelRect(900, 360);
+        const ButtonRect cancel = OverwriteButtonRect(panel.x, panel.w, 1, 0, panel.y + 250);
+        if (inside(cancel)) {
+            if (mForwarderJob) {
+                mForwarderJob->cancel.store(true);
+            }
+        }
+        return;
+    }
+
+    if (mShowForwarderTargetModal) {
+        const ButtonRect panel = ModalPanelRect(1000, 340);
+        for (int i = 0; i < 3; i++) {
+            if (inside(OverwriteButtonRect(panel.x, panel.w, 3, i, panel.y + 215))) {
+                mForwarderTargetSelection = i;
+                input.data.buttons_d |= Input::BUTTON_A;
+                return;
+            }
+        }
+        input.data.buttons_d |= Input::BUTTON_B;
+        return;
+    }
 
     if (mShowLaunchConfirmModal) {
         const ButtonRect panel = ModalPanelRect(900, 300);
@@ -523,6 +707,9 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
 }
 
 const char *FileManagerScreen::BottomBarLeftHint() const {
+    if (mHomebrewView) {
+        return "A: Open  Y: Forwarder";
+    }
     if (mSelectionMode) {
         return "A: Toggle  X: Actions";
     }
@@ -557,10 +744,11 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         return;
     }
     if (mSettingsScreen || mTextEditor || mImageViewer || mGifViewer || mPdfViewer ||
-        mVideoPlayer || mAudioPlayer || mArchiveViewer ||
-        mShowMessageModal || mShowLaunchConfirmModal || mShowBrickWarningModal ||
+        mVideoPlayer || mAudioPlayer || mArchiveViewer || mAppStore ||
+        mShowInfoModal || mShowMessageModal || mShowLaunchConfirmModal || mShowBrickWarningModal ||
         mShowDeleteConfirmModal || mShowOverwriteModal || mShowContextMenu ||
-        mShowDeletionModal || mShowLoadingModal || mShowCopyProgressModal) {
+        mShowDeletionModal || mShowLoadingModal || mShowCopyProgressModal ||
+        mShowForwarderTargetModal || mShowForwarderProgressModal) {
         return;
     }
 
@@ -585,8 +773,10 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         }
     }
 
+    const char *centerHint = mHomebrewView ? "B: Back" : BOTTOM_BAR_CENTER_HINT;
+    const char *rightHint  = mHomebrewView ? "" : BOTTOM_BAR_RIGHT_HINT;
     const std::vector<Screen::HintBox> hints =
-        BottomBarHints(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT);
+        BottomBarHints(BottomBarLeftHint(), centerHint, rightHint);
     for (size_t i = 0; i < hints.size(); i++) {
         if (!hints[i].Contains(mPointerX, mPointerY)) {
             continue;
@@ -606,6 +796,11 @@ void FileManagerScreen::ApplyPointer(Input &input) {
     }
 
     if (mPointerHint >= 0) {
+        return;
+    }
+
+    if (mHomebrewView) {
+        HomebrewHover(mPointerX, mPointerY);
         return;
     }
 
@@ -678,13 +873,17 @@ FileManagerScreen::ButtonRect FileManagerScreen::ContextMenuItemRect(const Butto
 bool FileManagerScreen::Update(Input &input) {
     ApplyPointer(input);
 
+    AppStoreScreen::Prefetch();
+    AppStoreScreen::PollPrefetch();
+    AppStoreScreen::ScanInstalled();
+
     if (mPointerDividerDragging) {
         input.data.buttons_d &= ~static_cast<uint32_t>(Input::BUTTON_A);
     }
 
     const bool subScreenOpen = mSettingsScreen || mTextEditor || mImageViewer ||
                                mGifViewer || mPdfViewer || mVideoPlayer ||
-                               mAudioPlayer || mArchiveViewer;
+                               mAudioPlayer || mArchiveViewer || mAppStore;
     if (!subScreenOpen) {
         const uint32_t spaceVersion = FileManager::VolumeSpaceVersion();
         if (spaceVersion != mVolumeSpaceVersion) {
@@ -692,9 +891,7 @@ bool FileManagerScreen::Update(Input &input) {
             RefreshPanes();
         }
 
-        const FilesystemManager::SdCardEvent sdEvent =
-            FileManager::SdSpaceQueryPending() ? FilesystemManager::SdCardEvent::None
-                                               : FilesystemManager::PollSdCard();
+        const FilesystemManager::SdCardEvent sdEvent = FilesystemManager::PollSdCard();
         if (sdEvent == FilesystemManager::SdCardEvent::Removed) {
             mSdCardRemoved = true;
         }
@@ -719,6 +916,50 @@ bool FileManagerScreen::Update(Input &input) {
     if ((input.data.buttons_d & Input::BUTTON_A) != 0 && mPointerHintButton != 0) {
         input.data.buttons_d = (input.data.buttons_d & ~static_cast<uint32_t>(Input::BUTTON_A)) |
                                mPointerHintButton;
+    }
+
+    if (mShowForwarderProgressModal) {
+        PollForwarderJob();
+        if (mShowForwarderProgressModal) {
+            if (input.data.buttons_d & Input::BUTTON_B) {
+                if (mForwarderJob) {
+                    mForwarderJob->cancel.store(true);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (mShowForwarderTargetModal) {
+        if (input.data.buttons_d & Input::BUTTON_LEFT) {
+            mForwarderTargetSelection = (mForwarderTargetSelection + 2) % 3;
+        }
+        if (input.data.buttons_d & Input::BUTTON_RIGHT) {
+            mForwarderTargetSelection = (mForwarderTargetSelection + 1) % 3;
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            const int selection = mForwarderTargetSelection;
+            mShowForwarderTargetModal = false;
+            mForwarderTargetSelection = 0;
+            if (selection == 0) {
+                StartForwarderInstall(false);
+            } else if (selection == 1) {
+                StartForwarderInstall(true);
+            }
+        }
+        if (input.data.buttons_d & Input::BUTTON_B) {
+            mShowForwarderTargetModal = false;
+            mForwarderTargetSelection = 0;
+        }
+        return true;
+    }
+
+    if (mShowInfoModal) {
+        if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
+            mShowInfoModal = false;
+            sfx::play(sfx::Id::Back);
+        }
+        return true;
     }
 
     if (mShowMessageModal) {
@@ -848,6 +1089,45 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
+    if (mHomebrewView) {
+        if (input.data.buttons_d & (Input::BUTTON_B | Input::BUTTON_R)) {
+            sfx::play(sfx::Id::Back);
+            CloseHomebrewView();
+            return true;
+        }
+        if (input.data.buttons_d & Input::BUTTON_LEFT) {
+            MoveHomebrewSelection(-1, 0);
+        }
+        if (input.data.buttons_d & Input::BUTTON_RIGHT) {
+            MoveHomebrewSelection(1, 0);
+        }
+        if (input.data.buttons_d & Input::BUTTON_UP) {
+            MoveHomebrewSelection(0, -1);
+        }
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            MoveHomebrewSelection(0, 1);
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            if (mHomebrewSelected < mHomebrewItems.size()) {
+                sfx::play(sfx::Id::Select);
+                LaunchHomebrew(mHomebrewItems[mHomebrewSelected].displayPath);
+            }
+            return true;
+        }
+        if (input.data.buttons_d & Input::BUTTON_Y) {
+            if (mHomebrewSelected < mHomebrewItems.size()) {
+                sfx::play(sfx::Id::Select);
+                const HomebrewEntry& item = mHomebrewItems[mHomebrewSelected];
+                mForwarderSourcePath = item.displayPath;
+                mForwarderSourceName = item.name;
+                mForwarderTargetSelection = 0;
+                mShowForwarderTargetModal = true;
+            }
+            return true;
+        }
+        return true;
+    }
+
     if (mSettingsScreen) {
         if (!mSettingsScreen->Update(input) || mSettingsScreen->ShouldClose()) {
             if (mSettingsScreen->SettingsChanged()) {
@@ -946,6 +1226,17 @@ bool FileManagerScreen::Update(Input &input) {
         }
         return true;
     }
+
+    if (mAppStore) {
+        if (!mAppStore->Update(input) || mAppStore->ShouldClose()) {
+            const bool installed = mAppStore->InstalledSomething();
+            mAppStore.reset();
+            if (installed) {
+                CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
+            }
+        }
+        return true;
+    }
     
     if (mSplitActive && !Keyboard::IsActive() && !mTouchTracking &&
         (input.data.buttons_d & (Input::BUTTON_LEFT | Input::BUTTON_RIGHT))) {
@@ -960,6 +1251,20 @@ bool FileManagerScreen::Update(Input &input) {
             mRepeatAccum = 0.0f;
             sfx::play(sfx::Id::Move);
         }
+        return true;
+    }
+
+    if ((input.data.buttons_d & Input::BUTTON_L) && !Keyboard::IsActive() &&
+        !mSelectionMode) {
+        sfx::play(sfx::Id::Select);
+        OpenHomebrewView();
+        return true;
+    }
+
+    if ((input.data.buttons_d & Input::BUTTON_R) && !Keyboard::IsActive()) {
+        sfx::play(sfx::Id::Select);
+        HomebrewReturn::SetCurrentFolder(CurrentManager().GetCurrentPath());
+        mAppStore = std::make_unique<AppStoreScreen>();
         return true;
     }
 
@@ -1163,10 +1468,24 @@ bool FileManagerScreen::Update(Input &input) {
                         mShowDeleteConfirmModal = true;
                         mDeleteConfirmSelection = 0;
                     }
+                } else if (mContextMenuSelection == InstallForwarderMenuItemIndex() && CanInstallForwarderSelectedEntry()) {
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        const auto& entry = entries[CurrentSelection()];
+                        mForwarderSourcePath = entry.path;
+                        mForwarderSourceName = entry.name;
+                        mForwarderTargetSelection = 0;
+                        mShowForwarderTargetModal = true;
+                    }
                 } else if (mContextMenuSelection == 8 && CanExtractSelectedEntry()) {
                     const auto& entries = CurrentManager().GetEntries();
                     if (!entries.empty() && CurrentSelection() < entries.size()) {
                         ExtractArchiveEntry(entries[CurrentSelection()]);
+                    }
+                } else if (mContextMenuSelection == InfoMenuItemIndex() && CanShowInfoOption()) {
+                    const auto& entries = CurrentManager().GetEntries();
+                    if (!entries.empty() && CurrentSelection() < entries.size()) {
+                        ShowFolderInfo(entries[CurrentSelection()]);
                     }
                 } else if (mContextMenuSelection == SplitMenuItemIndex()) {
                     if (mSplitActive) {
@@ -1274,13 +1593,7 @@ bool FileManagerScreen::Update(Input &input) {
                         mPdfViewer = std::make_unique<PdfViewerScreen>(entry.path);
                     }
                     else if (IsVideoFile(entry.name)) {
-                        WHBLogPrintf("VIDEO FILE SELECTED");
-                        WHBLogPrintf("File name: %s", entry.name.c_str());
-                        WHBLogPrintf("Full path: %s", entry.path.c_str());
-                        WHBLogPrintf("File size: %u bytes", (unsigned int)entry.size);
-                        WHBLogPrintf("Creating VideoPlayerScreen...");
                         mVideoPlayer = std::make_unique<VideoPlayerScreen>(entry.path);
-                        WHBLogPrintf("VideoPlayerScreen created");
                     }
                     else if (IsAudioFile(entry.name)) {
                         mAudioPlayer = std::make_unique<AudioPlayerScreen>(entry.path);
@@ -1477,14 +1790,51 @@ bool FileManagerScreen::CanShowSplitOption() {
 }
 
 int FileManagerScreen::SplitMenuItemIndex() {
+    return 8 + (CanExtractSelectedEntry() ? 1 : 0) +
+           (CanInstallForwarderSelectedEntry() ? 1 : 0);
+}
+
+int FileManagerScreen::InstallForwarderMenuItemIndex() {
     return 8 + (CanExtractSelectedEntry() ? 1 : 0);
+}
+
+bool FileManagerScreen::CanInstallForwarderSelectedEntry() {
+    if (mSelectionMode) {
+        return false;
+    }
+    const auto& entries = CurrentManager().GetEntries();
+    if (entries.empty() || CurrentSelection() >= entries.size()) {
+        return false;
+    }
+    const FileEntry& entry = entries[CurrentSelection()];
+    return !entry.isDirectory && (IsWUHBFile(entry.name) || IsRPXFile(entry.name));
 }
 
 int FileManagerScreen::ContextMenuOptionCount() {
     if (mSelectionMode) {
         return 5;
     }
-    return 8 + (CanExtractSelectedEntry() ? 1 : 0) + (CanShowSplitOption() ? 1 : 0);
+    return 8 + (CanExtractSelectedEntry() ? 1 : 0) +
+           (CanInstallForwarderSelectedEntry() ? 1 : 0) +
+           (CanShowSplitOption() ? 1 : 0) +
+           (CanShowInfoOption() ? 1 : 0);
+}
+
+bool FileManagerScreen::CanShowInfoOption() {
+    if (mSelectionMode) {
+        return false;
+    }
+    const auto& entries = CurrentManager().GetEntries();
+    if (entries.empty() || CurrentSelection() >= entries.size()) {
+        return false;
+    }
+    return entries[CurrentSelection()].isDirectory;
+}
+
+int FileManagerScreen::InfoMenuItemIndex() {
+    return 8 + (CanExtractSelectedEntry() ? 1 : 0) +
+           (CanInstallForwarderSelectedEntry() ? 1 : 0) +
+           (CanShowSplitOption() ? 1 : 0);
 }
 
 void FileManagerScreen::BeginSplit() {
@@ -1621,11 +1971,6 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
                                 Gfx::COLOR_WHITE);
         }
 
-        // Only the highlighted row is measured, selecting anything else stops the walk.
-        if (isSelected) {
-            FileManager::RequestFolderSize(entry.isDirectory ? entry.path : std::string());
-        }
-
         if (showDate) {
             Gfx::Print(dateRight, rowCenterY, DATE_FONT_SIZE, detailColor,
                        entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
@@ -1636,12 +1981,6 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
         } else if (showSize && !entry.isDirectory) {
             Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
                        entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
-        } else if (showSize && entry.isDirectory) {
-            const std::string folderSize = FileManager::FolderSizeText(entry.path);
-            if (!folderSize.empty()) {
-                Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
-                           folderSize, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
-            }
         }
 
         y += LIST_ROW_HEIGHT;
@@ -1827,6 +2166,11 @@ void FileManagerScreen::DrawContextMenu() {
                            "Delete"};
     const int pasteItemIndex = 5;
     const int extractItemIndex = 8;
+    const bool canInstall = CanInstallForwarderSelectedEntry();
+    const int installItemIndex = canInstall ? InstallForwarderMenuItemIndex() : -1;
+    const bool canShowInfo = CanShowInfoOption();
+    const int infoItemIndex = canShowInfo ? InfoMenuItemIndex() : -1;
+    const int splitItemIndex = SplitMenuItemIndex();
     bool canPaste = (!mClipboardPath.empty() || !mMultiClipboardPaths.empty()) &&
                      CanPasteInCurrentPath();
     bool canDelete = CanDeleteInCurrentPath();
@@ -1855,11 +2199,14 @@ void FileManagerScreen::DrawContextMenu() {
     
     for (int i = 0; i < optionCount; i++) {
         std::string label;
-        const int splitItemIndex = SplitMenuItemIndex();
         if (mSelectionMode) {
             label = selectionItems[i];
+        } else if (i == infoItemIndex) {
+            label = "Info";
         } else if (i == splitItemIndex) {
             label = mSplitActive ? "Close Split" : "Split";
+        } else if (i == installItemIndex) {
+            label = "Install forwarder";
         } else if (i == extractItemIndex) {
             label = extractLabel;
         } else {
@@ -2597,15 +2944,122 @@ void FileManagerScreen::DrawLaunchConfirmModal() {
                Gfx::COLOR_WHITE, "Never mind", Gfx::ALIGN_CENTER);
 }
 
+void FileManagerScreen::DrawForwarderTargetModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+
+    const ButtonRect panel = ModalPanelRect(1000, 340);
+    Gfx::DrawPanel(panel.x, panel.y, panel.w, panel.h);
+
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 40, 30, Gfx::COLOR_WHITE,
+               "Install forwarder", Gfx::ALIGN_CENTER);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 95, 26, Gfx::COLOR_ALT_TEXT,
+               Gfx::TruncateToWidth(mForwarderSourceName, 26, panel.w - 80), Gfx::ALIGN_CENTER);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 140, 24, Gfx::COLOR_WHITE,
+               "Where do you want to install it?", Gfx::ALIGN_CENTER);
+
+    const char* labels[] = {"NAND", "USB", "Cancel"};
+    for (int i = 0; i < 3; i++) {
+        const ButtonRect button = OverwriteButtonRect(panel.x, panel.w, 3, i, panel.y + 215);
+        Gfx::DrawRectFilled(button.x, button.y, button.w, button.h,
+                            mForwarderTargetSelection == i ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+        Gfx::Print(button.x + button.w / 2, button.y + button.h / 2 + 5, 28,
+                   Gfx::COLOR_WHITE, labels[i], Gfx::ALIGN_CENTER);
+    }
+
+    DrawCenteredHints("A: Select  B: Cancel", panel.x + panel.w / 2,
+                      panel.y + panel.h - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawForwarderProgressModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+
+    const ButtonRect panel = ModalPanelRect(900, 360);
+    Gfx::DrawPanel(panel.x, panel.y, panel.w, panel.h);
+
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 40, 30, Gfx::COLOR_WHITE,
+               "Installing forwarder", Gfx::ALIGN_CENTER);
+
+    const int step = mForwarderJob ? mForwarderJob->step.load() : 0;
+    const int percent = mForwarderJob ? mForwarderJob->percent.load() : 0;
+    const bool cancelling = mForwarderJob && mForwarderJob->cancel.load();
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 95, 28, Gfx::COLOR_ALT_TEXT,
+               cancelling ? "Cancelling..." : wup::ForwarderStepText(step), Gfx::ALIGN_CENTER);
+
+    const int barMargin = 50;
+    const int barY = panel.y + 150;
+    const int barHeight = 36;
+    const int barWidth = panel.w - barMargin * 2;
+    const int barX = panel.x + barMargin;
+    Gfx::DrawRectFilled(barX, barY, barWidth, barHeight, Gfx::COLOR_BARS);
+    int clamped = percent < 0 ? 0 : (percent > 100 ? 100 : percent);
+    const int filled = barWidth * clamped / 100;
+    if (filled > 0) {
+        Gfx::DrawRectFilled(barX, barY, filled, barHeight, Gfx::COLOR_HIGHLIGHTED);
+    }
+    Gfx::DrawRectFilled(barX, barY, barWidth, 2, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(barX, barY + barHeight - 2, barWidth, 2, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(barX, barY, 2, barHeight, Gfx::COLOR_WHITE);
+    Gfx::DrawRectFilled(barX + barWidth - 2, barY, 2, barHeight, Gfx::COLOR_WHITE);
+    Gfx::Print(panel.x + panel.w / 2, barY + barHeight + 28, 26, Gfx::COLOR_ALT_TEXT,
+               std::to_string(clamped) + "%", Gfx::ALIGN_CENTER);
+
+    const ButtonRect cancel = OverwriteButtonRect(panel.x, panel.w, 1, 0, panel.y + 250);
+    Gfx::DrawRectFilled(cancel.x, cancel.y, cancel.w, cancel.h, Gfx::COLOR_BARS);
+    Gfx::Print(cancel.x + cancel.w / 2, cancel.y + cancel.h / 2 + 5, 28,
+               Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
+
+    DrawCenteredHints("B: Cancel", panel.x + panel.w / 2,
+                      panel.y + panel.h - 30, 30, 22);
+}
+
+void FileManagerScreen::StartForwarderInstall(bool toUsb) {
+    if (mForwarderSourcePath.empty()) {
+        return;
+    }
+
+    auto job = std::make_shared<wup::ForwarderInstallJob>();
+    job->sourceRealPath = PathConverter::ToRealPath(mForwarderSourcePath);
+    job->toUsb = toUsb;
+    job->titleName = mForwarderSourceName;
+
+    if (!wup::StartForwarderInstall(job)) {
+        ShowMessage("Install failed", "Could not start the install.");
+        return;
+    }
+
+    mForwarderJob = job;
+    mShowForwarderProgressModal = true;
+}
+
+void FileManagerScreen::PollForwarderJob() {
+    if (!mForwarderJob) {
+        return;
+    }
+
+    const int stage = mForwarderJob->stage.load();
+    if (stage == 0) {
+        return;
+    }
+
+    auto job = mForwarderJob;
+    mForwarderJob.reset();
+    mShowForwarderProgressModal = false;
+
+    if (stage == 1) {
+        ShowMessage("Forwarder installed", job->titleName + " is now on the Wii U Menu.");
+    } else if (stage == 3) {
+        ShowMessage("Install cancelled", "The forwarder was not installed.");
+    } else {
+        ShowMessage("Install failed", job->error.empty() ? "The forwarder could not be installed." : job->error);
+    }
+    RefreshPanes();
+}
+
 void FileManagerScreen::LaunchHomebrew(const std::string& path) {
-    WHBLogPrintf("===========================================");
-    WHBLogPrintf("LAUNCHING HOMEBREW/GAME");
-    WHBLogPrintf("===========================================");
-    WHBLogPrintf("Display path: %s", path.c_str());
+    WHBLogPrintf("[launch] %s", path.c_str());
     
     // Convert display path to real path first
     std::string realPath = PathConverter::ToRealPath(path);
-    WHBLogPrintf("Real path: %s", realPath.c_str());
     
     bool isGameRPX = false;
     uint64_t titleId = 0;
@@ -2619,7 +3073,6 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         
         if (lastSlash != std::string::npos) {
             std::string titleIdStr = beforeCode.substr(lastSlash + 1);
-            WHBLogPrintf("Potential title ID: %s", titleIdStr.c_str());
             
             // Try to parse as hex title ID (8 characters for low part)
             if (titleIdStr.length() == 8) {
@@ -2630,13 +3083,11 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
                     size_t titleIdPos = beforeCode.find_last_of('/', lastSlash - 1);
                     if (titleIdPos != std::string::npos) {
                         std::string highIdStr = beforeCode.substr(titleIdPos + 1, lastSlash - titleIdPos - 1);
-                        WHBLogPrintf("Potential high ID: %s", highIdStr.c_str());
                         
                         if (highIdStr.length() == 8) {
                             uint32_t titleIdHigh = std::stoul(highIdStr, nullptr, 16);
                             titleId = ((uint64_t)titleIdHigh << 32) | titleIdLow;
                             isGameRPX = true;
-                            WHBLogPrintf("Detected game title ID: %08X-%08X", titleIdHigh, titleIdLow);
                         }
                     }
                 } catch (...) {
@@ -2647,9 +3098,7 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
     }
     
     if (isGameRPX && titleId != 0) {
-        WHBLogPrintf("This is a full WiiU game RPX");
-        WHBLogPrintf("Title ID: %016llX", titleId);
-        WHBLogPrintf("Launching game via _SYSLaunchTitleWithStdArgsInNoSplash");
+        WHBLogPrintf("[launch] game title %016llX", titleId);
         
         // Launch the game using its title ID
         // The system will automatically find the game files on USB... works 85% of the time, semi-placeholder
@@ -2657,13 +3106,10 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         _SYSLaunchTitleWithStdArgsInNoSplash(titleId, nullptr);
         
         // If reached here, launch may have failed or is processing
-        WHBLogPrintf("Launch command sent");
-        WHBLogPrintf("===========================================");
         return;
     }
     
     // Not a game RPX, treat as homebrew (Still needs to be worked on; can sometimes fail)
-    WHBLogPrintf("Treating as homebrew application");
     
     bool isUSB = (realPath.find("storage_usb:/") == 0);
     std::string launchPath;
@@ -2671,8 +3117,7 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
     bool needsCleanup = false;
     
     if (isUSB) {
-        WHBLogPrintf("USB path detected - RPXLoader only supports SD card");
-        WHBLogPrintf("Copying file to temporary SD location...");
+        // RPXLoader only reads the SD card, so the file goes there first.
         
         // Extract filename from path
         size_t lastSlash = realPath.find_last_of('/');
@@ -2680,21 +3125,18 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         
         tempFilePath = "sd:/wiiu/temp_rpx_" + filename;
         
-        WHBLogPrintf("Temp file: %s", tempFilePath.c_str());
         
         // Copy file from USB to SD
         std::ifstream src(realPath, std::ios::binary);
         if (!src.is_open()) {
-            WHBLogPrintf("ERROR: Failed to open source file: %s", realPath.c_str());
-            WHBLogPrintf("===========================================");
+            WHBLogPrintf("[launch] cannot read %s", realPath.c_str());
             return;
         }
         
         std::ofstream dst(tempFilePath, std::ios::binary);
         if (!dst.is_open()) {
-            WHBLogPrintf("ERROR: Failed to create temp file: %s", tempFilePath.c_str());
+            WHBLogPrintf("[launch] cannot write %s", tempFilePath.c_str());
             src.close();
-            WHBLogPrintf("===========================================");
             return;
         }
         
@@ -2702,7 +3144,6 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
         src.close();
         dst.close();
         
-        WHBLogPrintf("File copied successfully");
         
         launchPath = "wiiu/temp_rpx_" + filename;
         needsCleanup = true;
@@ -2710,50 +3151,46 @@ void FileManagerScreen::LaunchHomebrew(const std::string& path) {
     else {
         if (realPath.find("sd:/") == 0) {
             launchPath = realPath.substr(4);  // Remove "sd:/"
-            WHBLogPrintf("SD path detected, normalized to: %s", launchPath.c_str());
         }
         else if (realPath.find("storage_sd:/") == 0) {
             launchPath = realPath.substr(12);
-            WHBLogPrintf("SD mount path detected, normalized to: %s", launchPath.c_str());
         }
         else if (realPath.find("fs:/vol/external01/") == 0) {
             launchPath = realPath.substr(19);  // Remove "fs:/vol/external01/"
-            WHBLogPrintf("FS SD path detected, normalized to: %s", launchPath.c_str());
         }
         else {
             launchPath = realPath;
-            WHBLogPrintf("Using path as-is: %s", launchPath.c_str());
         }
     }
     
+    const bool returnArmed = HomebrewReturn::ArmLaunch(CurrentManager().GetCurrentPath());
+
     // Initialize RPXLoader
     RPXLoaderStatus initRes = RPXLoader_InitLibrary();
     if (initRes != RPX_LOADER_RESULT_SUCCESS) {
-        WHBLogPrintf("RPXLoader_InitLibrary failed: %s", RPXLoader_GetStatusStr(initRes));
+        if (returnArmed) {
+            HomebrewReturn::CancelLaunch();
+        }
+        WHBLogPrintf("[launch] loader failed: %s", RPXLoader_GetStatusStr(initRes));
         if (needsCleanup) {
             std::remove(tempFilePath.c_str());
-            WHBLogPrintf("Temp file cleaned up");
         }
-        WHBLogPrintf("===========================================");
         return;
     }
-    
-    WHBLogPrintf("RPXLoader initialized successfully");
-    WHBLogPrintf("Attempting to launch: %s", launchPath.c_str());
-    
+
     // Launch homebrew
     RPXLoaderStatus res = RPXLoader_LaunchHomebrew(launchPath.c_str());
     if (res != RPX_LOADER_RESULT_SUCCESS) {
-        WHBLogPrintf("Failed to launch: %s", RPXLoader_GetStatusStr(res));
-    } else {
-        WHBLogPrintf("Launch successful!");
+        if (returnArmed) {
+            HomebrewReturn::CancelLaunch();
+        }
+        WHBLogPrintf("[launch] failed: %s", RPXLoader_GetStatusStr(res));
     }
     
     RPXLoader_DeInitLibrary();
     
     if (needsCleanup && res != RPX_LOADER_RESULT_SUCCESS) {
         std::remove(tempFilePath.c_str());
-        WHBLogPrintf("Temp file cleaned up");
     }
 }
 
@@ -2848,6 +3285,40 @@ void FileManagerScreen::DrawMessageModal() {
     
     DrawCenteredHints("A: OK  B: Back", modalX + modalWidth / 2,
                       modalY + modalHeight - 30, 30, 22);
+}
+
+void FileManagerScreen::ShowFolderInfo(const FileEntry& entry) {
+    mInfoTitle = entry.name;
+    mInfoSizeText = "Calculating...";
+    mShowInfoModal = true;
+    Draw();
+    Gfx::Render();
+
+    const std::string realPath = PathConverter::ToRealPath(entry.path);
+    const uint64_t bytes = FileManager::CalculateTotalSize(realPath);
+    mInfoSizeText = FormatInfoSize(bytes);
+}
+
+void FileManagerScreen::DrawInfoModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+
+    const ButtonRect panel = ModalPanelRect(900, 280);
+
+    Gfx::DrawPanel(panel.x, panel.y, panel.w, panel.h);
+
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 50, 30,
+               Gfx::COLOR_WHITE, "Folder Info", Gfx::ALIGN_CENTER);
+
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 110, 26,
+               Gfx::COLOR_TEXT,
+               Gfx::TruncateToWidth(mInfoTitle, 26, panel.w - 80),
+               Gfx::ALIGN_CENTER);
+
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 170, 28,
+               Gfx::COLOR_WHITE, "Size: " + mInfoSizeText, Gfx::ALIGN_CENTER);
+
+    DrawCenteredHints("A: OK  B: Back", panel.x + panel.w / 2,
+                      panel.y + panel.h - 30, 30, 22);
 }
 
 void FileManagerScreen::DrawSdCardModal() {

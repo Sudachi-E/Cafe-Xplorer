@@ -13,6 +13,47 @@ namespace Gfx {
     static TTF_Font *sFont = nullptr;
     static std::map<int, TTF_Font*> sIconFontBySize;
     static std::map<std::tuple<int, int, int>, SDL_Texture*> sShapeTextures;
+
+    struct ColorKey {
+        int      size;
+        SDL_Color color;
+
+        bool operator<(const ColorKey &other) const {
+            if (size != other.size) return size < other.size;
+            if (color.r != other.color.r) return color.r < other.color.r;
+            if (color.g != other.color.g) return color.g < other.color.g;
+            if (color.b != other.color.b) return color.b < other.color.b;
+            return color.a < other.color.a;
+        }
+    };
+
+    struct GradientKey {
+        int      height;
+        SDL_Color top;
+        SDL_Color bottom;
+
+        bool operator<(const GradientKey &other) const {
+            if (height != other.height) return height < other.height;
+            if (top.r != other.top.r) return top.r < other.top.r;
+            if (top.g != other.top.g) return top.g < other.top.g;
+            if (top.b != other.top.b) return top.b < other.top.b;
+            if (top.a != other.top.a) return top.a < other.top.a;
+            if (bottom.r != other.bottom.r) return bottom.r < other.bottom.r;
+            if (bottom.g != other.bottom.g) return bottom.g < other.bottom.g;
+            if (bottom.b != other.bottom.b) return bottom.b < other.bottom.b;
+            return bottom.a < other.bottom.a;
+        }
+    };
+
+    static std::map<ColorKey, SDL_Texture *>    sCornerTextures;
+    static std::map<GradientKey, SDL_Texture *> sGradientTextures;
+
+    static uint32_t PackColor(SDL_Color color) {
+        return (static_cast<uint32_t>(color.a) << 24)
+             | (static_cast<uint32_t>(color.r) << 16)
+             | (static_cast<uint32_t>(color.g) << 8)
+             | static_cast<uint32_t>(color.b);
+    }
     static void *sFontData = nullptr;
     static uint32_t sFontSize = 0;
     static float sPointerTilt = 0.0f;
@@ -142,6 +183,10 @@ namespace Gfx {
         sIconFontBySize.clear();
         for (auto& [key, tex] : sShapeTextures) SDL_DestroyTexture(tex);
         sShapeTextures.clear();
+        for (auto& [key, tex] : sCornerTextures) SDL_DestroyTexture(tex);
+        sCornerTextures.clear();
+        for (auto& [key, tex] : sGradientTextures) SDL_DestroyTexture(tex);
+        sGradientTextures.clear();
         ClearTextCache();
 
         if (sRenderer) {
@@ -176,35 +221,130 @@ namespace Gfx {
         SDL_RenderFillRect(sRenderer, &rect);
     }
 
-    void DrawRectGradient(int x, int y, int w, int h, SDL_Color topColor, SDL_Color bottomColor) {
-        for (int i = 0; i < h; i++) {
-            float r = (float)i / h;
-            SDL_Color c = {
-                (uint8_t)(topColor.r + (bottomColor.r - topColor.r) * r),
-                (uint8_t)(topColor.g + (bottomColor.g - topColor.g) * r),
-                (uint8_t)(topColor.b + (bottomColor.b - topColor.b) * r),
-                (uint8_t)(topColor.a + (bottomColor.a - topColor.a) * r)
-            };
-            SDL_SetRenderDrawColor(sRenderer, c.r, c.g, c.b, c.a);
-            SDL_RenderDrawLine(sRenderer, x, y + i, x + w, y + i);
+    static SDL_Texture *GetCornerTexture(int radius, SDL_Color color) {
+        ColorKey key{radius, color};
+        auto     found = sCornerTextures.find(key);
+        if (found != sCornerTextures.end()) {
+            return found->second;
         }
+
+        SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, radius, radius, 32,
+                                                               SDL_PIXELFORMAT_ARGB8888);
+        if (!surface) {
+            return nullptr;
+        }
+
+        const uint32_t packed = PackColor(color);
+        const int      pitch  = surface->pitch / 4;
+        uint32_t      *pixels = static_cast<uint32_t *>(surface->pixels);
+
+        for (int y = 0; y < radius; y++) {
+            for (int x = 0; x < radius; x++) {
+
+                int covered = 0;
+                for (int sy = 0; sy < 2; sy++) {
+                    for (int sx = 0; sx < 2; sx++) {
+                        const float px = static_cast<float>(x) + 0.25f + 0.5f * static_cast<float>(sx);
+                        const float py = static_cast<float>(y) + 0.25f + 0.5f * static_cast<float>(sy);
+                        const float dx = static_cast<float>(radius) - px;
+                        const float dy = static_cast<float>(radius) - py;
+                        if (dx * dx + dy * dy <= static_cast<float>(radius * radius)) {
+                            covered++;
+                        }
+                    }
+                }
+
+                if (covered == 0) {
+                    pixels[y * pitch + x] = 0;
+                } else if (covered == 4) {
+                    pixels[y * pitch + x] = packed;
+                } else {
+                    SDL_Color part = color;
+                    part.a = static_cast<uint8_t>((static_cast<uint32_t>(color.a) *
+                                                   static_cast<uint32_t>(covered)) / 4u);
+                    pixels[y * pitch + x] = PackColor(part);
+                }
+            }
+        }
+
+        SDL_Texture *texture = SDL_CreateTextureFromSurface(sRenderer, surface);
+        SDL_FreeSurface(surface);
+        if (!texture) {
+            return nullptr;
+        }
+        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+
+        sCornerTextures[key] = texture;
+        return texture;
+    }
+
+    void DrawRectGradient(int x, int y, int w, int h, SDL_Color topColor, SDL_Color bottomColor) {
+        if (w <= 0 || h <= 0) return;
+
+        GradientKey key{h, topColor, bottomColor};
+        auto        found = sGradientTextures.find(key);
+        if (found == sGradientTextures.end()) {
+            SDL_Surface *surface = SDL_CreateRGBSurfaceWithFormat(0, 1, h, 32,
+                                                                  SDL_PIXELFORMAT_ARGB8888);
+            if (!surface) return;
+
+            const int pitch  = surface->pitch / 4;
+            uint32_t *pixels = static_cast<uint32_t *>(surface->pixels);
+            for (int i = 0; i < h; i++) {
+                const float f = static_cast<float>(i) / static_cast<float>(h);
+                SDL_Color c = {
+                    static_cast<uint8_t>(topColor.r + (bottomColor.r - topColor.r) * f),
+                    static_cast<uint8_t>(topColor.g + (bottomColor.g - topColor.g) * f),
+                    static_cast<uint8_t>(topColor.b + (bottomColor.b - topColor.b) * f),
+                    static_cast<uint8_t>(topColor.a + (bottomColor.a - topColor.a) * f)
+                };
+                pixels[i * pitch] = PackColor(c);
+            }
+
+            SDL_Texture *texture = SDL_CreateTextureFromSurface(sRenderer, surface);
+            SDL_FreeSurface(surface);
+            if (!texture) return;
+            SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+
+            found = sGradientTextures.emplace(key, texture).first;
+        }
+
+        SDL_Rect target{x, y, w, h};
+        SDL_RenderCopy(sRenderer, found->second, nullptr, &target);
     }
 
     void DrawRectRounded(int x, int y, int w, int h, int radius, SDL_Color color) {
+        if (w <= 0 || h <= 0) return;
+
+        int r = radius;
+        if (r < 0) r = 0;
+        if (r * 2 > w) r = w / 2;
+        if (r * 2 > h) r = h / 2;
+
         SDL_SetRenderDrawColor(sRenderer, color.r, color.g, color.b, color.a);
         SDL_Rect rects[3] = {
-            {x + radius, y,              w - 2*radius, h             },
-            {x,          y + radius,     radius,       h - 2*radius  },
-            {x + w - radius, y + radius, radius,       h - 2*radius  }
+            {x + r,          y,         w - 2 * r, h},
+            {x,              y + r,     r,         h - 2 * r},
+            {x + w - r,      y + r,     r,         h - 2 * r}
         };
         SDL_RenderFillRects(sRenderer, rects, 3);
-        for (int dy = 0; dy < radius; dy++) {
-            int dx = (int)std::sqrt((float)(radius*radius - dy*dy));
-            SDL_RenderDrawLine(sRenderer, x + radius - dx,     y + radius - dy,     x + radius,         y + radius - dy);
-            SDL_RenderDrawLine(sRenderer, x + w - radius,      y + radius - dy,     x + w - radius + dx, y + radius - dy);
-            SDL_RenderDrawLine(sRenderer, x + radius - dx,     y + h - radius + dy, x + radius,          y + h - radius + dy);
-            SDL_RenderDrawLine(sRenderer, x + w - radius,      y + h - radius + dy, x + w - radius + dx, y + h - radius + dy);
-        }
+
+        if (r <= 0) return;
+
+        SDL_Texture *corner = GetCornerTexture(r, color);
+        if (!corner) return;
+
+        const SDL_Rect source{0, 0, r, r};
+        SDL_Rect topLeft{x, y, r, r};
+        SDL_Rect topRight{x + w - r, y, r, r};
+        SDL_Rect bottomLeft{x, y + h - r, r, r};
+        SDL_Rect bottomRight{x + w - r, y + h - r, r, r};
+
+        SDL_RenderCopy(sRenderer, corner, &source, &topLeft);
+        SDL_RenderCopyEx(sRenderer, corner, &source, &topRight, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
+        SDL_RenderCopyEx(sRenderer, corner, &source, &bottomLeft, 0.0, nullptr, SDL_FLIP_VERTICAL);
+        SDL_RenderCopyEx(sRenderer, corner, &source, &bottomRight, 0.0, nullptr,
+                         static_cast<SDL_RendererFlip>(SDL_FLIP_HORIZONTAL | SDL_FLIP_VERTICAL));
     }
 
     static constexpr int ICON_SS = 4;
@@ -586,10 +726,18 @@ namespace Gfx {
     }
 
     int GetTextWidth(int size, const std::string& text) {
+        if (text.empty()) return 0;
+
+        static std::map<std::pair<int, std::string>, int> sWidthCache;
+
+        const auto key = std::make_pair(size, text);
+        auto it = sWidthCache.find(key);
+        if (it != sWidthCache.end()) return it->second;
+
         TTF_Font* font = GetFontForSize(size);
-        if (!font || text.empty()) return 0;
         int w = 0;
-        TTF_SizeUTF8(font, text.c_str(), &w, nullptr);
+        if (font) TTF_SizeUTF8(font, text.c_str(), &w, nullptr);
+        sWidthCache.emplace(key, w);
         return w;
     }
 

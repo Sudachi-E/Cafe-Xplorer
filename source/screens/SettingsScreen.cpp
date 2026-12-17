@@ -3,8 +3,12 @@
 #include "../audio/Bgm.hpp"
 #include "../audio/Sfx.hpp"
 #include "../utils/config/Settings.hpp"
+#include "../utils/config/HomebrewReturn.hpp"
+#include "../utils/logger.h"
 #include "../utils/network/FtpServer.hpp"
+#include "../utils/network/UpdateChecker.hpp"
 #include <whb/log.h>
+#include <coreinit/launch.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -30,6 +34,13 @@ static constexpr int ROW_RADIUS       = 12;
 static constexpr int PILL_H           = 36;
 static constexpr int PILL_RADIUS      = 10;
 
+static constexpr int UPDATE_MODAL_W        = 960;
+static constexpr int UPDATE_MODAL_H        = 620;
+static constexpr int REBOOT_MODAL_W        = 900;
+static constexpr int REBOOT_MODAL_H        = 300;
+static constexpr int UPDATE_CHANGELOG_ROWS = 8;
+static constexpr int UPDATE_LINE_H         = 36;
+
 static constexpr float    STICK_DEADZONE        = 0.45f;
 static constexpr uint32_t STICK_FIRST_REPEAT_MS = 320;
 static constexpr uint32_t STICK_NEXT_REPEAT_MS  = 110;
@@ -39,6 +50,7 @@ static constexpr int CAT_NETWORK = 1;
 static constexpr int CAT_DISPLAY = 2;
 static constexpr int CAT_INPUT   = 3;
 static constexpr int CAT_AUDIO   = 4;
+static constexpr int CAT_DEBUG   = 5;
 
 struct CategoryInfo {
     const char* name;
@@ -47,10 +59,11 @@ struct CategoryInfo {
 
 static const CategoryInfo kCategories[] = {
     { "System",  "Storage & files" },
-    { "Network", "FTP server"     },
+    { "Network", "FTP & updates"  },
     { "Display", "Date & time"     },
     { "Input",   "Keyboard"        },
     { "Audio",   "Sound & music"   },
+    { "Debug",   "Logging"         },
 };
 static constexpr int kCategoryCount =
     static_cast<int>(sizeof(kCategories) / sizeof(kCategories[0]));
@@ -122,6 +135,9 @@ SettingsScreen::SettingsScreen()
     , mBgmEnabled(true)
     , mBgmAvailable(false)
     , mBrickWarningEnabled(true)
+    , mReturnToFileManager(false)
+    , mReturnInstallFailed(false)
+    , mDebugLogEnabled(false)
     , mShowFtpResult(false)
     , mFtpModalOption(0)
     , mStickDirX(0)
@@ -132,6 +148,10 @@ SettingsScreen::SettingsScreen()
     , mPointerY(0)
     , mPointerHint(-1)
     , mPointerHintButton(0)
+    , mShowUpdateModal(false)
+    , mShowReturnRebootModal(false)
+    , mUpdateChangelog(false)
+    , mUpdateScroll(0)
 {
     LoadSettings();
 }
@@ -147,6 +167,8 @@ void SettingsScreen::LoadSettings() {
     mBgmEnabled = Settings::GetBgmEnabled();
     mBgmAvailable = bgm::available();
     mBrickWarningEnabled = Settings::GetBrickWarningEnabled();
+    mReturnToFileManager = Settings::GetReturnToFileManager();
+    mDebugLogEnabled = Settings::GetDebugLogEnabled();
     bgm::set_enabled(mBgmEnabled);
 }
 
@@ -160,6 +182,8 @@ void SettingsScreen::SaveSettings() {
     Settings::SetSfxEnabled(mSfxEnabled);
     Settings::SetBgmEnabled(mBgmEnabled);
     Settings::SetBrickWarningEnabled(mBrickWarningEnabled);
+    Settings::SetReturnToFileManager(mReturnToFileManager);
+    Settings::SetDebugLogEnabled(mDebugLogEnabled);
     Settings::Save();
 
     sfx::set_enabled(mSfxEnabled);
@@ -227,6 +251,38 @@ void SettingsScreen::ToggleBrickWarning() {
     SaveSettings();
 }
 
+void SettingsScreen::ToggleReturnToFileManager() {
+    if (!mReturnToFileManager) {
+        if (!HomebrewReturn::InstallPlugin()) {
+            mReturnInstallFailed = true;
+            WHBLogPrintf("[return] cannot enable: no Aroma plugins folder");
+            return;
+        }
+        mReturnInstallFailed = false;
+        mReturnToFileManager = true;
+        WHBLogPrintf("[return] enabled");
+        SaveSettings();
+        mShowReturnRebootModal = true;
+    } else {
+        mReturnToFileManager = false;
+        HomebrewReturn::RemovePlugin();
+        HomebrewReturn::ResetReturnFiles();
+        WHBLogPrintf("[return] disabled");
+        SaveSettings();
+    }
+}
+
+void SettingsScreen::ToggleDebugLogging() {
+    mDebugLogEnabled = !mDebugLogEnabled;
+    SaveSettings();
+    if (mDebugLogEnabled) {
+        setFileLoggingEnabled(1);
+    } else {
+        removeLogFile();
+    }
+    WHBLogPrintf("Toggled debug logging: %d", mDebugLogEnabled);
+}
+
 void SettingsScreen::ToggleFtpServer() {
     if (mFtpServerEnabled) {
         FtpServer::Stop();
@@ -292,10 +348,11 @@ uint32_t SettingsScreen::PollStickButtons(const Input& input) {
 
 int SettingsScreen::RowCountForCategory(int category) const {
     switch (category) {
-        case CAT_SYSTEM:  return 3;
-        case CAT_NETWORK: return 1;
+        case CAT_SYSTEM:  return 4;
+        case CAT_NETWORK: return 2;
         case CAT_AUDIO:   return mBgmAvailable ? 2 : 1;
         case CAT_INPUT:   return 2;
+        case CAT_DEBUG:   return 1;
         default:         return 1;
     }
 }
@@ -305,10 +362,12 @@ void SettingsScreen::ActivateRow(int category, int row) {
         case CAT_SYSTEM:
             if (row == 0)      ToggleFullFilesystemAccess();
             else if (row == 1) ToggleShowHiddenFiles();
-            else               ToggleBrickWarning();
+            else if (row == 2) ToggleBrickWarning();
+            else               ToggleReturnToFileManager();
             break;
         case CAT_NETWORK:
-            ToggleFtpServer();
+            if (row == 0) ToggleFtpServer();
+            else          OpenUpdateModal();
             break;
         case CAT_DISPLAY:
             ToggleDateFormat();
@@ -321,9 +380,36 @@ void SettingsScreen::ActivateRow(int category, int row) {
             if (row == 0) ToggleSfx();
             else          ToggleBgm();
             break;
+        case CAT_DEBUG:
+            ToggleDebugLogging();
+            break;
         default:
             break;
     }
+}
+
+void SettingsScreen::OpenUpdateModal() {
+    const UpdateInfo& info = UpdateChecker::CheckNow();
+
+    mUpdateChangelog = false;
+    mUpdateScroll    = 0;
+    mUpdateLines.clear();
+
+    std::string line;
+    for (char c : info.changelog) {
+        if (c == '\n') {
+            if (!line.empty()) mUpdateLines.push_back(line);
+            line.clear();
+        } else {
+            line += c;
+        }
+    }
+    if (!line.empty()) mUpdateLines.push_back(line);
+
+    mShowUpdateModal = true;
+    WHBLogPrintf("[Update] modal opened: installed=%s latest=%s available=%d entries=%d",
+                 UpdateChecker::CurrentVersion().c_str(), info.latestVersion.c_str(),
+                 info.available ? 1 : 0, static_cast<int>(mUpdateLines.size()));
 }
 
 SettingsScreen::SettingRect SettingsScreen::CategoryRect(int index) {
@@ -336,6 +422,17 @@ SettingsScreen::SettingRect SettingsScreen::SettingRowRect(int visibleRow) {
     return SettingRect{CONTENT_X + ROW_INSET,
                        PANEL_Y + CONTENT_HEADER_H + 24 + visibleRow * (ROW_H + ROW_GAP),
                        CONTENT_W - 2 * ROW_INSET, ROW_H};
+}
+
+SettingsScreen::SettingRect SettingsScreen::UpdateModalRect() {
+    return SettingRect{(static_cast<int>(Gfx::SCREEN_WIDTH) - UPDATE_MODAL_W) / 2,
+                       (static_cast<int>(Gfx::SCREEN_HEIGHT) - UPDATE_MODAL_H) / 2,
+                       UPDATE_MODAL_W, UPDATE_MODAL_H};
+}
+
+SettingsScreen::SettingRect SettingsScreen::UpdateCancelRect() {
+    const SettingRect modal = UpdateModalRect();
+    return SettingRect{modal.x + modal.w / 2 - 110, modal.y + 470, 220, 64};
 }
 
 SettingsScreen::SettingRect SettingsScreen::FtpButtonRect(int index) {
@@ -356,13 +453,25 @@ SettingsScreen::SettingRect SettingsScreen::FtpButtonRect(int index) {
 static constexpr const char *BOTTOM_BAR_LEFT_HINT   = "B: Back";
 static constexpr const char *BOTTOM_BAR_RIGHT_HINT  = "HOME: Exit";
 
+static constexpr const char *UPDATE_HINT_ACTIONS   = "A: Install  Y: Changelog  B: Close";
+static constexpr const char *UPDATE_HINT_CHANGELOG = "Y: Hide Changelog  A: Install  B: Close";
+static constexpr const char *UPDATE_HINT_CLOSE     = "B: Close";
+static constexpr const char *UPDATE_HINT_CANCEL    = "B: Cancel download";
+static constexpr const char *UPDATE_HINT_CLOSE_APP = "A: Close";
+static constexpr const char *UPDATE_HINT_RETRY     = "A: Retry  B: Close";
 static constexpr const char *FTP_HINT_CONFIRM      = "A: Confirm";
+static constexpr const char *REBOOT_HINT            = "X: Reboot  B: Not now";
 
 static uint32_t HintButtonForLabel(const std::string &label) {
-    if (label == "Open" || label == "Toggle" || label == "Confirm") {
+    if (label == "Open" || label == "Toggle" ||
+        label == "Install" || label == "Close" || label == "Retry" ||
+        label == "Confirm") {
         return Input::BUTTON_A;
     }
-    if (label == "Back") {
+    if (label == "Changelog" || label == "Hide Changelog") return Input::BUTTON_Y;
+    if (label == "Reboot") return Input::BUTTON_X;
+    if (label == "Back" || label == "Close" || label == "Cancel download" ||
+        label == "Not now") {
         return Input::BUTTON_B;
     }
     return 0;
@@ -396,6 +505,64 @@ void SettingsScreen::ApplyTouch(Input& input) {
 
     const int tx = input.data.touchX;
     const int ty = input.data.touchY;
+
+    if (mShowReturnRebootModal) {
+        const int hintY = (static_cast<int>(Gfx::SCREEN_HEIGHT) - REBOOT_MODAL_H) / 2 +
+                          REBOOT_MODAL_H - 34;
+        ApplyCenteredHintTap(input, REBOOT_HINT,
+                             static_cast<int>(Gfx::SCREEN_WIDTH) / 2, hintY, 26, 20);
+        return;
+    }
+
+    if (mShowUpdateModal) {
+        const InstallState state = UpdateChecker::GetInstallState();
+        const SettingRect modal = UpdateModalRect();
+        const int hintX = modal.x + modal.w / 2;
+        const int hintY = modal.y + modal.h - 34;
+
+        if (state == InstallState::Downloading) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_CANCEL, hintX, hintY, 26, 20)) {
+                return;
+            }
+            if (UpdateCancelRect().Contains(tx, ty)) {
+                UpdateChecker::CancelInstall();
+            }
+            return;
+        }
+        if (state == InstallState::Applying) {
+            return;
+        }
+        if (state == InstallState::Done) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_CLOSE_APP, hintX, hintY, 26, 20)) {
+                return;
+            }
+            return;
+        }
+
+        if (state == InstallState::Failed) {
+            if (ApplyCenteredHintTap(input, UPDATE_HINT_RETRY, hintX, hintY, 26, 20)) {
+                return;
+            }
+            return;
+        }
+
+        const char* hint = !UpdateChecker::Result().available
+                               ? UPDATE_HINT_CLOSE
+                               : (mUpdateChangelog ? UPDATE_HINT_CHANGELOG
+                                                   : UPDATE_HINT_ACTIONS);
+        if (ApplyCenteredHintTap(input, hint, hintX, hintY, 26, 20)) {
+            return;
+        }
+
+        if (UpdateChecker::Result().available && modal.Contains(tx, ty)) {
+            mUpdateChangelog = !mUpdateChangelog;
+            mUpdateScroll = 0;
+        } else {
+            mShowUpdateModal = false;
+            mUpdateChangelog = false;
+        }
+        return;
+    }
 
     if (mShowFtpResult) {
         constexpr int FTP_MODAL_H = 360;
@@ -465,7 +632,7 @@ void SettingsScreen::ApplyPointer(Input& input) {
         return;
     }
 
-    if (!mShowFtpResult) {
+    if (!mShowFtpResult && !mShowUpdateModal && !mShowReturnRebootModal) {
         const std::vector<HintBox> hints = BottomBarHints(BOTTOM_BAR_LEFT_HINT,
                                                           BottomBarCenterHint(),
                                                           BOTTOM_BAR_RIGHT_HINT);
@@ -498,6 +665,10 @@ void SettingsScreen::ApplyPointer(Input& input) {
         return;
     }
 
+    if (mShowUpdateModal || mShowReturnRebootModal) {
+        return;
+    }
+
     for (int i = 0; i < kCategoryCount; i++) {
         if (!CategoryRect(i).Contains(mPointerX, mPointerY)) {
             continue;
@@ -520,8 +691,205 @@ void SettingsScreen::ApplyPointer(Input& input) {
     }
 }
 
+static void PrintWrappedText(int x, int y, int size, SDL_Color color,
+                             const std::string& text, int maxWidth, int lineHeight,
+                             int maxLines) {
+    std::string line;
+    int lineY = y;
+    int lines = 0;
+
+    size_t index = 0;
+    while (index < text.size() && lines < maxLines) {
+        const size_t end = text.find(' ', index);
+        const std::string word =
+            text.substr(index, (end == std::string::npos) ? std::string::npos : end - index);
+        const std::string candidate = line.empty() ? word : line + " " + word;
+
+        if (!line.empty() && Gfx::GetTextWidth(size, candidate) > maxWidth) {
+            Gfx::Print(x, lineY, size, color, line, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            lineY += lineHeight;
+            lines++;
+            line = word;
+        } else {
+            line = candidate;
+        }
+        index = (end == std::string::npos) ? text.size() : end + 1;
+    }
+
+    if (!line.empty() && lines < maxLines) {
+        Gfx::Print(x, lineY, size, color, line, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+    }
+}
+
+static std::string DownloadSizeText(int downloadedKb, int totalKb) {
+    char buffer[64];
+    if (totalKb > 0) {
+        snprintf(buffer, sizeof(buffer), "%.1f / %.1f MB", downloadedKb / 1024.0,
+                 totalKb / 1024.0);
+    } else {
+        snprintf(buffer, sizeof(buffer), "%.1f MB", downloadedKb / 1024.0);
+    }
+    return std::string(buffer);
+}
+
+void SettingsScreen::DrawUpdateModal() {
+    const UpdateInfo& info = UpdateChecker::Result();
+    const InstallState state = UpdateChecker::GetInstallState();
+    const SettingRect modal = UpdateModalRect();
+
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+    Gfx::DrawPanel(modal.x, modal.y, modal.w, modal.h);
+
+    const bool downloading = (state == InstallState::Downloading);
+    const bool applying    = (state == InstallState::Applying);
+
+    const char* title = info.available ? "Update Available" : "Up to Date";
+    if (!info.available && !info.succeeded) title = "Check Failed";
+    if (state == InstallState::Done)        title = "Update Installed";
+    else if (state == InstallState::Failed) title = "Update Failed";
+    else if (downloading)                   title = "Downloading Update";
+    else if (applying)                      title = "Installing Update";
+
+    Gfx::Print(modal.x + modal.w / 2, modal.y + 56, 38, Gfx::COLOR_WHITE, title,
+               Gfx::ALIGN_CENTER);
+
+    if (state == InstallState::Failed) {
+        PrintWrappedText(modal.x + 80, modal.y + 170, 26, Gfx::COLOR_TEXT,
+                         UpdateChecker::InstallMessage(), modal.w - 160, 36, 4);
+        DrawCenteredHints(UPDATE_HINT_RETRY, modal.x + modal.w / 2,
+                          modal.y + modal.h - 34, 26, 20);
+        return;
+    }
+
+    if (downloading || applying) {
+        Gfx::Print(modal.x + modal.w / 2, modal.y + 150, 30, Gfx::COLOR_WHITE,
+                   info.latestVersion, Gfx::ALIGN_CENTER);
+
+        const int percent = applying ? 100 : UpdateChecker::InstallPercent();
+        const int barX = modal.x + 100;
+        const int barY = modal.y + 300;
+        const int barW = modal.w - 200;
+
+        Gfx::DrawRectRounded(barX, barY, barW, 26, 13, Gfx::COLOR_BARS);
+        if (percent > 0) {
+            Gfx::DrawRectRounded(barX, barY, barW * percent / 100, 26, 13,
+                                 Gfx::COLOR_ACCENT);
+        }
+
+        Gfx::Print(modal.x + modal.w / 2, barY + 76, 30, Gfx::COLOR_WHITE,
+                   std::to_string(percent) + "%", Gfx::ALIGN_CENTER);
+        Gfx::Print(modal.x + modal.w / 2, barY + 118, 24, Gfx::COLOR_ALT_TEXT,
+                   DownloadSizeText(UpdateChecker::InstallDownloadedKb(),
+                                    UpdateChecker::InstallTotalKb()),
+                   Gfx::ALIGN_CENTER);
+
+        if (downloading) {
+            const SettingRect cancel = UpdateCancelRect();
+            Gfx::DrawRectRounded(cancel.x, cancel.y, cancel.w, cancel.h, 12, Gfx::COLOR_BARS);
+            Gfx::Print(cancel.x + cancel.w / 2, cancel.y + cancel.h / 2 + 5, 26,
+                       Gfx::COLOR_WHITE, "Cancel (B)", Gfx::ALIGN_CENTER);
+            DrawCenteredHints(UPDATE_HINT_CANCEL, modal.x + modal.w / 2,
+                              modal.y + modal.h - 34, 26, 20);
+        } else {
+            DrawCenteredHints("Please wait", modal.x + modal.w / 2,
+                              modal.y + modal.h - 34, 26, 20);
+        }
+        return;
+    }
+
+    if (state == InstallState::Done) {
+        Gfx::Print(modal.x + modal.w / 2, modal.y + 180, 30, Gfx::COLOR_WHITE,
+                   UpdateChecker::InstallMessage(), Gfx::ALIGN_CENTER);
+        Gfx::Print(modal.x + modal.w / 2, modal.y + 260, 26, Gfx::COLOR_ALT_TEXT,
+                   "Press A to close the app", Gfx::ALIGN_CENTER);
+        DrawCenteredHints(UPDATE_HINT_CLOSE_APP, modal.x + modal.w / 2,
+                          modal.y + modal.h - 34, 26, 20);
+        return;
+    }
+
+    Gfx::Print(modal.x + modal.w / 2, modal.y + 124, 28, Gfx::COLOR_WHITE,
+               "Installed: " + UpdateChecker::CurrentVersion(), Gfx::ALIGN_CENTER);
+
+    if (info.available) {
+        Gfx::Print(modal.x + modal.w / 2, modal.y + 168, 32, Gfx::COLOR_WHITE,
+                   "Latest release: " + info.latestVersion, Gfx::ALIGN_CENTER);
+    }
+
+    if (mUpdateChangelog && info.available) {
+        Gfx::Print(modal.x + 70, modal.y + 232, 24, Gfx::COLOR_WHITE,
+                   "CHANGELOG  (Up/Down: Scroll)", Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+
+        const int firstY = modal.y + 274;
+        for (int i = 0; i < UPDATE_CHANGELOG_ROWS; i++) {
+            const size_t index = static_cast<size_t>(mUpdateScroll + i);
+            if (index >= mUpdateLines.size()) {
+                break;
+            }
+            Gfx::Print(modal.x + 70, firstY + i * UPDATE_LINE_H, 24, Gfx::COLOR_TEXT,
+                       mUpdateLines[index], Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        }
+
+        const int total = static_cast<int>(mUpdateLines.size());
+        const int maxScroll = std::max(0, total - UPDATE_CHANGELOG_ROWS);
+        if (maxScroll > 0) {
+            const int trackX = modal.x + modal.w - 56;
+            const int trackH = UPDATE_CHANGELOG_ROWS * UPDATE_LINE_H;
+            Gfx::DrawRectRounded(trackX, firstY, 10, trackH, 5, Gfx::COLOR_BARS);
+
+            const int thumbH = std::max(24, trackH * UPDATE_CHANGELOG_ROWS / total);
+            const int thumbY = firstY + (trackH - thumbH) * mUpdateScroll / maxScroll;
+            Gfx::DrawRectRounded(trackX, thumbY, 10, thumbH, 5, Gfx::COLOR_ACCENT);
+        }
+    } else {
+        const char* line = info.available ? "Press A to install, Y for the changelog"
+                         : info.succeeded ? "You are running the newest release"
+                                          : "Could not reach GitHub - check the internet connection";
+        Gfx::Print(modal.x + modal.w / 2, modal.y + 330, 26, Gfx::COLOR_WHITE, line,
+                   Gfx::ALIGN_CENTER);
+    }
+
+    const char* hint = UPDATE_HINT_CLOSE;
+    if (info.available) {
+        hint = mUpdateChangelog ? UPDATE_HINT_CHANGELOG : UPDATE_HINT_ACTIONS;
+    }
+    DrawCenteredHints(hint, modal.x + modal.w / 2, modal.y + modal.h - 34, 26, 20);
+}
+
+void SettingsScreen::DrawReturnRebootModal() {
+    const int modalX = (static_cast<int>(Gfx::SCREEN_WIDTH) - REBOOT_MODAL_W) / 2;
+    const int modalY = (static_cast<int>(Gfx::SCREEN_HEIGHT) - REBOOT_MODAL_H) / 2;
+
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+    Gfx::DrawPanel(modalX, modalY, REBOOT_MODAL_W, REBOOT_MODAL_H);
+
+    Gfx::Print(modalX + REBOOT_MODAL_W / 2, modalY + 58, 36, Gfx::COLOR_WHITE,
+               "Reboot Required", Gfx::ALIGN_CENTER);
+    Gfx::Print(modalX + REBOOT_MODAL_W / 2, modalY + 140, 28, Gfx::COLOR_TEXT,
+               "A reboot is required for this to work.", Gfx::ALIGN_CENTER);
+    Gfx::Print(modalX + REBOOT_MODAL_W / 2, modalY + 188, 28, Gfx::COLOR_TEXT,
+               "Would you like to reboot now?", Gfx::ALIGN_CENTER);
+    DrawCenteredHints(REBOOT_HINT, modalX + REBOOT_MODAL_W / 2,
+                      modalY + REBOOT_MODAL_H - 34, 26, 20);
+}
+
 void SettingsScreen::Draw() {
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
+
+    if (mShowReturnRebootModal) {
+        DrawReturnRebootModal();
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
+        return;
+    }
+
+    if (mShowUpdateModal) {
+        DrawUpdateModal();
+        if (mPointerValid) {
+            Gfx::DrawPointerCursor(mPointerX, mPointerY);
+        }
+        return;
+    }
 
     if (mShowFtpResult) {
         int modalWidth = 800;
@@ -563,6 +931,9 @@ void SettingsScreen::Draw() {
     }
 
     DrawTopBar("Settings");
+    
+    Gfx::Print(sTopBarClockLeft - 30, 40, 26, Gfx::COLOR_TEXT,
+               UpdateChecker::CurrentVersion(), Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
 
     const int sideX = SIDEBAR_X;
     const int sideY = PANEL_Y;
@@ -611,11 +982,21 @@ void SettingsScreen::Draw() {
           mShowHiddenFiles, "", nullptr },
         { CAT_SYSTEM,  "Brick-Risk Warnings", "Ask twice before deleting from system storage",
           mBrickWarningEnabled, "", nullptr },
+        { CAT_SYSTEM,  "Return to Cafe-Xplorer",
+          (mReturnInstallFailed && !mReturnToFileManager)
+              ? "Needs an Aroma environment with a plugins folder"
+              : "Open Cafe-Xplorer again when a homebrew app closes",
+          mReturnToFileManager, "", nullptr },
         { CAT_NETWORK, "FTP Server",
           ftpRunning ? "FTP active - toggle OFF to stop"
                      : "Start FTP server on port " + std::to_string(FtpServer::GetPort()),
           mFtpServerEnabled,
           ftpRunning ? "Running..." : "", nullptr },
+        { CAT_NETWORK, "Check for Updates",
+          UpdateChecker::Result().available ? "A newer version is on GitHub"
+                                            : "Check for updates",
+          false, UpdateChecker::Result().available ? "UPDATE" : "",
+          UpdateChecker::CurrentVersion().c_str(), UpdateChecker::Result().available },
         { CAT_DISPLAY, "Date Format", "Order of day and month in dates",
           mDateFormat == DateFormat::DayMonthYear, "",
           mDateFormat == DateFormat::DayMonthYear ? "DD/MM/YYYY" : "MM/DD/YYYY" },
@@ -628,6 +1009,8 @@ void SettingsScreen::Draw() {
           mSfxEnabled, "", nullptr },
         { CAT_AUDIO,   "Background Music", "Loop backgroundmusic.mp3 from the app folder",
           mBgmEnabled, "", nullptr },
+        { CAT_DEBUG,   "Enable Logging", "Write logs to Cafe-Xplorer.log in the app folder",
+          mDebugLogEnabled, "", nullptr },
     };
     const int rowCount = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
 
@@ -672,6 +1055,78 @@ bool SettingsScreen::Update(Input& input) {
     ApplyHintPress(input, mPointerHintButton);
 
     const uint32_t pressed = input.data.buttons_d | PollStickButtons(input);
+
+    if (mShowReturnRebootModal) {
+        if (pressed & Input::BUTTON_X) {
+            sfx::play(sfx::Id::Select);
+            WHBLogPrintf("[return] reboot requested");
+            mShowReturnRebootModal = false;
+            OSLaunchTitlel(OS_TITLE_ID_REBOOT, 0);
+            mShouldClose = true;
+            return true;
+        }
+        if (pressed & Input::BUTTON_B) {
+            sfx::play(sfx::Id::Back);
+            mShowReturnRebootModal = false;
+        }
+        return true;
+    }
+
+    if (mShowUpdateModal) {
+        const InstallState state = UpdateChecker::GetInstallState();
+
+        if (state == InstallState::Downloading) {
+            if (pressed & Input::BUTTON_B) {
+                UpdateChecker::CancelInstall();
+            }
+            return true;
+        }
+        if (state == InstallState::Applying) {
+            return true;
+        }
+        if (state == InstallState::Done) {
+            if (pressed & Input::BUTTON_A) {
+                UpdateChecker::RequestExit();
+            }
+            return true;
+        }
+
+        if (UpdateChecker::Result().available && (pressed & Input::BUTTON_A)) {
+            sfx::play(sfx::Id::Select);
+            UpdateChecker::StartInstall();
+            return true;
+        }
+
+        if ((pressed & Input::BUTTON_Y) && UpdateChecker::Result().available) {
+            sfx::play(mUpdateChangelog ? sfx::Id::Back : sfx::Id::Select);
+            mUpdateChangelog = !mUpdateChangelog;
+            mUpdateScroll = 0;
+        }
+
+        if (mUpdateChangelog) {
+            const int maxScroll = std::max(0, static_cast<int>(mUpdateLines.size()) -
+                                                  UPDATE_CHANGELOG_ROWS);
+            if (pressed & Input::BUTTON_DOWN) {
+                sfx::play(sfx::Id::Move);
+                mUpdateScroll = std::min(maxScroll, mUpdateScroll + 1);
+            }
+            if (pressed & Input::BUTTON_UP) {
+                sfx::play(sfx::Id::Move);
+                mUpdateScroll = std::max(0, mUpdateScroll - 1);
+            }
+        }
+
+        if (pressed & Input::BUTTON_B) {
+            sfx::play(sfx::Id::Back);
+            if (mUpdateChangelog) {
+                mUpdateChangelog = false;
+                mUpdateScroll = 0;
+            } else {
+                mShowUpdateModal = false;
+            }
+        }
+        return true;
+    }
 
     if (mShowFtpResult) {
         if ((pressed & Input::BUTTON_LEFT) && mFtpModalOption != 0) {

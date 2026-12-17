@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <string>
 
 class FilesystemManager {
@@ -15,6 +16,7 @@ public:
     static bool MountSdCard();
     static void UnmountSdCard();
     static bool IsSdCardMounted();
+    static bool GetSdSpace(uint64_t& freeBytes, uint64_t& totalBytes, bool& freeKnown);
     static SdCardEvent PollSdCard();
     static void UnmountFatUsb();
     static bool IsFatUsbMounted();

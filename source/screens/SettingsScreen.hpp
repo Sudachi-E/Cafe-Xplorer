@@ -37,6 +37,9 @@ private:
     bool mBgmEnabled;
     bool mBgmAvailable;
     bool mBrickWarningEnabled;
+    bool mReturnToFileManager;
+    bool mReturnInstallFailed;
+    bool mDebugLogEnabled;
     bool mShowFtpResult;
     int mFtpModalOption;
     std::string mFtpResultIP;
@@ -48,6 +51,12 @@ private:
     int  mPointerY;
     int  mPointerHint;
     uint32_t mPointerHintButton;
+
+    bool mShowUpdateModal;
+    bool mShowReturnRebootModal;
+    bool mUpdateChangelog;
+    int  mUpdateScroll;
+    std::vector<std::string> mUpdateLines;
     
     const char* BottomBarCenterHint() const;
     bool ApplyCenteredHintTap(Input& input, const char* hint, int centerX, int y,
@@ -57,6 +66,9 @@ private:
     void ActivateRow(int category, int row);
     void ApplyTouch(Input& input);
     void ApplyPointer(Input& input);
+    void OpenUpdateModal();
+    void DrawUpdateModal();
+    void DrawReturnRebootModal();
 
     struct SettingRect {
         int x;
@@ -71,6 +83,8 @@ private:
     static SettingRect CategoryRect(int index);
     static SettingRect SettingRowRect(int visibleRow);
     static SettingRect FtpButtonRect(int index);
+    static SettingRect UpdateModalRect();
+    static SettingRect UpdateCancelRect();
 
     void ToggleFullFilesystemAccess();
     void ToggleFtpServer();
@@ -81,6 +95,8 @@ private:
     void ToggleSfx();
     void ToggleBgm();
     void ToggleBrickWarning();
+    void ToggleReturnToFileManager();
+    void ToggleDebugLogging();
     void SaveSettings();
     void LoadSettings();
 };

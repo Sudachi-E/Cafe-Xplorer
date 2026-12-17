@@ -6,6 +6,8 @@ extern "C" {
 
 void initLogging();
 void deinitLogging();
+void setFileLoggingEnabled(int enabled);
+void removeLogFile();
 
 #ifdef __cplusplus
 }

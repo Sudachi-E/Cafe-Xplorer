@@ -576,7 +576,8 @@ bool ExtractZipEntry(std::ifstream& file, const ZipEntry& entry, const std::stri
 }
 
 bool ExtractZipArchive(const std::string& archiveRealPath, const std::string& destinationRealPath,
-                       const ArchiveExtractor::ProgressCallback& progress, std::string& error) {
+                       const ArchiveExtractor::ProgressCallback& progress, std::string& error,
+                       const ArchiveExtractor::EntryFilter& filter) {
     std::ifstream file(archiveRealPath.c_str(), std::ios::binary);
     if (!file.is_open()) {
         error = "The archive could not be opened.";
@@ -602,7 +603,7 @@ bool ExtractZipArchive(const std::string& archiveRealPath, const std::string& de
 
     uint64_t totalBytes = 0;
     for (const auto& entry : entries) {
-        if (!entry.isDirectory) {
+        if (!entry.isDirectory && (!filter || filter(entry.name))) {
             totalBytes += entry.uncompressedSize;
         }
     }
@@ -612,6 +613,9 @@ bool ExtractZipArchive(const std::string& archiveRealPath, const std::string& de
 
     uint64_t bytesDone = 0;
     for (const auto& entry : entries) {
+        if (filter && !filter(entry.name)) {
+            continue;
+        }
         if (!ExtractZipEntry(file, entry, destinationRealPath, bytesDone, totalBytes,
                              progress, error)) {
             return false;
@@ -786,7 +790,8 @@ bool List(const std::string& archivePath, std::vector<Entry>& entries, std::stri
 }
 
 bool Extract(const std::string& archivePath, const std::string& destinationDir,
-             const ProgressCallback& progress, std::string& error) {
+             const ProgressCallback& progress, std::string& error,
+             const EntryFilter& filter) {
     error.clear();
 
     Format format = DetectFormat(archivePath);
@@ -804,7 +809,8 @@ bool Extract(const std::string& archivePath, const std::string& destinationDir,
     if (format == Format::Rar) {
         return ExtractRarArchive(archiveRealPath, destinationRealPath, throttledProgress, error);
     }
-    return ExtractZipArchive(archiveRealPath, destinationRealPath, throttledProgress, error);
+    return ExtractZipArchive(archiveRealPath, destinationRealPath, throttledProgress, error,
+                             filter);
 }
 
 bool ExtractEntry(const std::string& archivePath, const std::string& entryPath,

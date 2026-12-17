@@ -3,6 +3,7 @@
 #include "../Screen.hpp"
 #include "../Gfx.hpp"
 #include "../filemanager/FileManager.h"
+#include "../utils/wup/TitleInstaller.hpp"
 #include <memory>
 #include <set>
 
@@ -14,6 +15,7 @@ class VideoPlayerScreen;
 class AudioPlayerScreen;
 class SettingsScreen;
 class ArchiveViewerScreen;
+class AppStoreScreen;
 
 class FileManagerScreen : public Screen {
 public:
@@ -57,6 +59,7 @@ private:
     std::unique_ptr<VideoPlayerScreen> mVideoPlayer;
     std::unique_ptr<AudioPlayerScreen> mAudioPlayer;
     std::unique_ptr<ArchiveViewerScreen> mArchiveViewer;
+    std::unique_ptr<AppStoreScreen> mAppStore;
     std::unique_ptr<SettingsScreen> mSettingsScreen;
     bool mShowContextMenu;
     int mContextMenuSelection;
@@ -73,6 +76,12 @@ private:
     std::string mLaunchFileName;
     std::string mLaunchFilePath;
     int mLaunchModalSelection;
+    bool mShowForwarderTargetModal;
+    int mForwarderTargetSelection;
+    std::string mForwarderSourcePath;
+    std::string mForwarderSourceName;
+    bool mShowForwarderProgressModal;
+    std::shared_ptr<wup::ForwarderInstallJob> mForwarderJob;
     uint64_t mLastUpdateTick;
     float mHoldTimer;
     float mRepeatAccum;
@@ -119,6 +128,10 @@ private:
     std::string mMessageTitle;
     std::string mMessageText;
 
+    bool mShowInfoModal;
+    std::string mInfoTitle;
+    std::string mInfoSizeText;
+
     bool mSdCardRemoved = false;
 
     bool mShowFtpModal;
@@ -145,6 +158,35 @@ private:
     int  mPointerY;
     int      mPointerHint;
     uint32_t mPointerHintButton;
+
+    struct HomebrewEntry {
+        std::string folder;
+        std::string fileName;
+        std::string displayPath;
+        std::string realPath;
+        std::string name;
+        bool isWuhb = false;
+        std::vector<uint8_t> iconTga;
+        std::string iconPngPath;
+        SDL_Texture* iconTexture = nullptr;
+        bool iconTried = false;
+    };
+
+    bool mHomebrewView = false;
+    std::vector<HomebrewEntry> mHomebrewItems;
+    size_t mHomebrewSelected = 0;
+    int mHomebrewScrollRow = 0;
+
+    void OpenHomebrewView();
+    void CloseHomebrewView();
+    void RefreshHomebrewList();
+    void EnsureHomebrewVisible();
+    void HomebrewScrollByRows(int rows);
+    void MoveHomebrewSelection(int dx, int dy);
+    void HomebrewHover(int x, int y);
+    void ApplyHomebrewTouch(Input& input);
+    void DrawHomebrewGrid();
+    SDL_Texture* HomebrewIconTexture(HomebrewEntry& entry);
 
     static bool IsTextFile(const std::string& filename);
     static bool IsImageFile(const std::string& filename);
@@ -189,6 +231,10 @@ private:
     bool CanShowSplitOption();
     int  ContextMenuOptionCount();
     int  SplitMenuItemIndex();
+    bool CanInstallForwarderSelectedEntry();
+    int  InstallForwarderMenuItemIndex();
+    bool CanShowInfoOption();
+    int  InfoMenuItemIndex();
 
     void ApplyTouch(Input &input);
     void ApplyListTouch(Input &input);
@@ -222,8 +268,14 @@ private:
     void DrawOverwriteModal();
     void DrawLoadingModal();
     void DrawLaunchConfirmModal();
+    void DrawForwarderTargetModal();
+    void DrawForwarderProgressModal();
+    void StartForwarderInstall(bool toUsb);
+    void PollForwarderJob();
     void DrawCopyProgressModal();
     void DrawMessageModal();
+    void DrawInfoModal();
+    void ShowFolderInfo(const FileEntry& entry);
     void DrawSdCardModal();
     void DrawFtpModal();
     void CreateNewFile(const std::string& filename);

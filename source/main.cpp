@@ -10,10 +10,14 @@
 #include "utils/ui/Keyboard.hpp"
 #include "utils/logger.h"
 #include "utils/config/Settings.hpp"
+#include "utils/config/HomebrewReturn.hpp"
 #include "utils/fs/FilesystemManager.hpp"
 #include "utils/network/FtpServer.hpp"
+#include "utils/network/UpdateChecker.hpp"
+#include "utils/network/UpdateNet.hpp"
 #include "filemanager/PathConverter.hpp"
 #include <coreinit/title.h>
+#include <cstdio>
 #include <memory>
 #include <padscore/kpad.h>
 #include <sndcore2/core.h>
@@ -22,11 +26,21 @@
 #include <whb/proc.h>
 #include <whb/log.h>
 
+static bool IsHblTitleId(uint64_t titleId) {
+    return titleId == 0x0005000013374842ULL ||
+           titleId == 0x000500101004A000ULL ||
+           titleId == 0x000500101004A100ULL ||
+           titleId == 0x000500101004A200ULL;
+}
+
 int main(int argc, char const *argv[]) {
     WHBProcInit();
     
+    const bool fromHbl = IsHblTitleId(OSGetTitleID());
+
     initLogging();
     WHBLogPrintf("CafeXplorer starting... (UDP logging enabled)");
+                 (unsigned long long)OSGetTitleID(), fromHbl ? 1 : 0;
 
     Settings::Initialize();
     
@@ -44,6 +58,19 @@ int main(int argc, char const *argv[]) {
         WHBLogPrintf("Full filesystem access disabled, SD card + FAT USB mode");
         FilesystemManager::MountSdCard();
     }
+
+    if (Settings::GetDebugLogEnabled()) {
+        setFileLoggingEnabled(1);
+    } else {
+        removeLogFile();
+    }
+    WHBLogPrintf("File logging enabled: %d", Settings::GetDebugLogEnabled() ? 1 : 0);
+
+    if (std::remove("fs:/vol/external01/wiiu/apps/Cafe-Xplorer/folder_sizes.cfg") == 0) {
+        WHBLogPrintf("Removed old folder_sizes.cfg");
+    }
+
+    HomebrewReturn::ApplySettingOnStartup();
 
     WHBLogPrintf("Background music file found: %d", bgm::available() ? 1 : 0);
 
@@ -73,6 +100,10 @@ int main(int argc, char const *argv[]) {
     Keyboard::Init();
     WHBLogPrintf("Keyboard initialized");
 
+    UpdateNet::Start();
+
+    UpdateChecker::StartLaunchCheck(10000);
+
     std::unique_ptr<Screen> fileManagerScreen = std::make_unique<FileManagerScreen>();
     WHBLogPrintf("FileManagerScreen created");
 
@@ -85,8 +116,20 @@ int main(int argc, char const *argv[]) {
         WPADInput(WPAD_CHAN_3)
     };
 
+    bool exitIssued = false;
+
     while (true) {
         if (!WHBProcIsRunning()) break;
+
+        UpdateChecker::Update();
+
+        if (UpdateChecker::ExitRequested() && !exitIssued) {
+            exitIssued = true;
+            if (!fromHbl) {
+                SYSLaunchMenu();
+            }
+            break;
+        }
 
         Keyboard::Update();
         
@@ -127,7 +170,9 @@ int main(int argc, char const *argv[]) {
             }
 
             if (!fileManagerScreen->Update(baseInput)) {
-                    SYSLaunchMenu();
+                    if (!fromHbl) {
+                        SYSLaunchMenu();
+                    }
                     break;
                 }
             }
@@ -139,6 +184,7 @@ int main(int argc, char const *argv[]) {
         }
 
         fileManagerScreen->Draw();
+        UpdateChecker::DrawBanner();
         Keyboard::Draw();
 
         if (!Keyboard::IsActive() && baseInput.data.touched && Screen::TouchCursorVisible()) {
@@ -151,6 +197,10 @@ int main(int argc, char const *argv[]) {
     }
 
     WHBLogPrintf("Starting cleanup sequence...");
+
+    if (fromHbl) {
+        WHBProcShutdown();
+    }
     
     FtpServer::Stop();
     WHBLogPrintf("FTP server stopped");
@@ -172,7 +222,11 @@ int main(int argc, char const *argv[]) {
     VPADShutdown();
     WHBLogPrintf("KPAD/VPAD shutdown complete");
     
-    if (FilesystemManager::IsMochaInitialized()) {
+    if (fromHbl) {
+        // Mocha shutdown for HBL
+        FilesystemManager::UnmountFatUsb();
+        WHBLogPrintf("Skipped Mocha shutdown on HBL exit");
+    } else if (FilesystemManager::IsMochaInitialized()) {
         FilesystemManager::UnmountAllFilesystems();
         WHBLogPrintf("Filesystems unmounted");
         FilesystemManager::Shutdown();
@@ -182,7 +236,9 @@ int main(int argc, char const *argv[]) {
     WHBLogPrintf("WHBProc shutdown pending");
     deinitLogging();
 
-    WHBProcShutdown();
+    if (!fromHbl) {
+        WHBProcShutdown();
+    }
     
     return 0;
 }

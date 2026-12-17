@@ -14,6 +14,8 @@ bool Settings::sSfxEnabled = true;
 bool Settings::sVibrationEnabled = true;
 bool Settings::sBgmEnabled = true;
 bool Settings::sBrickWarningEnabled = true;
+bool Settings::sReturnToFileManager = false;
+bool Settings::sDebugLogEnabled = false;
 int Settings::sSplitDividerX = 0;
 bool Settings::sInitialized = false;
 
@@ -46,6 +48,8 @@ void Settings::Load() {
         sVibrationEnabled = true;
         sBgmEnabled = true;
         sBrickWarningEnabled = true;
+        sReturnToFileManager = false;
+        sDebugLogEnabled = false;
         return;
     }
     
@@ -93,6 +97,14 @@ void Settings::Load() {
             std::string value = line.substr(22);
             sBrickWarningEnabled = (value == "1" || value == "true");
             WHBLogPrintf("Loaded setting: brick_warning_enabled = %d", sBrickWarningEnabled);
+        } else if (line.find("return_to_file_manager=") == 0) {
+            std::string value = line.substr(23);
+            sReturnToFileManager = (value == "1" || value == "true");
+            WHBLogPrintf("Loaded setting: return_to_file_manager = %d", sReturnToFileManager);
+        } else if (line.find("debug_log_enabled=") == 0) {
+            std::string value = line.substr(18);
+            sDebugLogEnabled = (value == "1" || value == "true");
+            WHBLogPrintf("Loaded setting: debug_log_enabled = %d", sDebugLogEnabled);
         } else if (line.find("split_divider_x=") == 0) {
             std::string value = line.substr(16);
             sSplitDividerX = std::atoi(value.c_str());
@@ -121,6 +133,8 @@ void Settings::Save() {
     file << "vibration_enabled=" << (sVibrationEnabled ? "1" : "0") << std::endl;
     file << "bgm_enabled=" << (sBgmEnabled ? "1" : "0") << std::endl;
     file << "brick_warning_enabled=" << (sBrickWarningEnabled ? "1" : "0") << std::endl;
+    file << "return_to_file_manager=" << (sReturnToFileManager ? "1" : "0") << std::endl;
+    file << "debug_log_enabled=" << (sDebugLogEnabled ? "1" : "0") << std::endl;
     file << "split_divider_x=" << sSplitDividerX << std::endl;
     file.close();
 
@@ -135,6 +149,7 @@ void Settings::Save() {
     WHBLogPrintf("  sfx_enabled = %d", sSfxEnabled);
     WHBLogPrintf("  bgm_enabled = %d", sBgmEnabled);
     WHBLogPrintf("  brick_warning_enabled = %d", sBrickWarningEnabled);
+    WHBLogPrintf("  debug_log_enabled = %d", sDebugLogEnabled);
 }
 
 bool Settings::GetFullFilesystemAccess() {
@@ -216,6 +231,24 @@ bool Settings::GetBrickWarningEnabled() {
 
 void Settings::SetBrickWarningEnabled(bool enabled) {
     sBrickWarningEnabled = enabled;
+}
+
+bool Settings::GetReturnToFileManager() {
+    if (!sInitialized) Initialize();
+    return sReturnToFileManager;
+}
+
+void Settings::SetReturnToFileManager(bool enabled) {
+    sReturnToFileManager = enabled;
+}
+
+bool Settings::GetDebugLogEnabled() {
+    if (!sInitialized) Initialize();
+    return sDebugLogEnabled;
+}
+
+void Settings::SetDebugLogEnabled(bool enabled) {
+    sDebugLogEnabled = enabled;
 }
 
 int Settings::GetSplitDividerX() {

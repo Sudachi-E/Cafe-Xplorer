@@ -1,4 +1,5 @@
 /build
+/forwarder/build
 /root
 *.elf
 *.rpx

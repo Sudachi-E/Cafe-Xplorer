@@ -24,6 +24,8 @@ using ProgressCallback = std::function<void(const std::string& currentFile,
                                             uint64_t bytesDone,
                                             uint64_t bytesTotal)>;
 
+using EntryFilter = std::function<bool(const std::string& entryPath)>;
+
 Format DetectFormat(const std::string& fileName);
 
 bool IsArchive(const std::string& fileName);
@@ -35,7 +37,8 @@ bool List(const std::string& archivePath, std::vector<Entry>& entries, std::stri
 bool Extract(const std::string& archivePath,
              const std::string& destinationDir,
              const ProgressCallback& progress,
-             std::string& error);
+             std::string& error,
+             const EntryFilter& filter = nullptr);
 
 bool ExtractEntry(const std::string& archivePath,
                   const std::string& entryPath,

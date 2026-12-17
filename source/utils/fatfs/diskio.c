@@ -26,10 +26,13 @@ static FSAClientHandle getOrCreateClient() {
     if (g_fatClient >= 0)
         return g_fatClient;
     g_fatClient = FSAAddClient(NULL);
-    if (g_fatClient < 0)
+    if (g_fatClient < 0) {
+        WHBLogPrintf("[diskio] FSAAddClient failed: %d", g_fatClient);
         return -1;
+    }
     MochaUtilsStatus unlockRes = Mocha_UnlockFSClientEx(g_fatClient);
     if (unlockRes != MOCHA_RESULT_SUCCESS) {
+        WHBLogPrintf("[diskio] Mocha_UnlockFSClientEx failed: %d", unlockRes);
         FSADelClient(g_fatClient);
         g_fatClient = -1;
     }
@@ -69,7 +72,10 @@ FSError wiiu_readSectors(BYTE pdrv, LBA_t sectorIdx, UINT sectorCount, BYTE* out
     if (client < 0) return FS_ERROR_MEDIA_NOT_READY;
     int32_t handle;
     FSError res = FSAEx_RawOpenEx(client, fatDevPaths[pdrv], &handle);
-    if (res < 0) return FS_ERROR_MEDIA_NOT_READY;
+    if (res < 0) {
+        WHBLogPrintf("[diskio] FSAEx_RawOpenEx(%d, %s) failed: %d", pdrv, fatDevPaths[pdrv], res);
+        return FS_ERROR_MEDIA_NOT_READY;
+    }
     LBA_t physicalSector = sectorIdx + g_sectorOffset[pdrv];
     res = FSAEx_RawReadEx(client, outputBuff, fatSectorSizes[pdrv], sectorCount, physicalSector, handle);
     FSAEx_RawCloseEx(client, handle);
