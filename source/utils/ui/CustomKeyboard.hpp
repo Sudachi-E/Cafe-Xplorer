@@ -29,6 +29,9 @@ public:
     static void Close();
     static bool IsOpen();
 
+    static void Accept();
+    static void SetOnOutsideTap(std::function<void(int, int)> callback);
+
     static void Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
                        const TouchState& touch, const PointerState& pointer);
     static void Draw();

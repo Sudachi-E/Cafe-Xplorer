@@ -87,8 +87,6 @@ int main(int argc, char** argv) {
     FILE* file = std::fopen(configPath, "rb");
     if (!file) {
         ShowError("Forwarder error", "The forwarder config file is missing.");
-        Mocha_UnmountFS("storage_sd");
-        Mocha_DeInitLibrary();
         WHBProcShutdown();
         return 0;
     }
@@ -101,16 +99,12 @@ int main(int argc, char** argv) {
 
     if (path[0] == '\0') {
         ShowError("Forwarder error", "The forwarder config file is empty.");
-        Mocha_UnmountFS("storage_sd");
-        Mocha_DeInitLibrary();
         WHBProcShutdown();
         return 0;
     }
 
     if (RPXLoader_InitLibrary() != RPX_LOADER_RESULT_SUCCESS) {
         ShowError("Forwarder error", "RPXLoader is not available. Start Aroma.");
-        Mocha_UnmountFS("storage_sd");
-        Mocha_DeInitLibrary();
         WHBProcShutdown();
         return 0;
     }
@@ -119,8 +113,6 @@ int main(int argc, char** argv) {
     if (status != RPX_LOADER_RESULT_SUCCESS) {
         RPXLoader_DeInitLibrary();
         ShowError("Forwarder error", "Could not start the homebrew. Check the file on the SD card.");
-        Mocha_UnmountFS("storage_sd");
-        Mocha_DeInitLibrary();
         WHBProcShutdown();
         return 0;
     }
@@ -130,8 +122,6 @@ int main(int argc, char** argv) {
     }
 
     RPXLoader_DeInitLibrary();
-    Mocha_UnmountFS("storage_sd");
-    Mocha_DeInitLibrary();
     WHBProcShutdown();
     return 0;
 }

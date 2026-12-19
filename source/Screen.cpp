@@ -174,7 +174,7 @@ std::vector<Screen::HintBox> Screen::CenteredHints(const char *hint, int centerX
     return boxes;
 }
 
-void Screen::DrawTopBar(const char *title, const char *centerInfo) {
+void Screen::DrawTopBar(const char *title, const char *centerInfo, int rightReserve) {
     constexpr int TITLE_SIZE = 35;
     constexpr int CLOCK_SIZE = 30;
     constexpr int INFO_SIZE  = 30;
@@ -205,7 +205,43 @@ void Screen::DrawTopBar(const char *title, const char *centerInfo) {
                clockText, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
 
     int infoLeft = 0;
-    if (centerInfo && centerInfo[0] != '\0') {
+    const bool hasInfo = centerInfo && centerInfo[0] != '\0';
+    if (rightReserve > 0) {
+        
+        const int contentRight = sTopBarClockLeft - 30 - (rightReserve + 16);
+        if (hasInfo) {
+            int maxInfoWidth = contentRight - MARGIN - 268;
+            if (maxInfoWidth < 160) {
+                maxInfoWidth = contentRight - MARGIN - 60;
+            }
+            if (maxInfoWidth < 80) {
+                maxInfoWidth = 80;
+            }
+            std::string infoText = centerInfo;
+            if (Gfx::GetTextWidth(INFO_SIZE, infoText) > maxInfoWidth) {
+                infoText = Gfx::TruncateToWidth(infoText, INFO_SIZE, maxInfoWidth);
+            }
+            const int infoWidth = Gfx::GetTextWidth(INFO_SIZE, infoText);
+            Gfx::Print(contentRight, 40, INFO_SIZE, Gfx::COLOR_ALT_TEXT, infoText,
+                       Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+            infoLeft = contentRight - infoWidth;
+        }
+        if (title) {
+            int titleRight = contentRight;
+            if (hasInfo && infoLeft - 20 < titleRight) {
+                titleRight = infoLeft - 20;
+            }
+            const int titleWidth = titleRight - MARGIN;
+            if (titleWidth >= 60) {
+                Gfx::Print(MARGIN, 40, TITLE_SIZE, Gfx::COLOR_TEXT,
+                           Gfx::TruncateToWidth(title, TITLE_SIZE, titleWidth),
+                           Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            }
+        }
+        return;
+    }
+
+    if (hasInfo) {
         const int centerX   = static_cast<int>(Gfx::SCREEN_WIDTH) / 2;
         const int infoWidth = Gfx::GetTextWidth(INFO_SIZE, centerInfo);
         Gfx::Print(centerX, 40, INFO_SIZE, Gfx::COLOR_ALT_TEXT, centerInfo,

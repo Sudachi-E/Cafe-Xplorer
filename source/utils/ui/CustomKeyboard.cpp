@@ -119,6 +119,7 @@ namespace {
     std::string sHint;
     std::function<void(bool, const std::string&)> sCallback;
     std::function<void(const std::string&)> sOnChange;
+    std::function<void(int, int)> sOnOutsideTap;
 
     std::vector<KeyRow> sRows;
     int sSelRow = 0;
@@ -514,8 +515,9 @@ void CustomKeyboard::Open(const std::string& initialText,
     sSymbols    = false;
     sShift      = false;
     sHint       = hint;
-    sCallback   = std::move(callback);
-    sOnChange   = std::move(onChange);
+    sCallback    = std::move(callback);
+    sOnChange    = std::move(onChange);
+    sOnOutsideTap = nullptr;
 
     sText   = initialText.substr(0, MAX_LEN);
     sCursor = sText.size();
@@ -540,6 +542,7 @@ void CustomKeyboard::Close() {
     sOpen     = false;
     sCallback = nullptr;
     sOnChange = nullptr;
+    sOnOutsideTap = nullptr;
     sText.clear();
     sCursor = 0;
     sPointerValid = false;
@@ -551,6 +554,15 @@ void CustomKeyboard::Close() {
 
 bool CustomKeyboard::IsOpen() {
     return sOpen;
+}
+
+void CustomKeyboard::Accept() {
+    if (!sOpen) return;
+    Finish(true);
+}
+
+void CustomKeyboard::SetOnOutsideTap(std::function<void(int, int)> callback) {
+    sOnOutsideTap = std::move(callback);
 }
 
 const std::string& CustomKeyboard::GetText() {
@@ -609,6 +621,10 @@ void CustomKeyboard::Update(uint32_t buttonsHeld, uint32_t buttonsPressed,
                     sTouchRepeat    = RepeatState{1u, now + REPEAT_DELAY, now};
                 }
                 PressKey(key);
+                if (sClosing) return;
+            } else if (sOnOutsideTap && ty < PANEL_Y + sSlideOffset) {
+                auto callback = sOnOutsideTap;
+                if (callback) callback(tx, ty);
                 if (sClosing) return;
             }
         } else if (sTouchRepeat.mask != 0) {

@@ -1,4 +1,5 @@
 #include "Settings.hpp"
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <whb/log.h>
@@ -17,7 +18,92 @@ bool Settings::sBrickWarningEnabled = true;
 bool Settings::sReturnToFileManager = false;
 bool Settings::sDebugLogEnabled = false;
 int Settings::sSplitDividerX = 0;
+std::vector<FtpSavedConnection> Settings::sFtpConnections;
+bool Settings::sFtpConnectionsLoaded = false;
 bool Settings::sInitialized = false;
+
+namespace {
+
+constexpr const char* kFtpConnectionsLoadPath =
+    "fs:/vol/external01/wiiu/apps/Cafe-Xplorer/ftp_connections.cfg";
+constexpr const char* kFtpConnectionsSavePath =
+    "storage_sd:/wiiu/apps/Cafe-Xplorer/ftp_connections.cfg";
+
+std::string EncodeFtpField(const std::string& value) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        if (c == '%' || c == '|' || c == '\n' || c == '\r') {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0x0F]);
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+int HexDigitValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+std::string DecodeFtpField(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); i++) {
+        if (value[i] == '%' && i + 2 < value.size()) {
+            const int high = HexDigitValue(value[i + 1]);
+            const int low = HexDigitValue(value[i + 2]);
+            if (high >= 0 && low >= 0) {
+                out.push_back(static_cast<char>((high << 4) | low));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(value[i]);
+    }
+    return out;
+}
+
+}
+
+void Settings::LoadFtpConnections() {
+    if (sFtpConnectionsLoaded) return;
+    sFtpConnectionsLoaded = true;
+    sFtpConnections.clear();
+    std::ifstream file(kFtpConnectionsLoadPath);
+    if (!file.is_open()) return;
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) continue;
+        std::vector<std::string> parts;
+        size_t start = 0;
+        for (size_t i = 0; i <= line.size(); i++) {
+            if (i == line.size() || line[i] == '|') {
+                parts.push_back(line.substr(start, i - start));
+                start = i + 1;
+            }
+        }
+        if (parts.size() != 5) continue;
+        FtpSavedConnection connection;
+        connection.name = DecodeFtpField(parts[0]);
+        connection.host = DecodeFtpField(parts[1]);
+        connection.port = DecodeFtpField(parts[2]);
+        connection.username = DecodeFtpField(parts[3]);
+        connection.password = DecodeFtpField(parts[4]);
+        if (connection.name.empty()) continue;
+        sFtpConnections.push_back(connection);
+    }
+    file.close();
+}
 
 std::string Settings::GetSettingsPath() {
     return "fs:/vol/external01/wiiu/apps/Cafe-Xplorer/settings.cfg";
@@ -258,4 +344,39 @@ int Settings::GetSplitDividerX() {
 
 void Settings::SetSplitDividerX(int x) {
     sSplitDividerX = x;
+}
+
+const std::vector<FtpSavedConnection>& Settings::GetFtpConnections() {
+    LoadFtpConnections();
+    return sFtpConnections;
+}
+
+void Settings::SaveFtpConnection(const FtpSavedConnection& connection) {
+    LoadFtpConnections();
+    bool updated = false;
+    for (auto& saved : sFtpConnections) {
+        if (saved.name == connection.name) {
+            saved = connection;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        sFtpConnections.push_back(connection);
+    }
+
+    std::ofstream file(kFtpConnectionsSavePath);
+    if (!file.is_open()) {
+        WHBLogPrintf("Failed to save FTP connections to: %s", kFtpConnectionsSavePath);
+        return;
+    }
+    for (const auto& saved : sFtpConnections) {
+        file << EncodeFtpField(saved.name) << '|'
+             << EncodeFtpField(saved.host) << '|'
+             << EncodeFtpField(saved.port) << '|'
+             << EncodeFtpField(saved.username) << '|'
+             << EncodeFtpField(saved.password) << std::endl;
+    }
+    file.close();
+    WHBLogPrintf("Saved FTP connections: %d", static_cast<int>(sFtpConnections.size()));
 }

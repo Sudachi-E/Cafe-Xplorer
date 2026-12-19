@@ -59,11 +59,28 @@ void FilesystemManager::MountAllFilesystems() {
 
     MochaUtilsStatus mountRes;
 
-    mountRes = oneTimeMount("slccmpt01", "/vol/storage_slccmpt01");
+    mountRes = MOCHA_RESULT_SUCCESS;
+    if (!sDevoptabsInitialized) {
+        // Gives the device path so Mocha can mount it and attach in Tiramisu
+        mountRes = Mocha_MountFS("slccmpt01", "/dev/slccmpt01", "/vol/storage_slccmpt01");
+        if (mountRes == MOCHA_RESULT_ALREADY_EXISTS) {
+            mountRes = Mocha_MountFS("slccmpt01", nullptr, "/vol/storage_slccmpt01");
+        }
+    }
     if (mountRes == MOCHA_RESULT_SUCCESS || mountRes == MOCHA_RESULT_ALREADY_EXISTS) {
-        if (!sDevoptabsInitialized)
-            WHBLogPrintf("slccmpt01 mounted successfully");
-        PathConverter::AddRootDirectory("slccmpt01");
+        DIR* testDir = opendir("slccmpt01:/");
+        if (testDir) {
+            closedir(testDir);
+            if (!sDevoptabsInitialized)
+                WHBLogPrintf("slccmpt01 mounted successfully");
+            PathConverter::AddRootDirectory("slccmpt01");
+        } else {
+            WHBLogPrintf("slccmpt01 mount not accessible via FSA — cleaning up");
+            if (!sDevoptabsInitialized)
+                Mocha_UnmountFS("slccmpt01");
+        }
+    } else if (!sDevoptabsInitialized) {
+        WHBLogPrintf("Failed to mount slccmpt01: %d", mountRes);
     }
 
     mountRes = MOCHA_RESULT_SUCCESS;

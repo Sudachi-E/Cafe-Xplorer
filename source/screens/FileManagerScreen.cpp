@@ -26,6 +26,12 @@
 #include <coreinit/title.h>
 #include <sysapp/launch.h>
 #include <rpxloader/rpxloader.h>
+#include <sys/stat.h>
+#include <ctime>
+#include <cstring>
+#include <cctype>
+#include <cstdlib>
+#include "../utils/DateTimeUtils.hpp"
 
 static bool IsGifFile(const std::string& filename) {
     std::string lower = filename;
@@ -50,6 +56,70 @@ static std::string BaseName(const std::string& path) {
     return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
 }
 
+static std::string TrimText(const std::string& text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t')) begin++;
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
+    return text.substr(begin, end - begin);
+}
+
+static const char* kFtpTempDirDisplay = "/storage_sd/wiiu/apps/Cafe-Xplorer/ftp_tmp";
+static const char* kFtpTempDirReal    = "storage_sd:/wiiu/apps/Cafe-Xplorer/ftp_tmp";
+
+static bool EnsureFtpTempDirectory() {
+    mkdir("storage_sd:/wiiu", 0777);
+    mkdir("storage_sd:/wiiu/apps", 0777);
+    mkdir("storage_sd:/wiiu/apps/Cafe-Xplorer", 0777);
+    if (mkdir(kFtpTempDirReal, 0777) == 0) {
+        return true;
+    }
+    struct stat st;
+    return stat(kFtpTempDirReal, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void ClearFtpTempDirectory() {
+    DIR* dir = opendir(kFtpTempDirReal);
+    if (!dir) {
+        return;
+    }
+    while (struct dirent* entry = readdir(dir)) {
+        if (std::strcmp(entry->d_name, ".") == 0 ||
+            std::strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        const std::string path = std::string(kFtpTempDirReal) + "/" + entry->d_name;
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+            std::remove(path.c_str());
+        }
+    }
+    closedir(dir);
+}
+
+static bool HashFileContent(const std::string& realPath, uint64_t& hash) {
+    FILE* file = std::fopen(realPath.c_str(), "rb");
+    if (!file) {
+        return false;
+    }
+    uint64_t value = 1469598103934665603ULL;
+    unsigned char buffer[4096];
+    size_t count = 0;
+    while ((count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        for (size_t i = 0; i < count; i++) {
+            value ^= buffer[i];
+            value *= 1099511628211ULL;
+        }
+    }
+    const bool ok = !std::ferror(file);
+    std::fclose(file);
+    if (!ok) {
+        return false;
+    }
+    hash = value;
+    return true;
+}
+
 static std::string FormatInfoSize(uint64_t bytes) {
     const char* units[] = {"B", "KB", "MB", "GB", "TB"};
     int unitIndex = 0;
@@ -61,6 +131,72 @@ static std::string FormatInfoSize(uint64_t bytes) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2) << size << " " << units[unitIndex];
     return oss.str();
+}
+
+struct InfoScanTotals {
+    uint64_t size = 0;
+    uint64_t disk = 0;
+    uint64_t files = 0;
+    uint64_t folders = 0;
+};
+
+static uint64_t AllocatedBytes(const struct stat& st, bool isDirectory) {
+    if (st.st_blocks > 0) {
+        return static_cast<uint64_t>(st.st_blocks) * 512ULL;
+    }
+    if (isDirectory) {
+        return 0;
+    }
+    const uint64_t size = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+    return (size + 32767ULL) & ~32767ULL;
+}
+
+static void ScanInfoPath(const std::string& realPath, InfoScanTotals& totals) {
+    struct stat st;
+    if (stat(realPath.c_str(), &st) != 0) {
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        totals.size += st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+        totals.disk += AllocatedBytes(st, false);
+        totals.files++;
+        return;
+    }
+    totals.disk += AllocatedBytes(st, true);
+    DIR* dir = opendir(realPath.c_str());
+    if (!dir) {
+        return;
+    }
+    while (struct dirent* entry = readdir(dir)) {
+        if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        std::string child = realPath;
+        if (!child.empty() && child.back() != '/') {
+            child += '/';
+        }
+        child += entry->d_name;
+        struct stat childStat;
+        if (stat(child.c_str(), &childStat) != 0) {
+            continue;
+        }
+        if (S_ISDIR(childStat.st_mode)) {
+            totals.folders++;
+        }
+        ScanInfoPath(child, totals);
+    }
+    closedir(dir);
+}
+
+static std::string DescribeFileType(const std::string& name) {
+    const size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos || dot == 0 || dot + 1 >= name.size()) {
+        return "File";
+    }
+    std::string extension = name.substr(dot + 1);
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return extension + " File";
 }
 
 static std::string ParentPath(const std::string& path) {
@@ -242,12 +378,12 @@ void FileManagerScreen::Draw() {
             info = std::to_string(mHomebrewSelected + 1) + " / " +
                    std::to_string(mHomebrewItems.size());
         }
-        DrawTopBar("Homebrew", info.c_str());
+        static constexpr const char *kFileManagerHintLabel = "File manager";
+        static constexpr const char *kFileManagerHintGlyph = "\xee\x80\x85"; // R
+        const int fmLabelWidth = Gfx::GetTextWidth(26, kFileManagerHintLabel);
+        const int fmGlyphWidth = Gfx::GetIconTextWidth(26, kFileManagerHintGlyph);
+        DrawTopBar("Homebrew", info.c_str(), 30 + fmGlyphWidth + 8 + fmLabelWidth);
         {
-            static constexpr const char *kFileManagerHintLabel = "File manager";
-            static constexpr const char *kFileManagerHintGlyph = "\xee\x80\x85"; // R
-            const int fmLabelWidth = Gfx::GetTextWidth(26, kFileManagerHintLabel);
-            const int fmGlyphWidth = Gfx::GetIconTextWidth(26, kFileManagerHintGlyph);
             const int fmRightX     = sTopBarClockLeft - 30;
             const int fmGlyphX     = fmRightX - fmLabelWidth - 8 - fmGlyphWidth;
             Gfx::PrintIcon(fmGlyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kFileManagerHintGlyph,
@@ -262,10 +398,14 @@ void FileManagerScreen::Draw() {
         sStoreHintW = 0;
         sHomebrewHintW = 0;
     } else {
-    const std::string topBarPath = CurrentManager().GetCurrentPath();
+    const bool ftpTopBar = mFtpConnected && mSplitActive && mSplitPane == 1;
+    const std::string topBarPath = ftpTopBar ? ("FTP  " + mFtpClient.Host())
+                                             : CurrentManager().GetCurrentPath();
     std::string topBarSpace;
     
-    if (topBarPath != "/") {
+    if (ftpTopBar) {
+        topBarSpace = mFtpPath;
+    } else if (topBarPath != "/") {
         std::string topBarSpacePath = topBarPath;
         const std::vector<FileEntry>& topBarEntries = CurrentManager().GetEntries();
         const size_t topBarSelection = CurrentSelection();
@@ -275,22 +415,50 @@ void FileManagerScreen::Draw() {
         topBarSpace = FileManager::VolumeSpaceText(topBarSpacePath);
     }
 
-    DrawTopBar(topBarPath.c_str(), topBarSpace.c_str());
+    if (!ftpTopBar) {
+        const size_t spaceSeparator = topBarSpace.find(" / ");
+        if (spaceSeparator != std::string::npos) {
+            topBarSpace = topBarSpace.substr(0, spaceSeparator);
+        }
+    }
 
-    if (mSelectionMode) {
+    static constexpr const char *kStoreHintLabel = "App Store";
+    static constexpr const char *kStoreHintGlyph = "\xee\x80\x85";
+    const int labelWidth = Gfx::GetTextWidth(26, kStoreHintLabel);
+    const int glyphWidth = Gfx::GetIconTextWidth(26, kStoreHintGlyph);
+    static constexpr const char *kHomebrewHintLabel = "Homebrew";
+    static constexpr const char *kHomebrewHintGlyph = "\xee\x80\x84"; // L
+    const int homeLabelWidth = Gfx::GetTextWidth(26, kHomebrewHintLabel);
+    const int homeGlyphWidth = Gfx::GetIconTextWidth(26, kHomebrewHintGlyph);
+
+    std::string selectionText;
+    int topBarReserve = 0;
+    if (ftpTopBar) {
+        topBarReserve = 0;
+    } else if (mSelectionMode) {
         std::ostringstream sel;
         sel << "Selected: " << mSelectedIndices.size() << " / " << CurrentManager().GetEntries().size();
+        selectionText = sel.str();
+        topBarReserve = 30 + Gfx::GetTextWidth(26, selectionText);
+    } else {
+        topBarReserve = 30 + (glyphWidth + 8 + labelWidth) + 28 +
+                        (homeGlyphWidth + 8 + homeLabelWidth);
+    }
+
+    DrawTopBar(topBarPath.c_str(), topBarSpace.c_str(), topBarReserve);
+
+    if (ftpTopBar) {
+        sStoreHintW = 0;
+        sHomebrewHintW = 0;
+        sFileManagerHintW = 0;
+    } else if (mSelectionMode) {
         Gfx::Print(sTopBarClockLeft - 30, 40, 26,
-                   Gfx::COLOR_TEXT, sel.str(), Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+                   Gfx::COLOR_TEXT, selectionText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
         sStoreHintW = 0;
         sHomebrewHintW = 0;
         sFileManagerHintW = 0;
     } else {
 
-        static constexpr const char *kStoreHintLabel = "App Store";
-        static constexpr const char *kStoreHintGlyph = "\xee\x80\x85";
-        const int labelWidth = Gfx::GetTextWidth(26, kStoreHintLabel);
-        const int glyphWidth = Gfx::GetIconTextWidth(26, kStoreHintGlyph);
         const int rightX     = sTopBarClockLeft - 30;
         const int glyphX     = rightX - labelWidth - 8 - glyphWidth;
         Gfx::PrintIcon(glyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kStoreHintGlyph,
@@ -300,10 +468,6 @@ void FileManagerScreen::Draw() {
         sStoreHintX = glyphX - 10;
         sStoreHintW = glyphWidth + 8 + labelWidth + 20;
 
-        static constexpr const char *kHomebrewHintLabel = "Homebrew";
-        static constexpr const char *kHomebrewHintGlyph = "\xee\x80\x84"; // L
-        const int homeLabelWidth = Gfx::GetTextWidth(26, kHomebrewHintLabel);
-        const int homeGlyphWidth = Gfx::GetIconTextWidth(26, kHomebrewHintGlyph);
         const int homeRightX     = glyphX - 28;
         const int homeGlyphX     = homeRightX - homeLabelWidth - 8 - homeGlyphWidth;
         Gfx::PrintIcon(homeGlyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kHomebrewHintGlyph,
@@ -332,9 +496,14 @@ void FileManagerScreen::Draw() {
         const int divider = ClampedSplitDividerX();
         DrawPane(mFileManager, mSelectedIndex, mScrollOffset, 0, divider - 2,
                  visibleItems, mSplitPane == 0);
-        DrawPane(mSplitManager, mSplitSelectedIndex, mSplitScrollOffset, divider + 2,
-                 static_cast<int>(Gfx::SCREEN_WIDTH) - divider - 2, visibleItems,
-                 mSplitPane == 1);
+        if (mFtpConnected) {
+            DrawFtpPane(divider + 2, static_cast<int>(Gfx::SCREEN_WIDTH) - divider - 2,
+                        visibleItems, mSplitPane == 1);
+        } else {
+            DrawPane(mSplitManager, mSplitSelectedIndex, mSplitScrollOffset, divider + 2,
+                     static_cast<int>(Gfx::SCREEN_WIDTH) - divider - 2, visibleItems,
+                     mSplitPane == 1);
+        }
         DrawActivePaneBorder();
         DrawSplitDivider();
     } else {
@@ -357,6 +526,14 @@ void FileManagerScreen::Draw() {
     
     if (mShowContextMenu) {
         DrawContextMenu();
+    }
+
+    if (mShowFtpMenu) {
+        DrawFtpMenu();
+    }
+
+    if (mShowFtpPaneMenu) {
+        DrawFtpPaneMenu();
     }
     
     if (mShowDeletionModal) {
@@ -391,6 +568,10 @@ void FileManagerScreen::Draw() {
         DrawInfoModal();
     }
 
+    if (mShowFtpConnectModal) {
+        DrawFtpConnectModal();
+    }
+
     if (mSdCardRemoved) {
         DrawSdCardModal();
     }
@@ -414,13 +595,88 @@ void FileManagerScreen::ApplyTouch(Input &input) {
 
     if (mShowInfoModal) {
         mTouchTracking = false;
-        input.data.buttons_d |= Input::BUTTON_A;
+        if (input.data.touchPressed) {
+            input.data.buttons_d |= Input::BUTTON_A;
+        }
         return;
     }
 
     if (mShowMessageModal) {
         mTouchTracking = false;
-        input.data.buttons_d |= Input::BUTTON_A;
+        if (input.data.touchPressed) {
+            input.data.buttons_d |= Input::BUTTON_A;
+        }
+        return;
+    }
+
+    if (mShowFtpConnectModal) {
+        mTouchTracking = false;
+        if (!input.data.touchPressed) return;
+        const ButtonRect panel = ModalPanelRect(900, 660);
+        const int fieldX = panel.x + 360;
+        const int fieldW = panel.w - 360 - 70;
+        int fieldY = panel.y + 95;
+        for (int i = 0; i < 5; i++) {
+            if (inside(ButtonRect{fieldX, fieldY, fieldW, 52})) {
+                mFtpConnectSelection = i;
+                input.data.buttons_d |= Input::BUTTON_A;
+                return;
+            }
+            fieldY += 58;
+        }
+        const int buttonY = panel.y + panel.h - 150;
+        if (inside(ModalButtonRect(panel.x, panel.w, buttonY, 260, 50, 0))) {
+            mFtpConnectSelection = 5;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else if (inside(ModalButtonRect(panel.x, panel.w, buttonY, 260, 50, 1))) {
+            mFtpConnectSelection = 6;
+            input.data.buttons_d |= Input::BUTTON_A;
+        } else if (!inside(panel)) {
+            input.data.buttons_d |= Input::BUTTON_B;
+        }
+        return;
+    }
+
+    if (mShowFtpMenu) {
+        mTouchTracking = false;
+        if (input.data.touchPressed) {
+            const int optionCount = 1 + static_cast<int>(Settings::GetFtpConnections().size());
+            const int maxVisible = std::max(1, (static_cast<int>(Gfx::SCREEN_HEIGHT) - TOP_BAR_HEIGHT - 80 - 40) / 60);
+            const int visibleCount = std::min(optionCount, maxVisible);
+            int scroll = mFtpMenuScroll;
+            if (scroll > optionCount - visibleCount) {
+                scroll = std::max(0, optionCount - visibleCount);
+            }
+            const ButtonRect menu = ContextMenuPanelRect(visibleCount);
+            for (int row = 0; row < visibleCount; row++) {
+                if (inside(ContextMenuItemRect(menu, row))) {
+                    mFtpMenuSelection = scroll + row;
+                    input.data.buttons_d |= Input::BUTTON_A;
+                    return;
+                }
+            }
+            if (!inside(menu)) {
+                input.data.buttons_d |= Input::BUTTON_B;
+            }
+        }
+        return;
+    }
+
+    if (mShowFtpPaneMenu) {
+        mTouchTracking = false;
+        if (input.data.touchPressed) {
+            const ButtonRect menu = ContextMenuPanelRect(4);
+            for (int i = 0; i < 4; i++) {
+                if (inside(ContextMenuItemRect(menu, i))) {
+                    mFtpPaneMenuSelection = i;
+                    input.data.buttons_d |= Input::BUTTON_A;
+                    return;
+                }
+            }
+            if (!inside(menu)) {
+                input.data.buttons_d |= Input::BUTTON_B;
+            }
+        }
         return;
     }
 
@@ -588,7 +844,9 @@ void FileManagerScreen::ApplyTouch(Input &input) {
                 return;
             }
         }
-        input.data.buttons_d |= Input::BUTTON_B;
+        if (!inside(menu)) {
+            input.data.buttons_d |= Input::BUTTON_B;
+        }
         return;
     }
 }
@@ -628,6 +886,79 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
         if (input.data.touchPressed && !mSelectionMode && !Keyboard::IsActive()) {
             mSplitPane = overRightPane ? 1 : 0;
         }
+    }
+
+    if (FtpPaneFocused()) {
+        const auto& ftpEntries = mFtpEntries;
+        if (input.data.touchPressed) {
+            const int ty = input.data.touchY;
+            mTouchTracking  = ty >= LIST_ROW_TOP;
+            mTouchScrolling = false;
+            mTouchStartY    = ty;
+            mTouchLastY     = ty;
+            mTouchAccum     = 0;
+            mTouchTapIndex  = ftpEntries.size();
+            mTouchHoldTick  = SDL_GetTicks();
+            mTouchHoldFired = false;
+
+            if (mTouchTracking) {
+                const int row = (ty - LIST_ROW_TOP) / LIST_ROW_HEIGHT;
+                const int touchVisibleItems =
+                    (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
+                const size_t index = mFtpScrollOffset + static_cast<size_t>(row);
+                if (row >= 0 && row < touchVisibleItems && index < ftpEntries.size()) {
+                    mTouchTapIndex = index;
+                }
+            }
+            return;
+        }
+
+        if (!mTouchTracking) {
+            return;
+        }
+
+        if (!input.data.touched) {
+            if (!mTouchScrolling && !mTouchHoldFired && mTouchTapIndex < ftpEntries.size()) {
+                mFtpSelectedIndex = mTouchTapIndex;
+                input.data.buttons_d |= Input::BUTTON_A;
+            }
+            mTouchTracking  = false;
+            mTouchScrolling = false;
+            mTouchHoldFired = false;
+            mTouchTapIndex  = 0;
+            return;
+        }
+
+        const int ty = input.data.touchY;
+        if (!mTouchScrolling) {
+            const int travel = ty - mTouchStartY;
+            if (travel > -LIST_DRAG_DISTANCE && travel < LIST_DRAG_DISTANCE) {
+                if (!mTouchHoldFired && mTouchTapIndex < ftpEntries.size() &&
+                    SDL_GetTicks() - mTouchHoldTick >= LIST_HOLD_MS) {
+                    mTouchHoldFired       = true;
+                    mFtpSelectedIndex     = mTouchTapIndex;
+                    mShowFtpPaneMenu      = true;
+                    mFtpPaneMenuSelection = 0;
+                    sfx::play(sfx::Id::Select);
+                }
+                return;
+            }
+            mTouchScrolling = true;
+            mTouchLastY     = mTouchStartY;
+            mTouchAccum     = 0;
+        }
+
+        mTouchAccum += ty - mTouchLastY;
+        mTouchLastY = ty;
+        while (mTouchAccum <= -LIST_ROW_HEIGHT) {
+            mTouchAccum += LIST_ROW_HEIGHT;
+            ScrollFtpListBy(1);
+        }
+        while (mTouchAccum >= LIST_ROW_HEIGHT) {
+            mTouchAccum -= LIST_ROW_HEIGHT;
+            ScrollFtpListBy(-1);
+        }
+        return;
     }
 
     const auto& entries = CurrentManager().GetEntries();
@@ -706,9 +1037,35 @@ void FileManagerScreen::ApplyListTouch(Input &input) {
     }
 }
 
+void FileManagerScreen::ScrollFtpListBy(int rows) {
+    if (mFtpEntries.empty() || rows == 0) {
+        return;
+    }
+
+    const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
+    const int maxOffset = (static_cast<int>(mFtpEntries.size()) > visibleItems)
+                        ? static_cast<int>(mFtpEntries.size()) - visibleItems : 0;
+    int offset = static_cast<int>(mFtpScrollOffset) + rows;
+    if (offset < 0) offset = 0;
+    if (offset > maxOffset) offset = maxOffset;
+    mFtpScrollOffset = static_cast<size_t>(offset);
+
+    if (mFtpSelectedIndex < mFtpScrollOffset) {
+        mFtpSelectedIndex = mFtpScrollOffset;
+    } else if (mFtpSelectedIndex >= mFtpScrollOffset + static_cast<size_t>(visibleItems)) {
+        mFtpSelectedIndex = mFtpScrollOffset + static_cast<size_t>(visibleItems) - 1;
+    }
+    if (mFtpSelectedIndex >= mFtpEntries.size()) {
+        mFtpSelectedIndex = mFtpEntries.size() - 1;
+    }
+}
+
 const char *FileManagerScreen::BottomBarLeftHint() const {
     if (mHomebrewView) {
-        return "A: Open  Y: Forwarder";
+        if (mHomebrewSelected < mHomebrewItems.size() && mHomebrewItems[mHomebrewSelected].isWuhb) {
+            return "A: Open  Y: Forwarder";
+        }
+        return "A: Open";
     }
     if (mSelectionMode) {
         return "A: Toggle  X: Actions";
@@ -748,7 +1105,8 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         mShowInfoModal || mShowMessageModal || mShowLaunchConfirmModal || mShowBrickWarningModal ||
         mShowDeleteConfirmModal || mShowOverwriteModal || mShowContextMenu ||
         mShowDeletionModal || mShowLoadingModal || mShowCopyProgressModal ||
-        mShowForwarderTargetModal || mShowForwarderProgressModal) {
+        mShowForwarderTargetModal || mShowForwarderProgressModal ||
+        mShowFtpConnectModal || mShowFtpMenu || mShowFtpPaneMenu) {
         return;
     }
 
@@ -815,6 +1173,10 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         }
     }
 
+    if (FtpPaneFocused()) {
+        return;
+    }
+
     const auto& entries = CurrentManager().GetEntries();
     const int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
     if (mPointerY < LIST_ROW_TOP) {
@@ -871,6 +1233,15 @@ FileManagerScreen::ButtonRect FileManagerScreen::ContextMenuItemRect(const Butto
 }
 
 bool FileManagerScreen::Update(Input &input) {
+    if (mPendingFtpFieldSwitch >= 0 && !Keyboard::IsActive()) {
+        const int field = mPendingFtpFieldSwitch;
+        mPendingFtpFieldSwitch = -1;
+        if (mShowFtpConnectModal) {
+            OpenFtpFieldKeyboard(field);
+            return true;
+        }
+    }
+
     ApplyPointer(input);
 
     AppStoreScreen::Prefetch();
@@ -965,6 +1336,151 @@ bool FileManagerScreen::Update(Input &input) {
     if (mShowMessageModal) {
         if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
             mShowMessageModal = false;
+        }
+        return true;
+    }
+
+    if (mShowFtpMenu) {
+        const auto& connections = Settings::GetFtpConnections();
+        const int optionCount = 1 + static_cast<int>(connections.size());
+        if (mFtpMenuSelection >= optionCount) {
+            mFtpMenuSelection = 0;
+        }
+        if (input.data.buttons_d & Input::BUTTON_UP) {
+            mFtpMenuSelection = (mFtpMenuSelection + optionCount - 1) % optionCount;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            mFtpMenuSelection = (mFtpMenuSelection + 1) % optionCount;
+            sfx::play(sfx::Id::Move);
+        }
+        const int maxVisible = std::max(1, (static_cast<int>(Gfx::SCREEN_HEIGHT) - TOP_BAR_HEIGHT - 80 - 40) / 60);
+        const int visibleCount = std::min(optionCount, maxVisible);
+        if (mFtpMenuSelection < mFtpMenuScroll) {
+            mFtpMenuScroll = mFtpMenuSelection;
+        }
+        if (mFtpMenuSelection >= mFtpMenuScroll + visibleCount) {
+            mFtpMenuScroll = mFtpMenuSelection - visibleCount + 1;
+        }
+        if (mFtpMenuScroll < 0) {
+            mFtpMenuScroll = 0;
+        }
+        if (mFtpMenuScroll > optionCount - visibleCount) {
+            mFtpMenuScroll = std::max(0, optionCount - visibleCount);
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            const int choice = mFtpMenuSelection;
+            mShowFtpMenu = false;
+            if (choice == 0) {
+                sfx::play(sfx::Id::Select);
+                OpenFtpConnectModal();
+            } else if (choice - 1 < static_cast<int>(connections.size())) {
+                const FtpSavedConnection connection = connections[choice - 1];
+                mFtpName = connection.name;
+                mFtpHost = connection.host;
+                mFtpPort = connection.port;
+                mFtpUsername = connection.username;
+                mFtpPassword = connection.password;
+                mFtpErrorText.clear();
+                if (CanFtpConnect()) {
+                    sfx::play(sfx::Id::Select);
+                    ConnectFtp(false);
+                } else {
+                    ShowMessage("FTP Connection", "The saved connection is not valid.");
+                    sfx::play(sfx::Id::Back);
+                }
+            }
+        } else if (input.data.buttons_d & (Input::BUTTON_B | Input::BUTTON_X)) {
+            mShowFtpMenu = false;
+            sfx::play(sfx::Id::Back);
+        }
+        return true;
+    }
+
+    if (mShowFtpPaneMenu) {
+        const bool canPasteLocal = !mClipboardIsFtp &&
+            (!mClipboardPath.empty() || !mMultiClipboardPaths.empty());
+        const bool canEntry = !mFtpEntries.empty() && mFtpSelectedIndex < mFtpEntries.size();
+        if (input.data.buttons_d & Input::BUTTON_UP) {
+            mFtpPaneMenuSelection = (mFtpPaneMenuSelection + 3) % 4;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            mFtpPaneMenuSelection = (mFtpPaneMenuSelection + 1) % 4;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            const int choice = mFtpPaneMenuSelection;
+            if (choice == 3) {
+                mShowFtpPaneMenu = false;
+                sfx::play(sfx::Id::Back);
+                CloseSplit();
+            } else if (choice == 2) {
+                if (canPasteLocal) {
+                    mShowFtpPaneMenu = false;
+                    sfx::play(sfx::Id::Select);
+                    if (!mMultiClipboardPaths.empty()) {
+                        StartFtpUpload(mMultiClipboardPaths, mMultiClipboardIsDirectory, mMultiClipboardIsMove);
+                    } else {
+                        StartFtpUpload({mClipboardPath}, {mClipboardIsDirectory}, mClipboardIsMove);
+                    }
+                }
+            } else if (canEntry) {
+                const FileEntry entry = mFtpEntries[mFtpSelectedIndex];
+                mClipboardIsFtp = true;
+                mClipboardPath = entry.path;
+                mClipboardIsDirectory = entry.isDirectory;
+                mClipboardIsMove = (choice == 1);
+                mMultiClipboardPaths.clear();
+                mMultiClipboardIsDirectory.clear();
+                mMultiClipboardIsMove = false;
+                mShowFtpPaneMenu = false;
+                sfx::play(sfx::Id::Select);
+            }
+        } else if (input.data.buttons_d & (Input::BUTTON_B | Input::BUTTON_X)) {
+            mShowFtpPaneMenu = false;
+            sfx::play(sfx::Id::Back);
+        }
+        return true;
+    }
+
+    if (mShowFtpConnectModal) {
+        if (input.data.buttons_d & Input::BUTTON_UP) {
+            mFtpConnectSelection = (mFtpConnectSelection + 6) % 7;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            mFtpConnectSelection = (mFtpConnectSelection + 1) % 7;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_LEFT) {
+            if (mFtpConnectSelection >= 5) mFtpConnectSelection = 5;
+        }
+        if (input.data.buttons_d & Input::BUTTON_RIGHT) {
+            if (mFtpConnectSelection >= 5) mFtpConnectSelection = 6;
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            if (mFtpConnectSelection < 5) {
+                OpenFtpFieldKeyboard(mFtpConnectSelection);
+            } else if (mFtpConnectSelection == 5) {
+                if (CanFtpConnect()) {
+                    ConnectFtp();
+                }
+            } else {
+                mShowFtpConnectModal = false;
+                mPendingFtpFieldSwitch = -1;
+                mFtpErrorText.clear();
+                mFtpEditingField = -1;
+                mFtpEditOriginal.clear();
+                sfx::play(sfx::Id::Back);
+            }
+        } else if (input.data.buttons_d & Input::BUTTON_B) {
+            mShowFtpConnectModal = false;
+            mPendingFtpFieldSwitch = -1;
+            mFtpErrorText.clear();
+            mFtpEditingField = -1;
+            mFtpEditOriginal.clear();
+            sfx::play(sfx::Id::Back);
         }
         return true;
     }
@@ -1115,7 +1631,8 @@ bool FileManagerScreen::Update(Input &input) {
             return true;
         }
         if (input.data.buttons_d & Input::BUTTON_Y) {
-            if (mHomebrewSelected < mHomebrewItems.size()) {
+            if (mHomebrewSelected < mHomebrewItems.size() &&
+                mHomebrewItems[mHomebrewSelected].isWuhb) {
                 sfx::play(sfx::Id::Select);
                 const HomebrewEntry& item = mHomebrewItems[mHomebrewSelected];
                 mForwarderSourcePath = item.displayPath;
@@ -1167,6 +1684,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (mTextEditor) {
         if (!mTextEditor->Update(input) || mTextEditor->ShouldClose()) {
             mTextEditor.reset();
+            FinishFtpFileSession();
             CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
         }
         return true;
@@ -1176,6 +1694,7 @@ bool FileManagerScreen::Update(Input &input) {
         if (!mImageViewer->Update(input) || mImageViewer->ShouldClose()) {
             const bool savedCopy = mImageViewer->SavedCopy();
             mImageViewer.reset();
+            FinishFtpFileSession();
             if (savedCopy) {
                 CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
             }
@@ -1186,6 +1705,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (mGifViewer) {
         if (!mGifViewer->Update(input) || mGifViewer->ShouldClose()) {
             mGifViewer.reset();
+            FinishFtpFileSession();
         }
         return true;
     }
@@ -1194,6 +1714,7 @@ bool FileManagerScreen::Update(Input &input) {
         if (!mPdfViewer->Update(input) || mPdfViewer->ShouldClose()) {
             const bool savedCopy = mPdfViewer->SavedCopy();
             mPdfViewer.reset();
+            FinishFtpFileSession();
             if (savedCopy) {
                 CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
             }
@@ -1204,6 +1725,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (mVideoPlayer) {
         if (!mVideoPlayer->Update(input) || mVideoPlayer->ShouldClose()) {
             mVideoPlayer.reset();
+            FinishFtpFileSession();
         }
         return true;
     }
@@ -1211,6 +1733,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (mAudioPlayer) {
         if (!mAudioPlayer->Update(input) || mAudioPlayer->ShouldClose()) {
             mAudioPlayer.reset();
+            FinishFtpFileSession();
         }
         return true;
     }
@@ -1218,6 +1741,7 @@ bool FileManagerScreen::Update(Input &input) {
     if (mArchiveViewer) {
         if (!mArchiveViewer->Update(input) || mArchiveViewer->ShouldClose()) {
             mArchiveViewer.reset();
+            FinishFtpFileSession();
             CurrentManager().ScanDirectory(CurrentManager().GetCurrentPath());
             const auto& entries = CurrentManager().GetEntries();
             if (CurrentSelection() >= entries.size()) {
@@ -1251,6 +1775,11 @@ bool FileManagerScreen::Update(Input &input) {
             mRepeatAccum = 0.0f;
             sfx::play(sfx::Id::Move);
         }
+        return true;
+    }
+
+    if (FtpPaneFocused()) {
+        HandleFtpPaneUpdate(input);
         return true;
     }
 
@@ -1353,6 +1882,7 @@ bool FileManagerScreen::Update(Input &input) {
                         }
                     }
                     mMultiClipboardIsMove = false;
+                    mClipboardIsFtp = false;
                     mSelectionMode = false;
                     mSelectedIndices.clear();
                 } else if (mContextMenuSelection == 1) {
@@ -1366,6 +1896,7 @@ bool FileManagerScreen::Update(Input &input) {
                         }
                     }
                     mMultiClipboardIsMove = true;
+                    mClipboardIsFtp = false;
                     mSelectionMode = false;
                     mSelectedIndices.clear();
                 } else if (mContextMenuSelection == 2 && CanDeleteInCurrentPath()) {
@@ -1423,6 +1954,7 @@ bool FileManagerScreen::Update(Input &input) {
                         mClipboardPath = entry.path;
                         mClipboardIsDirectory = entry.isDirectory;
                         mClipboardIsMove = false;
+                        mClipboardIsFtp = false;
                     }
                 } else if (mContextMenuSelection == 4 && CanSelectInCurrentPath()) {
                     const auto& entries = CurrentManager().GetEntries();
@@ -1431,6 +1963,7 @@ bool FileManagerScreen::Update(Input &input) {
                         mClipboardPath = entry.path;
                         mClipboardIsDirectory = entry.isDirectory;
                         mClipboardIsMove = true;
+                        mClipboardIsFtp = false;
                     }
                 } else if (mContextMenuSelection == 5 && CanPasteInCurrentPath()) {
                     StartPaste();
@@ -1493,6 +2026,10 @@ bool FileManagerScreen::Update(Input &input) {
                     } else {
                         BeginSplit();
                     }
+                } else if (mContextMenuSelection == FtpMenuItemIndex()) {
+                    mShowFtpMenu = true;
+                    mFtpMenuSelection = 0;
+                    mFtpMenuScroll = 0;
                 }
             }
         }
@@ -1720,7 +2257,11 @@ void FileManagerScreen::RecoverPane(FileManager& manager, size_t& selectedIndex,
 void FileManagerScreen::RefreshPanes() {
     RecoverPane(mFileManager, mSelectedIndex, mScrollOffset, mVisitedDirStack);
     if (mSplitActive) {
-        RecoverPane(mSplitManager, mSplitSelectedIndex, mSplitScrollOffset, mSplitVisitedDirStack);
+        if (mFtpConnected) {
+            RefreshFtpPane();
+        } else {
+            RecoverPane(mSplitManager, mSplitSelectedIndex, mSplitScrollOffset, mSplitVisitedDirStack);
+        }
     }
 }
 
@@ -1807,13 +2348,20 @@ bool FileManagerScreen::CanInstallForwarderSelectedEntry() {
         return false;
     }
     const FileEntry& entry = entries[CurrentSelection()];
-    return !entry.isDirectory && (IsWUHBFile(entry.name) || IsRPXFile(entry.name));
+    return !entry.isDirectory && IsWUHBFile(entry.name);
 }
 
 int FileManagerScreen::ContextMenuOptionCount() {
     if (mSelectionMode) {
         return 5;
     }
+    return 8 + (CanExtractSelectedEntry() ? 1 : 0) +
+           (CanInstallForwarderSelectedEntry() ? 1 : 0) +
+           (CanShowSplitOption() ? 1 : 0) +
+           (CanShowInfoOption() ? 1 : 0) + 1;
+}
+
+int FileManagerScreen::FtpMenuItemIndex() {
     return 8 + (CanExtractSelectedEntry() ? 1 : 0) +
            (CanInstallForwarderSelectedEntry() ? 1 : 0) +
            (CanShowSplitOption() ? 1 : 0) +
@@ -1828,7 +2376,7 @@ bool FileManagerScreen::CanShowInfoOption() {
     if (entries.empty() || CurrentSelection() >= entries.size()) {
         return false;
     }
-    return entries[CurrentSelection()].isDirectory;
+    return true;
 }
 
 int FileManagerScreen::InfoMenuItemIndex() {
@@ -1859,6 +2407,9 @@ void FileManagerScreen::BeginSplit() {
 }
 
 void FileManagerScreen::CloseSplit() {
+    if (mFtpConnected) {
+        DisconnectFtp();
+    }
     mSplitActive            = false;
     mSplitPane              = 0;
     mSplitDividerDragging   = false;
@@ -1870,8 +2421,13 @@ void FileManagerScreen::CloseSplit() {
 
 void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, size_t& scrollOffset,
                                  int paneX, int paneWidth, int visibleItems, bool active) {
-    const auto& entries = manager.GetEntries();
+    DrawEntryList(manager.GetEntries(), selectedIndex, scrollOffset, paneX, paneWidth,
+                  visibleItems, active, true);
+}
 
+void FileManagerScreen::DrawEntryList(const std::vector<FileEntry>& entries, size_t& selectedIndex,
+                                      size_t& scrollOffset, int paneX, int paneWidth,
+                                      int visibleItems, bool active, bool localPane) {
     if (entries.empty()) {
         const int midY = 80 + (visibleItems * LIST_ROW_HEIGHT) / 2;
         Gfx::DrawRectFilled(paneX + paneWidth / 2 - 190, midY - 40, 380, 80,
@@ -1916,7 +2472,7 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
     const int dateRight = showDate
         ? std::min(DATE_COLUMN_X, showSize ? sizeRight - detailColumnWidth - 40 : paneRight - 20)
         : paneRight - 20;
-    const bool showSelectionBoxes = mSelectionMode && active;
+    const bool showSelectionBoxes = localPane && mSelectionMode && active;
     const int textX = paneX + (showSelectionBoxes ? 108 : 73);
     const int iconX = paneX + (showSelectionBoxes ? 55 : 20);
     const int nameRight = showDate
@@ -1958,7 +2514,7 @@ void FileManagerScreen::DrawPane(FileManager& manager, size_t& selectedIndex, si
 
         DrawEntryIcon(entry, iconX, rowCenterY, 40, detailColor);
 
-        const bool liveRenaming = active && (i == mLiveRenameIndex);
+        const bool liveRenaming = localPane && active && (i == mLiveRenameIndex);
         const std::string& shownName = liveRenaming ? mLiveRenameName : entry.displayName;
         const std::string truncatedName =
             Gfx::TruncateToWidth(shownName, NAME_FONT_SIZE, nameMaxWidth);
@@ -2171,6 +2727,7 @@ void FileManagerScreen::DrawContextMenu() {
     const bool canShowInfo = CanShowInfoOption();
     const int infoItemIndex = canShowInfo ? InfoMenuItemIndex() : -1;
     const int splitItemIndex = SplitMenuItemIndex();
+    const int ftpItemIndex = FtpMenuItemIndex();
     bool canPaste = (!mClipboardPath.empty() || !mMultiClipboardPaths.empty()) &&
                      CanPasteInCurrentPath();
     bool canDelete = CanDeleteInCurrentPath();
@@ -2201,6 +2758,8 @@ void FileManagerScreen::DrawContextMenu() {
         std::string label;
         if (mSelectionMode) {
             label = selectionItems[i];
+        } else if (i == ftpItemIndex) {
+            label = "FTP";
         } else if (i == infoItemIndex) {
             label = "Info";
         } else if (i == splitItemIndex) {
@@ -2408,6 +2967,26 @@ void FileManagerScreen::ClearPendingOverwrite() {
 }
 
 void FileManagerScreen::StartPaste() {
+    if (mClipboardIsFtp) {
+        if (!mClipboardPath.empty()) {
+            const std::string name = BaseName(mClipboardPath);
+            uint64_t knownSize = 0;
+            if (mClipboardIsDirectory) {
+                std::vector<FtpEntry> entries;
+                std::string error;
+                if (mFtpClient.ListDirectory(mClipboardPath, entries, error)) {
+                    for (const auto& entry : entries) {
+                        if (!entry.isDirectory) knownSize += entry.size;
+                    }
+                }
+            } else if (mFtpSelectedIndex < mFtpEntries.size() &&
+                       mFtpEntries[mFtpSelectedIndex].path == mClipboardPath) {
+                knownSize = mFtpEntries[mFtpSelectedIndex].size;
+            }
+            StartFtpDownload(mClipboardPath, mClipboardIsDirectory, mClipboardIsMove, knownSize);
+        }
+        return;
+    }
     if (!mMultiClipboardPaths.empty()) {
         QueuePaste(mMultiClipboardPaths, mMultiClipboardIsDirectory, mMultiClipboardIsMove);
     } else if (!mClipboardPath.empty()) {
@@ -2498,6 +3077,7 @@ bool FileManagerScreen::PerformPaste() {
         mClipboardPath.clear();
         mClipboardIsDirectory = false;
         mClipboardIsMove = false;
+        mClipboardIsFtp = false;
     }
     
     ClearPendingPaste();
@@ -3288,34 +3868,80 @@ void FileManagerScreen::DrawMessageModal() {
 }
 
 void FileManagerScreen::ShowFolderInfo(const FileEntry& entry) {
+    const std::string realPath = PathConverter::ToRealPath(entry.path);
+    mInfoIsFolder = entry.isDirectory;
     mInfoTitle = entry.name;
+    mInfoType = entry.isDirectory ? "Folder" : DescribeFileType(entry.name);
+    mInfoLocation = entry.path;
     mInfoSizeText = "Calculating...";
+    mInfoSizeOnDiskText = "Calculating...";
+    mInfoContentsText = entry.isDirectory ? "Calculating..." : std::string();
+    mInfoModifiedText = "--";
     mShowInfoModal = true;
     Draw();
     Gfx::Render();
 
-    const std::string realPath = PathConverter::ToRealPath(entry.path);
-    const uint64_t bytes = FileManager::CalculateTotalSize(realPath);
-    mInfoSizeText = FormatInfoSize(bytes);
+    struct stat st;
+    const bool haveStat = stat(realPath.c_str(), &st) == 0;
+    if (haveStat && st.st_mtime > 0) {
+        struct tm brokenDown;
+        if (gmtime_r(&st.st_mtime, &brokenDown) != nullptr) {
+            mInfoModifiedText = FormatCalendarTime(brokenDown, true);
+        }
+    }
+
+    InfoScanTotals totals;
+    ScanInfoPath(realPath, totals);
+    mInfoSizeText = FormatInfoSize(totals.size);
+    mInfoSizeOnDiskText = FormatInfoSize(totals.disk);
+    if (entry.isDirectory) {
+        std::string contents = std::to_string(totals.files) +
+                               (totals.files == 1 ? " file, " : " files, ");
+        contents += std::to_string(totals.folders) +
+                    (totals.folders == 1 ? " folder" : " folders");
+        mInfoContentsText = contents;
+    }
 }
 
 void FileManagerScreen::DrawInfoModal() {
     Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
 
-    const ButtonRect panel = ModalPanelRect(900, 280);
+    const int panelWidth = 1100;
+    const int rowCount = mInfoIsFolder ? 6 : 5;
+    const int panelHeight = 150 + rowCount * 54 + 70;
+    const ButtonRect panel = ModalPanelRect(panelWidth, panelHeight);
 
     Gfx::DrawPanel(panel.x, panel.y, panel.w, panel.h);
 
-    Gfx::Print(panel.x + panel.w / 2, panel.y + 50, 30,
-               Gfx::COLOR_WHITE, "Folder Info", Gfx::ALIGN_CENTER);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 45, 30,
+               Gfx::COLOR_WHITE, mInfoIsFolder ? "Folder Info" : "File Info",
+               Gfx::ALIGN_CENTER);
 
-    Gfx::Print(panel.x + panel.w / 2, panel.y + 110, 26,
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 98, 26,
                Gfx::COLOR_TEXT,
                Gfx::TruncateToWidth(mInfoTitle, 26, panel.w - 80),
                Gfx::ALIGN_CENTER);
 
-    Gfx::Print(panel.x + panel.w / 2, panel.y + 170, 28,
-               Gfx::COLOR_WHITE, "Size: " + mInfoSizeText, Gfx::ALIGN_CENTER);
+    const int labelX = panel.x + 70;
+    const int valueX = panel.x + 310;
+    const int valueWidth = panel.w - 310 - 60;
+    int y = panel.y + 160;
+    auto drawRow = [&](const char* label, const std::string& value) {
+        Gfx::Print(labelX, y, 26, Gfx::COLOR_ALT_TEXT, label,
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        Gfx::Print(valueX, y, 26, Gfx::COLOR_WHITE,
+                   Gfx::TruncateToWidth(value, 26, valueWidth),
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        y += 54;
+    };
+    drawRow("Type", mInfoType);
+    drawRow("Location", mInfoLocation);
+    drawRow("Size", mInfoSizeText);
+    drawRow("Size on disk", mInfoSizeOnDiskText);
+    if (mInfoIsFolder) {
+        drawRow("Contains", mInfoContentsText);
+    }
+    drawRow("Modified", mInfoModifiedText);
 
     DrawCenteredHints("A: OK  B: Back", panel.x + panel.w / 2,
                       panel.y + panel.h - 30, 30, 22);
@@ -3342,4 +3968,976 @@ void FileManagerScreen::DrawSdCardModal() {
 
     Gfx::Print(modalX + modalWidth / 2, modalY + 195, 24,
                Gfx::COLOR_ALT_TEXT, "Waiting for SD card...", Gfx::ALIGN_CENTER);
+}
+
+// FTP client UI and transfers
+struct FtpTransferItem {
+    std::string remotePath;
+    std::string relativePath;
+    bool isDirectory = false;
+    uint64_t size = 0;
+};
+
+static bool CollectRemoteItems(FtpClient& client, const std::string& remotePath,
+                               const std::string& relativePath,
+                               std::vector<FtpTransferItem>& items, uint64_t& totalSize,
+                               std::string& error) {
+    std::vector<FtpEntry> entries;
+    if (!client.ListDirectory(remotePath, entries, error)) {
+        return false;
+    }
+    for (const auto& entry : entries) {
+        FtpTransferItem item;
+        item.remotePath = FtpClient::JoinPath(remotePath, entry.name);
+        item.relativePath = relativePath.empty() ? entry.name : relativePath + "/" + entry.name;
+        item.isDirectory = entry.isDirectory;
+        item.size = entry.size;
+        items.push_back(item);
+        if (entry.isDirectory) {
+            if (!CollectRemoteItems(client, item.remotePath, item.relativePath, items,
+                                    totalSize, error)) {
+                return false;
+            }
+        } else {
+            totalSize += entry.size;
+        }
+    }
+    return true;
+}
+
+static bool CollectLocalItems(const std::string& realDir, const std::string& relativePath,
+                              std::vector<FtpTransferItem>& items, uint64_t& totalSize,
+                              std::string& error) {
+    DIR* dir = opendir(realDir.c_str());
+    if (!dir) {
+        error = "Could not read a local folder.";
+        return false;
+    }
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..") {
+            continue;
+        }
+        const std::string realPath = realDir + "/" + name;
+        const std::string relPath = relativePath.empty() ? name : relativePath + "/" + name;
+        struct stat st;
+        if (stat(realPath.c_str(), &st) != 0) {
+            continue;
+        }
+        FtpTransferItem item;
+        item.remotePath = realPath;
+        item.relativePath = relPath;
+        item.isDirectory = S_ISDIR(st.st_mode) != 0;
+        item.size = item.isDirectory ? 0 : static_cast<uint64_t>(st.st_size);
+        items.push_back(item);
+        if (item.isDirectory) {
+            if (!CollectLocalItems(realPath, relPath, items, totalSize, error)) {
+                closedir(dir);
+                return false;
+            }
+        } else {
+            totalSize += item.size;
+        }
+    }
+    closedir(dir);
+    return true;
+}
+
+bool FileManagerScreen::FtpPaneFocused() const {
+    return mSplitActive && mSplitPane == 1 && mFtpConnected;
+}
+
+void FileManagerScreen::OpenFtpConnectModal() {
+    if (mFtpPort.empty()) {
+        mFtpPort = "21";
+    }
+    mShowFtpConnectModal = true;
+    mFtpConnectSelection = 0;
+    mFtpErrorText.clear();
+    mFtpEditingField = -1;
+    mPendingFtpFieldSwitch = -1;
+    mFtpEditOriginal.clear();
+    mFtpConnecting = false;
+}
+
+void FileManagerScreen::OnFtpModalKeyboardOutsideTap(int tx, int ty) {
+    if (!mShowFtpConnectModal || mFtpConnecting) {
+        return;
+    }
+    const ButtonRect panel = ModalPanelRect(900, 660);
+    const int fieldX = panel.x + 360;
+    const int fieldW = panel.w - 360 - 70;
+    int fieldY = panel.y + 95;
+    for (int i = 0; i < 5; i++) {
+        if (ButtonRect{fieldX, fieldY, fieldW, 52}.Contains(tx, ty)) {
+            if (i != mFtpEditingField) {
+                mFtpConnectSelection = i;
+                mPendingFtpFieldSwitch = i;
+                sfx::play(sfx::Id::Move);
+                Keyboard::Accept();
+            }
+            return;
+        }
+        fieldY += 58;
+    }
+}
+
+void FileManagerScreen::OpenFtpFieldKeyboard(int field) {
+    if (field < 0 || field > 4 || !mShowFtpConnectModal) {
+        return;
+    }
+    sfx::play(sfx::Id::Select);
+    mFtpErrorText.clear();
+    mFtpConnectSelection = field;
+    std::string* target = &mFtpName;
+    const char* hint = "Enter FTP connection name";
+    if (field == 1) {
+        target = &mFtpHost;
+        hint = "Enter FTP host name or IP";
+    } else if (field == 2) {
+        target = &mFtpPort;
+        hint = "Enter FTP port";
+    } else if (field == 3) {
+        target = &mFtpUsername;
+        hint = "Enter FTP user name";
+    } else if (field == 4) {
+        target = &mFtpPassword;
+        hint = "Enter FTP password";
+    }
+    mFtpEditingField = field;
+    mFtpEditOriginal = *target;
+    const bool requested = Keyboard::RequestKeyboard(*target, hint,
+        [this, field, target](bool confirmed, const std::string& text) {
+            if (confirmed) {
+                *target = (field <= 2) ? TrimText(text) : text;
+                mFtpErrorText.clear();
+            } else if (field == mFtpEditingField) {
+                *target = mFtpEditOriginal;
+            }
+            mFtpEditingField = -1;
+            mFtpEditOriginal.clear();
+        },
+        SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED,
+        [this, field, target](const std::string& text) {
+            if (field == mFtpEditingField) {
+                *target = text;
+            }
+        },
+        [this](int tx, int ty) {
+            OnFtpModalKeyboardOutsideTap(tx, ty);
+        });
+    if (!requested) {
+        mFtpEditingField = -1;
+        mFtpEditOriginal.clear();
+    }
+}
+
+bool FileManagerScreen::CanFtpConnect() const {
+    const std::string name = TrimText(mFtpName);
+    const std::string host = TrimText(mFtpHost);
+    if (name.empty() || host.empty() || mFtpUsername.empty() || mFtpPassword.empty()) {
+        return false;
+    }
+    if (mFtpPort.empty() || mFtpPort.size() > 5) {
+        return false;
+    }
+    for (char c : mFtpPort) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    const int port = std::atoi(mFtpPort.c_str());
+    return port >= 1 && port <= 65535;
+}
+
+void FileManagerScreen::ConnectFtp(bool showModal) {
+    if (!CanFtpConnect()) {
+        return;
+    }
+    mFtpErrorText.clear();
+    mFtpConnecting = true;
+    if (showModal) {
+        mShowFtpConnectModal = true;
+    }
+    Draw();
+    Gfx::Render();
+
+    std::string error;
+    const int port = std::atoi(mFtpPort.c_str());
+    const bool ok = mFtpClient.Connect(TrimText(mFtpHost), port, mFtpUsername, mFtpPassword, error);
+    mFtpConnecting = false;
+    if (!ok) {
+        mFtpErrorText = error.empty() ? "Could not connect." : error;
+        if (!showModal) {
+            ShowMessage("FTP Connection", mFtpErrorText);
+        }
+        return;
+    }
+
+    mFtpConnected = true;
+    mFtpPath = "/";
+    mFtpEntries.clear();
+    mFtpSelectedIndex = 0;
+    mFtpScrollOffset = 0;
+    mFtpVisitedDirStack.clear();
+    if (!LoadFtpDirectory("/")) {
+        DisconnectFtp();
+        mFtpErrorText = "Could not read the FTP folder.";
+        if (!showModal) {
+            ShowMessage("FTP Connection", mFtpErrorText);
+        }
+        return;
+    }
+
+    FtpSavedConnection saved;
+    saved.name = TrimText(mFtpName);
+    saved.host = TrimText(mFtpHost);
+    saved.port = TrimText(mFtpPort);
+    saved.username = mFtpUsername;
+    saved.password = mFtpPassword;
+    Settings::SaveFtpConnection(saved);
+
+    mShowFtpConnectModal = false;
+    mFtpEditingField = -1;
+    mFtpEditOriginal.clear();
+    mSplitActive = true;
+    mSplitPane = 1;
+    mSelectionMode = false;
+    mSelectedIndices.clear();
+    mHoldTimer = 0.0f;
+    mRepeatAccum = 0.0f;
+    SetSplitDivider(ClampedSplitDividerX());
+    sfx::play(sfx::Id::Select);
+}
+
+void FileManagerScreen::DisconnectFtp() {
+    mFtpClient.Disconnect();
+    mFtpConnected = false;
+    mFtpPath = "/";
+    mFtpEntries.clear();
+    mFtpSelectedIndex = 0;
+    mFtpScrollOffset = 0;
+    mFtpVisitedDirStack.clear();
+    mShowFtpMenu = false;
+    mShowFtpPaneMenu = false;
+    if (mClipboardIsFtp) {
+        mClipboardIsFtp = false;
+        mClipboardPath.clear();
+        mClipboardIsDirectory = false;
+        mClipboardIsMove = false;
+    }
+}
+
+bool FileManagerScreen::LoadFtpDirectory(const std::string& remotePath) {
+    if (!mFtpConnected) {
+        return false;
+    }
+    std::vector<FtpEntry> remoteEntries;
+    std::string error;
+    if (!mFtpClient.ListDirectory(remotePath, remoteEntries, error)) {
+        WHBLogPrintf("[ftp] list failed: %s", error.c_str());
+        return false;
+    }
+
+    mFtpEntries.clear();
+    mFtpEntries.reserve(remoteEntries.size());
+    for (const auto& remote : remoteEntries) {
+        FileEntry entry;
+        entry.name = remote.name;
+        entry.displayName = remote.name;
+        entry.path = FtpClient::JoinPath(remotePath, remote.name);
+        entry.isDirectory = remote.isDirectory;
+        entry.size = static_cast<size_t>(remote.size);
+        entry.isHidden = false;
+        entry.sizeText = remote.isDirectory ? std::string() : FormatInfoSize(remote.size);
+        entry.dateText = remote.dateText;
+        mFtpEntries.push_back(std::move(entry));
+    }
+    mFtpPath = remotePath;
+    if (mFtpEntries.empty()) {
+        mFtpSelectedIndex = 0;
+        mFtpScrollOffset = 0;
+    } else if (mFtpSelectedIndex >= mFtpEntries.size()) {
+        mFtpSelectedIndex = mFtpEntries.size() - 1;
+    }
+    return true;
+}
+
+void FileManagerScreen::RefreshFtpPane() {
+    if (!mFtpConnected) {
+        return;
+    }
+    if (!LoadFtpDirectory(mFtpPath) && mFtpPath != "/") {
+        LoadFtpDirectory(FtpClient::ParentPath(mFtpPath));
+    }
+}
+
+void FileManagerScreen::HandleFtpPaneUpdate(Input& input) {
+    if (!mFtpConnected) {
+        return;
+    }
+
+    if (!mFtpEntries.empty()) {
+        const bool holdingDown = (input.data.buttons_h & Input::BUTTON_DOWN) != 0;
+        const bool holdingUp   = (input.data.buttons_h & Input::BUTTON_UP) != 0;
+        int navDelta = 0;
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            navDelta = 1;
+            mHoldTimer = 0.0f;
+            mRepeatAccum = 0.0f;
+        } else if (input.data.buttons_d & Input::BUTTON_UP) {
+            navDelta = -1;
+            mHoldTimer = 0.0f;
+            mRepeatAccum = 0.0f;
+        } else if (holdingDown || holdingUp) {
+            uint32_t now = SDL_GetTicks();
+            float dt = (mLastUpdateTick > 0) ? (now - mLastUpdateTick) / 1000.0f : 0.016f;
+            mLastUpdateTick = now;
+            if (dt <= 0.0f || dt > 0.25f) {
+                dt = 0.016f;
+            }
+            mHoldTimer += dt;
+            if (mHoldTimer >= 0.3f) {
+                float interval = (mHoldTimer < 1.5f) ? 0.12f : 0.04f;
+                mRepeatAccum += dt;
+                while (mRepeatAccum >= interval) {
+                    mRepeatAccum -= interval;
+                    navDelta += holdingDown ? 1 : -1;
+                }
+            }
+        } else {
+            mHoldTimer = 0.0f;
+            mRepeatAccum = 0.0f;
+        }
+        if (navDelta != 0) {
+            sfx::play(sfx::Id::Move);
+            const int size = static_cast<int>(mFtpEntries.size());
+            const int steps = std::min(std::abs(navDelta), size);
+            for (int s = 0; s < steps; s++) {
+                if (navDelta > 0) {
+                    mFtpSelectedIndex = (mFtpSelectedIndex + 1) % mFtpEntries.size();
+                } else {
+                    mFtpSelectedIndex = (mFtpSelectedIndex == 0)
+                        ? mFtpEntries.size() - 1 : mFtpSelectedIndex - 1;
+                }
+            }
+        }
+    }
+
+    if (input.data.buttons_d & Input::BUTTON_A) {
+        if (!mFtpEntries.empty() && mFtpSelectedIndex < mFtpEntries.size()) {
+            const FileEntry entry = mFtpEntries[mFtpSelectedIndex];
+            if (entry.isDirectory) {
+                sfx::play(sfx::Id::Select);
+                const std::string targetPath = entry.path;
+                const std::string dirName = entry.name;
+                if (LoadFtpDirectory(targetPath)) {
+                    mFtpVisitedDirStack.push_back(dirName);
+                    mFtpSelectedIndex = 0;
+                    mFtpScrollOffset = 0;
+                }
+            } else {
+                OpenFtpFile(entry);
+            }
+        }
+    }
+
+    if (input.data.buttons_d & Input::BUTTON_B) {
+        if (mFtpPath != "/" && !mFtpPath.empty()) {
+            sfx::play(sfx::Id::Back);
+            const std::string lastDir = BaseName(mFtpPath);
+            const std::string parentPath = FtpClient::ParentPath(mFtpPath);
+            if (LoadFtpDirectory(parentPath)) {
+                mFtpSelectedIndex = 0;
+                mFtpScrollOffset = 0;
+                for (size_t i = 0; i < mFtpEntries.size(); i++) {
+                    if (mFtpEntries[i].isDirectory && mFtpEntries[i].name == lastDir) {
+                        mFtpSelectedIndex = i;
+                        break;
+                    }
+                }
+            }
+        } else {
+            sfx::play(sfx::Id::Back);
+            CloseSplit();
+        }
+    }
+
+    if (input.data.buttons_d & (Input::BUTTON_X | Input::BUTTON_PLUS)) {
+        sfx::play(sfx::Id::Select);
+        mShowFtpPaneMenu = true;
+        mFtpPaneMenuSelection = 0;
+        mHoldTimer = 0.0f;
+        mRepeatAccum = 0.0f;
+    }
+}
+
+void FileManagerScreen::OpenFtpFile(const FileEntry& entry) {
+    if (!mFtpConnected) {
+        return;
+    }
+    const std::string name = BaseName(entry.name);
+    const bool openable = ArchiveExtractor::IsArchive(name) || IsTextFile(name) ||
+                          IsImageFile(name) || IsGifFile(name) ||
+                          IsPdfFile(name) || IsEpubFile(name) ||
+                          IsVideoFile(name) || IsAudioFile(name);
+    if (!openable) {
+        sfx::play(sfx::Id::Back);
+        ShowMessage("FTP File", "This file type cannot be opened.");
+        return;
+    }
+    if (!EnsureFtpTempDirectory()) {
+        sfx::play(sfx::Id::Back);
+        ShowMessage("FTP File", "Could not create the local temp folder.");
+        return;
+    }
+    sfx::play(sfx::Id::Select);
+    ClearFtpTempDirectory();
+    const std::string displayPath = std::string(kFtpTempDirDisplay) + "/" + name;
+    const std::string realPath = PathConverter::ToRealPath(displayPath);
+
+    const uint64_t fileSize = entry.size;
+    mCopyProgressName = name;
+    mCopyProgressBytes = 0;
+    mCopyProgressTotal = fileSize;
+    mCopyProgressIsMove = false;
+    mCopyProgressIsExtract = false;
+    mShowCopyProgressModal = true;
+    Draw();
+    Gfx::Render();
+
+    std::string error;
+    const bool ok = mFtpClient.DownloadFile(entry.path, realPath,
+        [this, name, fileSize](uint64_t done, uint64_t) {
+            ShowFtpProgress(name, done, fileSize);
+        }, error);
+    mShowCopyProgressModal = false;
+    if (!ok) {
+        ClearFtpTempDirectory();
+        Draw();
+        Gfx::Render();
+        ShowMessage("FTP File", error.empty() ? "Could not download the file." : error);
+        return;
+    }
+
+    uint64_t hash = 0;
+    if (!HashFileContent(realPath, hash)) {
+        hash = 0;
+    }
+    mFtpOpenRemotePath = entry.path;
+    mFtpOpenTempName = name;
+    mFtpOpenOriginalHash = hash;
+    mFtpOpenSessionActive = true;
+
+    if (ArchiveExtractor::IsArchive(name)) {
+        mArchiveViewer = std::make_unique<ArchiveViewerScreen>(displayPath);
+    } else if (IsTextFile(name)) {
+        mTextEditor = std::make_unique<TextEditorScreen>(displayPath);
+    } else if (IsImageFile(name)) {
+        mImageViewer = std::make_unique<ImageViewerScreen>(displayPath);
+    } else if (IsGifFile(name)) {
+        mGifViewer = std::make_unique<GifViewerScreen>(displayPath);
+    } else if (IsPdfFile(name) || IsEpubFile(name)) {
+        mPdfViewer = std::make_unique<PdfViewerScreen>(displayPath);
+    } else if (IsVideoFile(name)) {
+        mVideoPlayer = std::make_unique<VideoPlayerScreen>(displayPath);
+    } else if (IsAudioFile(name)) {
+        mAudioPlayer = std::make_unique<AudioPlayerScreen>(displayPath);
+    }
+}
+
+void FileManagerScreen::FinishFtpFileSession() {
+    if (!mFtpOpenSessionActive) {
+        return;
+    }
+    mFtpOpenSessionActive = false;
+    const std::string remoteOriginal = mFtpOpenRemotePath;
+    const std::string tempName = mFtpOpenTempName;
+    const uint64_t originalHash = mFtpOpenOriginalHash;
+    mFtpOpenRemotePath.clear();
+    mFtpOpenTempName.clear();
+    mFtpOpenOriginalHash = 0;
+
+    struct PendingUpload {
+        std::string localReal;
+        std::string remotePath;
+        uint64_t size;
+    };
+    std::vector<PendingUpload> uploads;
+    const std::string remoteDir = FtpClient::ParentPath(remoteOriginal);
+
+    DIR* dir = opendir(kFtpTempDirReal);
+    if (dir) {
+        while (struct dirent* entry = readdir(dir)) {
+            if (std::strcmp(entry->d_name, ".") == 0 ||
+                std::strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            const std::string fileName = entry->d_name;
+            const std::string localReal = std::string(kFtpTempDirReal) + "/" + fileName;
+            struct stat st;
+            if (stat(localReal.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) {
+                continue;
+            }
+            std::string remotePath = FtpClient::JoinPath(remoteDir, fileName);
+            if (fileName == tempName) {
+                uint64_t hash = 0;
+                if (!HashFileContent(localReal, hash) || hash == originalHash) {
+                    continue;
+                }
+                remotePath = remoteOriginal;
+            }
+            PendingUpload item;
+            item.localReal = localReal;
+            item.remotePath = remotePath;
+            item.size = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+            uploads.push_back(std::move(item));
+        }
+        closedir(dir);
+    }
+
+    if (uploads.empty()) {
+        ClearFtpTempDirectory();
+        return;
+    }
+
+    uint64_t totalSize = 0;
+    for (const auto& item : uploads) {
+        totalSize += item.size;
+    }
+    mCopyProgressName = BaseName(uploads.front().remotePath);
+    mCopyProgressBytes = 0;
+    mCopyProgressTotal = totalSize;
+    mCopyProgressIsMove = false;
+    mCopyProgressIsExtract = false;
+    mShowCopyProgressModal = true;
+    Draw();
+    Gfx::Render();
+
+    bool ok = true;
+    std::string error;
+    uint64_t completedBytes = 0;
+    for (const auto& item : uploads) {
+        const std::string progressName = BaseName(item.remotePath);
+        mCopyProgressName = progressName;
+        std::string fileError;
+        const bool uploaded = mFtpClient.UploadFile(item.localReal, item.remotePath,
+            [this, &completedBytes, totalSize, &progressName](uint64_t done, uint64_t) {
+                ShowFtpProgress(progressName, completedBytes + done, totalSize);
+            }, fileError);
+        if (!uploaded) {
+            ok = false;
+            error = fileError;
+            break;
+        }
+        completedBytes += item.size;
+    }
+    mShowCopyProgressModal = false;
+    if (ok) {
+        ClearFtpTempDirectory();
+        RefreshFtpPane();
+        Draw();
+        Gfx::Render();
+    } else {
+        Draw();
+        Gfx::Render();
+        ShowMessage("FTP Upload", error.empty() ? "Could not upload the file." : error);
+    }
+}
+
+void FileManagerScreen::DrawFtpPane(int paneX, int paneWidth, int visibleItems, bool active) {
+    DrawEntryList(mFtpEntries, mFtpSelectedIndex, mFtpScrollOffset, paneX, paneWidth,
+                  visibleItems, active, false);
+}
+
+void FileManagerScreen::DrawFtpMenu() {
+    const auto& connections = Settings::GetFtpConnections();
+    const int optionCount = 1 + static_cast<int>(connections.size());
+    const int maxVisible = std::max(1, (static_cast<int>(Gfx::SCREEN_HEIGHT) - TOP_BAR_HEIGHT - 80 - 40) / 60);
+    const int visibleCount = std::min(optionCount, maxVisible);
+    int scroll = mFtpMenuScroll;
+    if (scroll > optionCount - visibleCount) {
+        scroll = std::max(0, optionCount - visibleCount);
+    }
+    const ButtonRect menu = ContextMenuPanelRect(visibleCount);
+    Gfx::DrawPanel(menu.x, menu.y, menu.w, menu.h);
+    Gfx::Print(menu.x + menu.w / 2, menu.y + 15, 26, Gfx::COLOR_WHITE, "FTP",
+               Gfx::ALIGN_CENTER);
+    int optionY = menu.y + 50;
+    for (int row = 0; row < visibleCount; row++) {
+        const int option = scroll + row;
+        const bool selected = (mFtpMenuSelection == option);
+        const ButtonRect item = ContextMenuItemRect(menu, row);
+        if (selected) {
+            Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+        }
+        const std::string label = (option == 0) ? std::string("Connect")
+                                               : connections[option - 1].name;
+        Gfx::Print(menu.x + menu.w / 2, optionY + 20, 28,
+                   selected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT,
+                   Gfx::TruncateToWidth(label, 28, menu.w - 40), Gfx::ALIGN_CENTER);
+        optionY += 60;
+    }
+    DrawCenteredHints("A: Select  B: Cancel", menu.x + menu.w / 2,
+                      menu.y + menu.h - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawFtpPaneMenu() {
+    const int optionCount = 4;
+    const ButtonRect menu = ContextMenuPanelRect(optionCount);
+    Gfx::DrawPanel(menu.x, menu.y, menu.w, menu.h);
+    Gfx::Print(menu.x + menu.w / 2, menu.y + 15, 26, Gfx::COLOR_WHITE, "FTP",
+               Gfx::ALIGN_CENTER);
+    const char* items[] = {"Copy", "Move", "Paste", "Disconnect"};
+    const bool canPaste = !mClipboardIsFtp &&
+        (!mClipboardPath.empty() || !mMultiClipboardPaths.empty());
+    const bool canEntry = !mFtpEntries.empty() && mFtpSelectedIndex < mFtpEntries.size();
+    int optionY = menu.y + 50;
+    for (int i = 0; i < optionCount; i++) {
+        bool enabled = true;
+        if (i == 0 || i == 1) {
+            enabled = canEntry;
+        } else if (i == 2) {
+            enabled = canPaste;
+        }
+        const bool selected = (mFtpPaneMenuSelection == i);
+        const ButtonRect item = ContextMenuItemRect(menu, i);
+        if (selected) {
+            Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+        }
+        SDL_Color color = Gfx::COLOR_TEXT;
+        if (!enabled) {
+            color = Gfx::COLOR_ALT_TEXT;
+        } else if (selected) {
+            color = Gfx::COLOR_WHITE;
+        }
+        Gfx::Print(menu.x + menu.w / 2, optionY + 20, 28, color, items[i], Gfx::ALIGN_CENTER);
+        optionY += 60;
+    }
+    DrawCenteredHints("A: Select  B: Cancel", menu.x + menu.w / 2,
+                      menu.y + menu.h - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawFtpConnectModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+    const ButtonRect panel = ModalPanelRect(900, 660);
+    Gfx::DrawPanel(panel.x, panel.y, panel.w, panel.h);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 38, 32, Gfx::COLOR_WHITE,
+               "Connect to FTP", Gfx::ALIGN_CENTER);
+
+    const char* labels[] = {"Name", "Host", "Port", "Username", "Password"};
+    const std::string* values[] = {&mFtpName, &mFtpHost, &mFtpPort, &mFtpUsername, &mFtpPassword};
+    const int fieldX = panel.x + 360;
+    const int fieldW = panel.w - 360 - 70;
+    int fieldY = panel.y + 95;
+    for (int i = 0; i < 5; i++) {
+        Gfx::Print(panel.x + 70, fieldY + 26, 28, Gfx::COLOR_TEXT, labels[i],
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        const bool selected = (mFtpConnectSelection == i);
+        Gfx::DrawRectFilled(fieldX, fieldY, fieldW, 52,
+                            selected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+        std::string shown = *values[i];
+        if (i == 4) {
+            shown = std::string(shown.size(), '*');
+        }
+        const bool editing = (mFtpEditingField == i) && Keyboard::IsActive() &&
+                             Settings::GetKeyboardType() == KeyboardType::Custom;
+        if (shown.empty()) {
+            Gfx::Print(fieldX + 16, fieldY + 26, 26, Gfx::COLOR_ALT_TEXT,
+                       "", Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            if (editing && (SDL_GetTicks() / 500) % 2 == 0) {
+                Gfx::DrawRectFilled(fieldX + 18, fieldY + 11, 4, 30, Gfx::COLOR_WHITE);
+            }
+        } else if (editing) {
+            size_t cursor = Keyboard::EditCursor();
+            if (cursor > shown.size()) {
+                cursor = shown.size();
+            }
+            size_t winStart = 0;
+            size_t winEnd = shown.size();
+            while (winEnd > winStart &&
+                   Gfx::GetTextWidth(28, shown.substr(winStart, winEnd - winStart)) > fieldW - 32) {
+                if (winStart < cursor) {
+                    winStart++;
+                } else {
+                    winEnd--;
+                }
+            }
+            const std::string visible = shown.substr(winStart, winEnd - winStart);
+            Gfx::Print(fieldX + 16, fieldY + 26, 28, Gfx::COLOR_WHITE, visible,
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            if ((SDL_GetTicks() / 500) % 2 == 0) {
+                const int prefixW = Gfx::GetTextWidth(28, shown.substr(winStart, cursor - winStart));
+                Gfx::DrawRectFilled(fieldX + 18 + prefixW, fieldY + 11, 4, 30, Gfx::COLOR_WHITE);
+            }
+        } else {
+            shown = Gfx::TruncateToWidth(shown, 28, fieldW - 32);
+            Gfx::Print(fieldX + 16, fieldY + 26, 28, Gfx::COLOR_WHITE, shown,
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+        }
+        fieldY += 58;
+    }
+
+    if (mFtpConnecting) {
+        Gfx::Print(panel.x + panel.w / 2, fieldY + 12, 26, Gfx::COLOR_ALT_TEXT,
+                   "Connecting...", Gfx::ALIGN_CENTER);
+    } else if (!mFtpErrorText.empty()) {
+        Gfx::Print(panel.x + panel.w / 2, fieldY + 12, 24, SDL_Color{0xff, 0x50, 0x50, 0xff},
+                   Gfx::TruncateToWidth(mFtpErrorText, 24, panel.w - 100), Gfx::ALIGN_CENTER);
+    }
+
+    const int buttonY = panel.y + panel.h - 150;
+    const ButtonRect connectButton = ModalButtonRect(panel.x, panel.w, buttonY, 260, 50, 0);
+    const ButtonRect cancelButton  = ModalButtonRect(panel.x, panel.w, buttonY, 260, 50, 1);
+    const bool canConnect = CanFtpConnect();
+    const bool connectSelected = (mFtpConnectSelection == 5);
+    const bool cancelSelected = (mFtpConnectSelection == 6);
+    Gfx::DrawRectFilled(connectButton.x, connectButton.y, connectButton.w, connectButton.h,
+                        (connectSelected && canConnect) ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::DrawRectFilled(cancelButton.x, cancelButton.y, cancelButton.w, cancelButton.h,
+                        cancelSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::Print(connectButton.x + connectButton.w / 2, connectButton.y + connectButton.h / 2 + 5, 28,
+               canConnect ? Gfx::COLOR_WHITE : Gfx::COLOR_ALT_TEXT, "Connect", Gfx::ALIGN_CENTER);
+    Gfx::Print(cancelButton.x + cancelButton.w / 2, cancelButton.y + cancelButton.h / 2 + 5, 28,
+               Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
+    DrawCenteredHints("A: Select  B: Cancel", panel.x + panel.w / 2,
+                      panel.y + panel.h - 30, 30, 22);
+}
+
+void FileManagerScreen::ShowFtpProgress(const std::string& name, uint64_t bytes, uint64_t total) {
+    mCopyProgressName = name;
+    mCopyProgressBytes = bytes;
+    mCopyProgressTotal = total;
+    static uint64_t lastDrawMs = 0;
+    const uint64_t now = OSTicksToMilliseconds(OSGetSystemTime());
+    if (now - lastDrawMs >= 100 || (total > 0 && bytes >= total)) {
+        lastDrawMs = now;
+        Draw();
+        Gfx::Render();
+    }
+}
+
+void FileManagerScreen::StartFtpDownload(const std::string& remotePath, bool isDirectory,
+                                         bool isMove, uint64_t fileSize) {
+    if (!mFtpConnected) {
+        return;
+    }
+    const std::string name = BaseName(remotePath);
+    const std::string destDir = mFileManager.GetCurrentPath();
+    const std::string destDisplay = FileManager::JoinPath(destDir, name);
+
+    std::string error;
+    bool ok = true;
+    std::vector<FtpTransferItem> items;
+    uint64_t totalSize = fileSize;
+    uint64_t completedBytes = 0;
+
+    if (isDirectory) {
+        totalSize = 0;
+        ok = CollectRemoteItems(mFtpClient, remotePath, "", items, totalSize, error);
+        if (ok && !FileManager::PathExists(destDisplay)) {
+            if (!mFileManager.CreateDirectory(destDisplay)) {
+                ok = false;
+                error = "Could not create the local folder.";
+            }
+        }
+    }
+
+    mCopyProgressName = name;
+    mCopyProgressBytes = 0;
+    mCopyProgressTotal = totalSize;
+    mCopyProgressIsMove = isMove;
+    mCopyProgressIsExtract = false;
+    mShowCopyProgressModal = true;
+    Draw();
+    Gfx::Render();
+
+    if (ok && isDirectory) {
+        for (const auto& item : items) {
+            if (!item.isDirectory) {
+                continue;
+            }
+            const std::string display = destDisplay + "/" + item.relativePath;
+            if (!FileManager::PathExists(display)) {
+                mFileManager.CreateDirectory(display);
+            }
+        }
+        for (const auto& item : items) {
+            if (item.isDirectory) {
+                continue;
+            }
+            const std::string display = destDisplay + "/" + item.relativePath;
+            const std::string realPath = PathConverter::ToRealPath(display);
+            const std::string progressName = BaseName(item.relativePath);
+            mCopyProgressName = progressName;
+            std::string fileError;
+            const bool downloaded = mFtpClient.DownloadFile(item.remotePath, realPath,
+                [this, &completedBytes, totalSize, &progressName](uint64_t done, uint64_t) {
+                    ShowFtpProgress(progressName, completedBytes + done, totalSize);
+                }, fileError);
+            if (!downloaded) {
+                ok = false;
+                error = fileError;
+                break;
+            }
+            completedBytes += item.size;
+        }
+    } else if (ok && !isDirectory) {
+        const std::string realPath = PathConverter::ToRealPath(destDisplay);
+        std::string fileError;
+        ok = mFtpClient.DownloadFile(remotePath, realPath,
+            [this, name, fileSize](uint64_t done, uint64_t) {
+                ShowFtpProgress(name, done, fileSize);
+            }, fileError);
+        if (!ok) {
+            error = fileError;
+        }
+    }
+
+    if (ok && isMove) {
+        std::string moveError;
+        mFtpClient.DeletePath(remotePath, isDirectory, moveError);
+    }
+
+    mShowCopyProgressModal = false;
+    if (ok) {
+        if (mClipboardIsFtp && mClipboardPath == remotePath) {
+            mClipboardIsFtp = false;
+            mClipboardPath.clear();
+            mClipboardIsDirectory = false;
+            mClipboardIsMove = false;
+        }
+        mFileManager.ScanDirectory(destDir);
+        const auto& entries = mFileManager.GetEntries();
+        if (mSelectedIndex >= entries.size()) {
+            mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+        }
+        RefreshFtpPane();
+        Draw();
+        Gfx::Render();
+    } else {
+        Draw();
+        Gfx::Render();
+        ShowMessage("FTP Transfer", error.empty() ? "The transfer failed." : error);
+    }
+}
+
+void FileManagerScreen::StartFtpUpload(const std::vector<std::string>& paths,
+                                       const std::vector<bool>& isDirectories, bool isMove) {
+    if (!mFtpConnected || paths.empty()) {
+        return;
+    }
+    const std::string remoteDir = mFtpPath;
+    bool ok = true;
+    std::string error;
+
+    for (size_t index = 0; index < paths.size() && ok; index++) {
+        const std::string localDisplay = paths[index];
+        const bool isDir = index < isDirectories.size() ? isDirectories[index] : false;
+        const std::string name = BaseName(localDisplay);
+        const std::string remoteDest = FtpClient::JoinPath(remoteDir, name);
+        const std::string realLocal = PathConverter::ToRealPath(localDisplay);
+
+        std::vector<FtpTransferItem> items;
+        uint64_t totalSize = 0;
+        if (isDir) {
+            ok = CollectLocalItems(realLocal, "", items, totalSize, error);
+            if (ok) {
+                std::string dirError;
+                mFtpClient.CreateDirectory(remoteDest, dirError);
+            }
+        } else {
+            struct stat st;
+            uint64_t size = 0;
+            if (stat(realLocal.c_str(), &st) == 0) {
+                size = static_cast<uint64_t>(st.st_size);
+            }
+            totalSize = size;
+            FtpTransferItem item;
+            item.remotePath = realLocal;
+            item.relativePath = name;
+            item.isDirectory = false;
+            item.size = size;
+            items.push_back(item);
+        }
+
+        mCopyProgressName = name;
+        mCopyProgressBytes = 0;
+        mCopyProgressTotal = totalSize;
+        mCopyProgressIsMove = isMove;
+        mCopyProgressIsExtract = false;
+        mShowCopyProgressModal = true;
+        Draw();
+        Gfx::Render();
+
+        uint64_t completedBytes = 0;
+        if (ok && isDir) {
+            for (const auto& item : items) {
+                if (!item.isDirectory) {
+                    continue;
+                }
+                const std::string remoteSub = FtpClient::JoinPath(remoteDest, item.relativePath);
+                std::string dirError;
+                mFtpClient.CreateDirectory(remoteSub, dirError);
+            }
+            for (const auto& item : items) {
+                if (item.isDirectory) {
+                    continue;
+                }
+                const std::string remoteFile = FtpClient::JoinPath(remoteDest, item.relativePath);
+                const std::string progressName = BaseName(item.relativePath);
+                mCopyProgressName = progressName;
+                std::string fileError;
+                const bool uploaded = mFtpClient.UploadFile(item.remotePath, remoteFile,
+                    [this, &completedBytes, totalSize, &progressName](uint64_t done, uint64_t) {
+                        ShowFtpProgress(progressName, completedBytes + done, totalSize);
+                    }, fileError);
+                if (!uploaded) {
+                    ok = false;
+                    error = fileError;
+                    break;
+                }
+                completedBytes += item.size;
+            }
+        } else if (ok && !isDir) {
+            const FtpTransferItem& item = items.front();
+            std::string fileError;
+            ok = mFtpClient.UploadFile(item.remotePath, remoteDest,
+                [this, &completedBytes, totalSize, &name](uint64_t done, uint64_t) {
+                    ShowFtpProgress(name, completedBytes + done, totalSize);
+                }, fileError);
+            if (!ok) {
+                error = fileError;
+            }
+        }
+
+        if (ok && isMove) {
+            mFileManager.DeleteEntry(localDisplay, isDir);
+        }
+    }
+
+    mShowCopyProgressModal = false;
+    if (ok) {
+        mClipboardIsFtp = false;
+        mClipboardPath.clear();
+        mClipboardIsDirectory = false;
+        mClipboardIsMove = false;
+        mMultiClipboardPaths.clear();
+        mMultiClipboardIsDirectory.clear();
+        mMultiClipboardIsMove = false;
+        RefreshFtpPane();
+        const std::string localDir = mFileManager.GetCurrentPath();
+        mFileManager.ScanDirectory(localDir);
+        const auto& entries = mFileManager.GetEntries();
+        if (mSelectedIndex >= entries.size()) {
+            mSelectedIndex = entries.empty() ? 0 : entries.size() - 1;
+        }
+        Draw();
+        Gfx::Render();
+    } else {
+        Draw();
+        Gfx::Render();
+        ShowMessage("FTP Transfer", error.empty() ? "The transfer failed." : error);
+    }
 }

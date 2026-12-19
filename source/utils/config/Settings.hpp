@@ -1,5 +1,14 @@
 #pragma once
 #include <string>
+#include <vector>
+
+struct FtpSavedConnection {
+    std::string name;
+    std::string host;
+    std::string port;
+    std::string username;
+    std::string password;
+};
 
 enum class DateFormat {
     DayMonthYear,
@@ -41,6 +50,8 @@ public:
     static void SetDebugLogEnabled(bool enabled);
     static int GetSplitDividerX();
     static void SetSplitDividerX(int x);
+    static const std::vector<FtpSavedConnection>& GetFtpConnections();
+    static void SaveFtpConnection(const FtpSavedConnection& connection);
     
 private:
     static bool sFullFilesystemAccess;
@@ -55,7 +66,10 @@ private:
     static bool sReturnToFileManager;
     static bool sDebugLogEnabled;
     static int sSplitDividerX;
+    static std::vector<FtpSavedConnection> sFtpConnections;
+    static bool sFtpConnectionsLoaded;
     static bool sInitialized;
+    static void LoadFtpConnections();
     static std::string GetSettingsPath();
     static std::string GetSavePath();
 };

@@ -19,9 +19,11 @@ public:
                                 const std::string& hint,
                                 std::function<void(bool, const std::string&)> callback,
                                 SDL_WiiUSWKBDKeyboardMode mode = SDL_WIIU_SWKBD_KEYBOARD_MODE_RESTRICTED,
-                                std::function<void(const std::string&)> onChange = nullptr);
+                                std::function<void(const std::string&)> onChange = nullptr,
+                                std::function<void(int, int)> onOutsideTap = nullptr);
 
     static void Update();
+    static void Accept();
 
     static void Draw();
 

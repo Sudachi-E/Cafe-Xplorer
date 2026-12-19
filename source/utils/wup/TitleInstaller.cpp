@@ -21,9 +21,9 @@
 #include <vector>
 
 // Embedded in the makefile using bin2o
-#include "iconTex_tga.h"
-#include "bootTvTex_tga.h"
-#include "bootDrcTex_tga.h"
+#include "defaultIconTex_tga.h"
+#include "defaultBootTvTex_tga.h"
+#include "defaultBootDrcTex_tga.h"
 #include "bootLogoTex_tga.h"
 #include "bootMovie_h264.h"
 #include "forwarder_loader_rpx.h"
@@ -218,7 +218,8 @@ uint32_t NextRandom() {
 
 uint32_t GenerateTitleIdLow(int mcpHandle) {
     for (int attempt = 0; attempt < 1000; attempt++) {
-        const uint32_t low = NextRandom();
+
+        const uint32_t low = 0x10000000u | (NextRandom() & 0x0FFFFFFFu);
         if (low == 0) {
             continue;
         }
@@ -305,6 +306,12 @@ int InstallThread(int arg, const char*[]) {
 
     const std::string sourceRealPath = job->sourceRealPath;
     const std::string fileName = BaseName(sourceRealPath);
+    if (!EndsWith(Lower(fileName), ".wuhb")) {
+        job->error = "Only .wuhb homebrew can be installed as forwarders.";
+        MCP_Close(mcpHandle);
+        job->stage.store(2);
+        return 0;
+    }
     std::string relativePath;
     if (!ToSdRelative(sourceRealPath, relativePath)) {
         char folder[32];
@@ -346,7 +353,7 @@ int InstallThread(int arg, const char*[]) {
     std::vector<uint8_t> wuhbLogo;
     std::vector<uint8_t> wuhbTv;
     std::vector<uint8_t> wuhbDrc;
-    if (EndsWith(Lower(fileName), ".wuhb")) {
+    {
         WuhbInfo info;
         if (!ReadWuhbInfo(sourceRealPath, info, error)) {
             job->error = error;
@@ -386,8 +393,23 @@ int InstallThread(int arg, const char*[]) {
     if (titleName.empty()) {
         titleName = "Forwarder";
     }
+    // Adds a suffix so the forwarder is easy to tell apart from Homebrew on Menu entries.
+    {
+        const std::string suffix = "(WUP)";
+        const size_t limit = 64 - suffix.size();
+        if (titleName.size() > limit) {
+            size_t length = limit;
+            while (length > 0 && (static_cast<uint8_t>(titleName[length]) & 0xC0) == 0x80) {
+                length--;
+            }
+            titleName.resize(length);
+            titleName = Trim(titleName);
+        }
+        titleName += suffix;
+    }
     if (icon.empty()) {
-        icon.assign(iconTex_tga, iconTex_tga + iconTex_tga_size);
+
+        icon.assign(defaultIconTex_tga, defaultIconTex_tga + defaultIconTex_tga_size);
     }
     job->titleName = titleName;
 
@@ -407,12 +429,10 @@ int InstallThread(int arg, const char*[]) {
     request.titleName = titleName;
     request.publisher = publisher;
     request.iconTga = std::move(icon);
-
-    // The boot TV and GamePad images are optional. It uses them only when a WUHB includes them.
-    request.tvTga = wuhbTv.empty() ? nullptr : wuhbTv.data();
-    request.tvTgaSize = wuhbTv.size();
-    request.drcTga = wuhbDrc.empty() ? nullptr : wuhbDrc.data();
-    request.drcTgaSize = wuhbDrc.size();
+    request.tvTga = wuhbTv.empty() ? defaultBootTvTex_tga : wuhbTv.data();
+    request.tvTgaSize = wuhbTv.empty() ? defaultBootTvTex_tga_size : wuhbTv.size();
+    request.drcTga = wuhbDrc.empty() ? defaultBootDrcTex_tga : wuhbDrc.data();
+    request.drcTgaSize = wuhbDrc.empty() ? defaultBootDrcTex_tga_size : wuhbDrc.size();
     request.bootMovie = wuhbMovie.empty() ? bootMovie_h264 : wuhbMovie.data();
     request.bootMovieSize = wuhbMovie.empty() ? bootMovie_h264_size : wuhbMovie.size();
     request.bootLogo = wuhbLogo.empty() ? bootLogoTex_tga : wuhbLogo.data();
@@ -434,7 +454,7 @@ int InstallThread(int arg, const char*[]) {
         return 0;
     }
 
-    // Writes the config file for the loader.
+    // Writes the config file for the .wuhb loader.
     if (!WriteForwarderConfig(titleIdLow, relativePath, error)) {
         job->error = error;
         cleanup();
@@ -448,7 +468,7 @@ int InstallThread(int arg, const char*[]) {
     job->step.store(kStepInstall);
     job->percent.store(0);
     const std::string mcpPath = ToMcpPath(tempDir);
-    MCPInstallTitleInfo titleInfo;
+    alignas(0x40) MCPInstallTitleInfo titleInfo;
     std::memset(&titleInfo, 0, sizeof(titleInfo));
     MCPError err = MCP_InstallGetInfo(mcpHandle, mcpPath.c_str(),
                                       reinterpret_cast<MCPInstallInfo*>(&titleInfo));
@@ -475,6 +495,7 @@ int InstallThread(int arg, const char*[]) {
     header[1] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
     err = MCP_InstallTitleAsync(mcpHandle, mcpPath.c_str(), &titleInfo);
     if (err != 0) {
+        delete context;
         job->error = "The install could not start.";
         cleanup();
         MCP_Close(mcpHandle);
@@ -483,20 +504,15 @@ int InstallThread(int arg, const char*[]) {
     }
 
     bool abortSent = false;
-    bool seenActive = false;
-    int polls = 0;
-    while (true) {
+    int abortPolls = 0;
+    while (context->processing.load()) {
         if (job->cancel.load() && !abortSent) {
             MCP_InstallTitleAbort(mcpHandle);
             abortSent = true;
         }
-        MCPInstallProgress progress __attribute__((aligned(0x40)));
+        alignas(0x40) MCPInstallProgress progress;
         std::memset(&progress, 0, sizeof(progress));
         MCP_InstallGetProgress(mcpHandle, &progress);
-        polls++;
-        if (progress.inProgress == 1) {
-            seenActive = true;
-        }
         if (progress.sizeTotal > 0) {
             uint64_t value = (progress.sizeProgress * 100) / progress.sizeTotal;
             if (value > 100) {
@@ -504,20 +520,17 @@ int InstallThread(int arg, const char*[]) {
             }
             job->percent.store(static_cast<int>(value));
         }
-        bool done = !context->processing.load();
-        if (!done && seenActive && progress.inProgress == 0 && polls > 10) {
-            done = true;
-        }
-        if (!done && abortSent && polls > 200) {
-            done = true;
-        }
-        if (done) {
+        if (abortSent && ++abortPolls > 200) {
             break;
         }
         OSSleepTicks(OSMillisecondsToTicks(50));
     }
 
+    const bool finished = !context->processing.load();
     const int32_t installResult = context->result.load();
+    if (finished) {
+        delete context;
+    }
     MCP_Close(mcpHandle);
     mcpHandle = -1;
 

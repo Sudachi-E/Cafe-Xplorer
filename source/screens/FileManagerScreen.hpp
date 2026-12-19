@@ -3,6 +3,7 @@
 #include "../Screen.hpp"
 #include "../Gfx.hpp"
 #include "../filemanager/FileManager.h"
+#include "../utils/network/FtpClient.hpp"
 #include "../utils/wup/TitleInstaller.hpp"
 #include <memory>
 #include <set>
@@ -129,13 +130,46 @@ private:
     std::string mMessageText;
 
     bool mShowInfoModal;
+    bool mInfoIsFolder = false;
     std::string mInfoTitle;
+    std::string mInfoType;
+    std::string mInfoLocation;
     std::string mInfoSizeText;
+    std::string mInfoSizeOnDiskText;
+    std::string mInfoContentsText;
+    std::string mInfoModifiedText;
 
     bool mSdCardRemoved = false;
 
-    bool mShowFtpModal;
-    std::string mFtpIp;
+    FtpClient   mFtpClient;
+    bool        mFtpConnected = false;
+    std::string mFtpPath = "/";
+    std::vector<FileEntry> mFtpEntries;
+    size_t      mFtpSelectedIndex = 0;
+    size_t      mFtpScrollOffset = 0;
+    std::vector<std::string> mFtpVisitedDirStack;
+    bool        mShowFtpMenu = false;
+    int         mFtpMenuSelection = 0;
+    int         mFtpMenuScroll = 0;
+    bool        mShowFtpPaneMenu = false;
+    int         mFtpPaneMenuSelection = 0;
+    bool        mShowFtpConnectModal = false;
+    int         mFtpConnectSelection = 0;
+    std::string mFtpName;
+    std::string mFtpHost;
+    std::string mFtpPort = "21";
+    std::string mFtpUsername;
+    std::string mFtpPassword;
+    std::string mFtpErrorText;
+    int         mFtpEditingField = -1;
+    int         mPendingFtpFieldSwitch = -1;
+    std::string mFtpEditOriginal;
+    bool        mFtpConnecting = false;
+    bool        mClipboardIsFtp = false;
+    bool        mFtpOpenSessionActive = false;
+    std::string mFtpOpenRemotePath;
+    std::string mFtpOpenTempName;
+    uint64_t    mFtpOpenOriginalHash = 0;
 
     // GamePad touch navigation gesture: a press becomes a tap unless it travels far enough
     // to count as a drag.
@@ -235,12 +269,14 @@ private:
     int  InstallForwarderMenuItemIndex();
     bool CanShowInfoOption();
     int  InfoMenuItemIndex();
+    int  FtpMenuItemIndex();
 
     void ApplyTouch(Input &input);
     void ApplyListTouch(Input &input);
     void ApplyPointer(Input &input);
     const char *BottomBarLeftHint() const;
     void ScrollListBy(int rows);
+    void ScrollFtpListBy(int rows);
     static void DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color);
     void DrawContextMenu();
     void DrawPane(FileManager& manager, size_t& selectedIndex, size_t& scrollOffset,
@@ -277,7 +313,29 @@ private:
     void DrawInfoModal();
     void ShowFolderInfo(const FileEntry& entry);
     void DrawSdCardModal();
-    void DrawFtpModal();
+    bool FtpPaneFocused() const;
+    void OpenFtpConnectModal();
+    bool CanFtpConnect() const;
+    void ConnectFtp(bool showModal = true);
+    void DisconnectFtp();
+    bool LoadFtpDirectory(const std::string& remotePath);
+    void RefreshFtpPane();
+    void HandleFtpPaneUpdate(Input& input);
+    void OpenFtpFile(const FileEntry& entry);
+    void FinishFtpFileSession();
+    void DrawFtpConnectModal();
+    void OpenFtpFieldKeyboard(int field);
+    void OnFtpModalKeyboardOutsideTap(int tx, int ty);
+    void DrawFtpMenu();
+    void DrawFtpPaneMenu();
+    void DrawFtpPane(int paneX, int paneWidth, int visibleItems, bool active);
+    void DrawEntryList(const std::vector<FileEntry>& entries, size_t& selectedIndex,
+                       size_t& scrollOffset, int paneX, int paneWidth, int visibleItems,
+                       bool active, bool localPane);
+    void StartFtpDownload(const std::string& remotePath, bool isDirectory, bool isMove, uint64_t fileSize);
+    void StartFtpUpload(const std::vector<std::string>& paths,
+                        const std::vector<bool>& isDirectories, bool isMove);
+    void ShowFtpProgress(const std::string& name, uint64_t bytes, uint64_t total);
     void CreateNewFile(const std::string& filename);
     void CreateNewFolder(const std::string& foldername);
     void BeginNewEntry(bool directory);
