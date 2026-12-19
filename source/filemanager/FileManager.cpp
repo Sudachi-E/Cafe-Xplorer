@@ -458,12 +458,7 @@ bool FileManager::ScanDirectory(const std::string& path) {
     }
     closedir(dir);
     
-    std::sort(mEntries.begin(), mEntries.end(), [](const FileEntry& a, const FileEntry& b) {
-        if (a.isDirectory != b.isDirectory) {
-            return a.isDirectory;
-        }
-        return a.name < b.name;
-    });
+    SortEntries();
 
     for (auto& entry : mEntries) {
         PopulateFileEntryDisplay(entry);
@@ -471,6 +466,83 @@ bool FileManager::ScanDirectory(const std::string& path) {
     
 
     return true;
+}
+
+const char* FileManager::SortModeName(SortMode mode) {
+    switch (mode) {
+        case SortMode::NameDescending: return "Z-A";
+        case SortMode::SizeDescending: return "Size \xE2\x86\x91";
+        case SortMode::SizeAscending:  return "Size \xE2\x86\x93";
+        case SortMode::DateDescending: return "Date new";
+        case SortMode::DateAscending:  return "Date old";
+        case SortMode::NameAscending:
+        default:                       return "A-Z";
+    }
+}
+
+void FileManager::SetSortMode(SortMode mode) {
+    mSortMode = mode;
+    SortEntries();
+}
+
+FileManager::SortMode FileManager::CycleSortMode(bool reverse) {
+    if (reverse) {
+        switch (mSortMode) {
+            case SortMode::NameAscending:  mSortMode = SortMode::DateAscending; break;
+            case SortMode::NameDescending: mSortMode = SortMode::NameAscending; break;
+            case SortMode::SizeDescending: mSortMode = SortMode::NameDescending; break;
+            case SortMode::SizeAscending:  mSortMode = SortMode::SizeDescending; break;
+            case SortMode::DateDescending: mSortMode = SortMode::SizeAscending; break;
+            case SortMode::DateAscending:
+            default:                       mSortMode = SortMode::DateDescending; break;
+        }
+    } else {
+        switch (mSortMode) {
+            case SortMode::NameAscending:  mSortMode = SortMode::NameDescending; break;
+            case SortMode::NameDescending: mSortMode = SortMode::SizeDescending; break;
+            case SortMode::SizeDescending: mSortMode = SortMode::SizeAscending; break;
+            case SortMode::SizeAscending:  mSortMode = SortMode::DateDescending; break;
+            case SortMode::DateDescending: mSortMode = SortMode::DateAscending; break;
+            case SortMode::DateAscending:
+            default:                       mSortMode = SortMode::NameAscending; break;
+        }
+    }
+    SortEntries();
+    return mSortMode;
+}
+
+void FileManager::SortEntries() {
+    const SortMode mode = mSortMode;
+    auto compareByMode = [mode](const FileEntry& a, const FileEntry& b) {
+        switch (mode) {
+            case SortMode::NameDescending:
+                if (a.name != b.name) return a.name > b.name;
+                break;
+            case SortMode::SizeDescending:
+                if (a.size != b.size) return a.size > b.size;
+                break;
+            case SortMode::SizeAscending:
+                if (a.size != b.size) return a.size < b.size;
+                break;
+            case SortMode::DateDescending:
+                if (a.modifiedTime != b.modifiedTime) return a.modifiedTime > b.modifiedTime;
+                break;
+            case SortMode::DateAscending:
+                if (a.modifiedTime != b.modifiedTime) return a.modifiedTime < b.modifiedTime;
+                break;
+            case SortMode::NameAscending:
+            default:
+                if (a.name != b.name) return a.name < b.name;
+                break;
+        }
+        return a.name < b.name;
+    };
+    std::sort(mEntries.begin(), mEntries.end(), [&compareByMode](const FileEntry& a, const FileEntry& b) {
+        if (a.isDirectory != b.isDirectory) {
+            return a.isDirectory;
+        }
+        return compareByMode(a, b);
+    });
 }
 
 bool FileManager::NavigateUp() {

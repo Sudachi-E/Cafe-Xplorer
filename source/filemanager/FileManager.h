@@ -28,11 +28,25 @@ public:
         Cancelled
     };
 
+    enum class SortMode {
+        NameAscending,
+        NameDescending,
+        SizeDescending,
+        SizeAscending,
+        DateDescending,
+        DateAscending
+    };
+
     FileManager();
     bool ScanDirectory(const std::string& path);
     const std::vector<FileEntry>& GetEntries() const { return mEntries; }
     std::string GetCurrentPath() const { return mCurrentPath; }
     bool NavigateUp();
+    void SetSortMode(SortMode mode);
+    SortMode GetSortMode() const { return mSortMode; }
+    SortMode CycleSortMode(bool reverse = false);
+    static const char* SortModeName(SortMode mode);
+    void SortEntries();
     bool DeleteEntry(const std::string& path, bool isDirectory);
     bool CreateFile(const std::string& path);
     bool CreateDirectory(const std::string& path);
@@ -78,6 +92,7 @@ private:
     OpResult ResolveDestinationConflict(const std::string& destPath, const std::string& destName);
     std::vector<FileEntry> mEntries;
     std::string mCurrentPath;
+    SortMode mSortMode = SortMode::NameAscending;
     
     std::function<void()> mProgressCallback;
     CopyProgressCallback mCopyProgressCallback;

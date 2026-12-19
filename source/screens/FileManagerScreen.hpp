@@ -199,6 +199,7 @@ private:
         std::string displayPath;
         std::string realPath;
         std::string name;
+        std::string author;
         bool isWuhb = false;
         std::vector<uint8_t> iconTga;
         std::string iconPngPath;
@@ -274,7 +275,7 @@ private:
     void ApplyTouch(Input &input);
     void ApplyListTouch(Input &input);
     void ApplyPointer(Input &input);
-    const char *BottomBarLeftHint() const;
+    std::string BottomBarLeftHint() const;
     void ScrollListBy(int rows);
     void ScrollFtpListBy(int rows);
     static void DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color);

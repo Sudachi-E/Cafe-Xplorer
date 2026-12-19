@@ -12,17 +12,20 @@
 
 namespace {
 
-constexpr int HOME_COLS      = 4;
-constexpr int HOME_ROWS      = 2;
-constexpr int HOME_TILE_W    = 416;
-constexpr int HOME_TILE_H    = 418;
-constexpr int HOME_GAP_X     = 32;
-constexpr int HOME_GAP_Y     = 24;
-constexpr int HOME_GRID_LEFT = 80;
-constexpr int HOME_GRID_TOP  = 120;
-constexpr int HOME_ICON_SIZE = 280;
-constexpr int HOME_ICON_TOP  = 20;
+constexpr int HOME_COLS      = 3;
+constexpr int HOME_ROWS      = 3;
+constexpr int HOME_TILE_W    = 555;
+constexpr int HOME_TILE_H    = 232;
+constexpr int HOME_GAP_X     = 15;
+constexpr int HOME_GAP_Y     = 15;
+constexpr int HOME_GRID_LEFT = 112;
+constexpr int HOME_GRID_TOP  = 160;
+constexpr int HOME_ICON_SIZE = 172;
+constexpr int HOME_ICON_LEFT = 30;
+constexpr int HOME_ICON_TOP  = 30;
+constexpr int HOME_TEXT_LEFT = 222;
 constexpr int HOME_NAME_SIZE = 28;
+constexpr int HOME_INFO_SIZE = 26;
 
 std::string LowerText(std::string text) {
     for (char& c : text) {
@@ -241,6 +244,9 @@ void FileManagerScreen::RefreshHomebrewList() {
                     item.name = info.shortName;
                 } else if (!info.longName.empty()) {
                     item.name = info.longName;
+                }
+                if (!info.author.empty()) {
+                    item.author = info.author;
                 }
                 if (!info.iconTga.empty()) {
                     item.iconTga = std::move(info.iconTga);
@@ -518,16 +524,16 @@ void FileManagerScreen::DrawHomebrewGrid() {
             const int y = HOME_GRID_TOP + visibleRow * (HOME_TILE_H + HOME_GAP_Y);
             const bool selected = (index == mHomebrewSelected);
 
-            Gfx::DrawRectRounded(x, y, HOME_TILE_W, HOME_TILE_H, 18,
+            Gfx::DrawRectRounded(x, y, HOME_TILE_W, HOME_TILE_H, 16,
                                  selected ? Gfx::COLOR_HIGHLIGHTED
                                           : Gfx::COLOR_ALT_BACKGROUND);
             if (selected) {
-                Gfx::DrawRoundedOutline(x, y, HOME_TILE_W, HOME_TILE_H, 18,
+                Gfx::DrawRoundedOutline(x, y, HOME_TILE_W, HOME_TILE_H, 16,
                                         Gfx::COLOR_WHITE, 6,
                                         Gfx::COLOR_HIGHLIGHTED);
             }
 
-            const int iconX = x + (HOME_TILE_W - HOME_ICON_SIZE) / 2;
+            const int iconX = x + HOME_ICON_LEFT;
             const int iconY = y + HOME_ICON_TOP;
             SDL_Texture* texture = HomebrewIconTexture(item);
             if (texture) {
@@ -546,7 +552,7 @@ void FileManagerScreen::DrawHomebrewGrid() {
                     SDL_RenderCopy(Gfx::GetRenderer(), texture, nullptr, &dst);
                 }
             } else {
-                Gfx::DrawRectRounded(iconX, iconY, HOME_ICON_SIZE, HOME_ICON_SIZE, 24,
+                Gfx::DrawRectRounded(iconX, iconY, HOME_ICON_SIZE, HOME_ICON_SIZE, 20,
                                      Gfx::COLOR_BACKGROUND);
                 std::string letter = item.name.empty() ? std::string("?")
                                                        : item.name.substr(0, 1);
@@ -555,13 +561,25 @@ void FileManagerScreen::DrawHomebrewGrid() {
                         std::toupper(static_cast<unsigned char>(c)));
                 }
                 Gfx::Print(iconX + HOME_ICON_SIZE / 2, iconY + HOME_ICON_SIZE / 2,
-                           110, Gfx::COLOR_TEXT, letter, Gfx::ALIGN_CENTER);
+                           80, Gfx::COLOR_TEXT, letter, Gfx::ALIGN_CENTER);
             }
 
+            const int textX = x + HOME_TEXT_LEFT;
+            const int textW = HOME_TILE_W - HOME_TEXT_LEFT - 26;
             const std::string label =
-                Gfx::TruncateToWidth(item.name, HOME_NAME_SIZE, HOME_TILE_W - 24);
-            Gfx::Print(x + HOME_TILE_W / 2, y + HOME_ICON_TOP + HOME_ICON_SIZE + 50,
-                       HOME_NAME_SIZE, Gfx::COLOR_TEXT, label, Gfx::ALIGN_CENTER);
+                Gfx::TruncateToWidth(item.name, HOME_NAME_SIZE, textW);
+            Gfx::Print(textX, y + 68, HOME_NAME_SIZE, Gfx::COLOR_TEXT, label,
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+
+            const std::string author = item.author.empty()
+                                           ? std::string("Unknown author")
+                                           : item.author;
+            Gfx::Print(textX, y + 120, HOME_INFO_SIZE, Gfx::COLOR_ALT_TEXT,
+                       Gfx::TruncateToWidth(author, HOME_INFO_SIZE, textW),
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            Gfx::Print(textX, y + 172, HOME_INFO_SIZE, Gfx::COLOR_ALT_TEXT,
+                       Gfx::TruncateToWidth(item.fileName, HOME_INFO_SIZE, textW),
+                       Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
         }
     }
 }

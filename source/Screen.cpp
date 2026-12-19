@@ -174,7 +174,8 @@ std::vector<Screen::HintBox> Screen::CenteredHints(const char *hint, int centerX
     return boxes;
 }
 
-void Screen::DrawTopBar(const char *title, const char *centerInfo, int rightReserve) {
+void Screen::DrawTopBar(const char *title, const char *centerInfo, int rightReserve,
+                        const char *leftOfInfo) {
     constexpr int TITLE_SIZE = 35;
     constexpr int CLOCK_SIZE = 30;
     constexpr int INFO_SIZE  = 30;
@@ -226,11 +227,21 @@ void Screen::DrawTopBar(const char *title, const char *centerInfo, int rightRese
                        Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
             infoLeft = contentRight - infoWidth;
         }
-        if (title) {
-            int titleRight = contentRight;
-            if (hasInfo && infoLeft - 20 < titleRight) {
-                titleRight = infoLeft - 20;
+        int titleRight = contentRight;
+        if (hasInfo && infoLeft - 20 < titleRight) {
+            titleRight = infoLeft - 20;
+        }
+        if (leftOfInfo && leftOfInfo[0] != '\0') {
+            const int sortRight = hasInfo ? infoLeft - 24 : contentRight;
+            const int sortWidth = Gfx::GetTextWidth(INFO_SIZE, leftOfInfo);
+            Gfx::Print(sortRight, 40, INFO_SIZE, Gfx::COLOR_ALT_TEXT, leftOfInfo,
+                       Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+            if (sortRight - sortWidth - 20 < titleRight) {
+                titleRight = sortRight - sortWidth - 20;
             }
+        }
+
+        if (title) {
             const int titleWidth = titleRight - MARGIN;
             if (titleWidth >= 60) {
                 Gfx::Print(MARGIN, 40, TITLE_SIZE, Gfx::COLOR_TEXT,
@@ -249,11 +260,22 @@ void Screen::DrawTopBar(const char *title, const char *centerInfo, int rightRese
         infoLeft = centerX - infoWidth / 2;
     }
 
-    if (title) {
-        int titleWidth = sTopBarClockLeft - MARGIN - 60;
-        if (infoLeft > 0 && infoLeft - MARGIN - 40 < titleWidth) {
-            titleWidth = infoLeft - MARGIN - 40;
+    int titleWidth = sTopBarClockLeft - MARGIN - 60;
+    if (infoLeft > 0 && infoLeft - MARGIN - 40 < titleWidth) {
+        titleWidth = infoLeft - MARGIN - 40;
+    }
+    
+    if (hasInfo && leftOfInfo && leftOfInfo[0] != '\0') {
+        const int sortRight = infoLeft - 24;
+        const int sortWidth = Gfx::GetTextWidth(INFO_SIZE, leftOfInfo);
+        Gfx::Print(sortRight, 40, INFO_SIZE, Gfx::COLOR_ALT_TEXT, leftOfInfo,
+                   Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        if (sortRight - sortWidth - MARGIN - 40 < titleWidth) {
+            titleWidth = sortRight - sortWidth - MARGIN - 40;
         }
+    }
+
+    if (title) {
         // keeps the whole text when the budget is tiny
         if (titleWidth >= 60) {
             Gfx::Print(MARGIN, 40, TITLE_SIZE, Gfx::COLOR_TEXT,

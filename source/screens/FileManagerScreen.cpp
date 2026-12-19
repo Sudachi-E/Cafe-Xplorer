@@ -283,6 +283,8 @@ static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Back")                         return Input::BUTTON_B;
     if (label == "Open")                         return Input::BUTTON_A;
     if (label == "Forwarder")                    return Input::BUTTON_Y;
+    if (label == "Delete")                       return Input::BUTTON_X;
+    if (label == "Sort" || label.rfind("Sort (", 0) == 0) return Input::BUTTON_ZR;
     if (label == "File manager")                  return Input::BUTTON_R;
     if (label == "Homebrew")                      return Input::BUTTON_L;
     return 0;
@@ -394,7 +396,7 @@ void FileManagerScreen::Draw() {
             sFileManagerHintW = fmGlyphWidth + 8 + fmLabelWidth + 20;
         }
         DrawHomebrewGrid();
-        DrawBottomBar(BottomBarLeftHint(), "B: Back", nullptr, mPointerHint);
+        DrawBottomBar(BottomBarLeftHint().c_str(), "B: Back", nullptr, mPointerHint);
         sStoreHintW = 0;
         sHomebrewHintW = 0;
     } else {
@@ -445,7 +447,12 @@ void FileManagerScreen::Draw() {
                         (homeGlyphWidth + 8 + homeLabelWidth);
     }
 
-    DrawTopBar(topBarPath.c_str(), topBarSpace.c_str(), topBarReserve);
+    std::string sortInfo;
+    if (!ftpTopBar) {
+        sortInfo = std::string("Sort: ") + FileManager::SortModeName(CurrentManager().GetSortMode());
+    }
+    DrawTopBar(topBarPath.c_str(), topBarSpace.c_str(), topBarReserve,
+               sortInfo.empty() ? nullptr : sortInfo.c_str());
 
     if (ftpTopBar) {
         sStoreHintW = 0;
@@ -478,7 +485,7 @@ void FileManagerScreen::Draw() {
         sHomebrewHintW = homeGlyphWidth + 8 + homeLabelWidth + 20;
     }
     
-    DrawBottomBar(BottomBarLeftHint(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint);
+    DrawBottomBar(BottomBarLeftHint().c_str(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint);
     
     int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
     if (Keyboard::IsActive()) {
@@ -689,7 +696,7 @@ void FileManagerScreen::ApplyTouch(Input &input) {
           mShowOverwriteModal || mShowContextMenu || mShowForwarderTargetModal ||
           mShowForwarderProgressModal)) {
         if (mHomebrewView) {
-            if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+            if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint().c_str(),
                              "B: Back", "",
                              mPointerHint, mPointerHintButton)) {
                 mTouchTracking = false;
@@ -735,7 +742,7 @@ void FileManagerScreen::ApplyTouch(Input &input) {
             mTouchTracking = false;
             return;
         }
-        if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint(),
+        if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint().c_str(),
                          BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT,
                          mPointerHint, mPointerHintButton)) {
             mTouchTracking = false;
@@ -1060,20 +1067,20 @@ void FileManagerScreen::ScrollFtpListBy(int rows) {
     }
 }
 
-const char *FileManagerScreen::BottomBarLeftHint() const {
+std::string FileManagerScreen::BottomBarLeftHint() const {
     if (mHomebrewView) {
         if (mHomebrewSelected < mHomebrewItems.size() && mHomebrewItems[mHomebrewSelected].isWuhb) {
-            return "A: Open  Y: Forwarder";
+            return "A: Open  Y: Forwarder  X: Delete";
         }
-        return "A: Open";
+        return "A: Open  X: Delete";
     }
     if (mSelectionMode) {
         return "A: Toggle  X: Actions";
     }
     if (mSplitActive) {
-        return "A: Select  X: Menu  Y: Settings";
+        return "A: Select  X: Menu  Y: Settings  ZL/ZR: Sort";
     }
-    return "A: Select  X: Menu  Y: Settings";
+    return "A: Select  X: Menu  Y: Settings  ZL/ZR: Sort";
 }
 
 void FileManagerScreen::ApplyPointer(Input &input) {
@@ -1134,7 +1141,7 @@ void FileManagerScreen::ApplyPointer(Input &input) {
     const char *centerHint = mHomebrewView ? "B: Back" : BOTTOM_BAR_CENTER_HINT;
     const char *rightHint  = mHomebrewView ? "" : BOTTOM_BAR_RIGHT_HINT;
     const std::vector<Screen::HintBox> hints =
-        BottomBarHints(BottomBarLeftHint(), centerHint, rightHint);
+        BottomBarHints(BottomBarLeftHint().c_str(), centerHint, rightHint);
     for (size_t i = 0; i < hints.size(); i++) {
         if (!hints[i].Contains(mPointerX, mPointerY)) {
             continue;
@@ -1642,6 +1649,26 @@ bool FileManagerScreen::Update(Input &input) {
             }
             return true;
         }
+        
+        if (input.data.buttons_d & Input::BUTTON_X) {
+            if (mHomebrewSelected < mHomebrewItems.size()) {
+                sfx::play(sfx::Id::Select);
+                const HomebrewEntry& item = mHomebrewItems[mHomebrewSelected];
+                const bool isFolder = !item.folder.empty();
+                mPendingDeletePaths.clear();
+                mPendingDeleteIsDirectories.clear();
+                mPendingDeleteFileNames.clear();
+                mPendingDeletePaths.push_back(
+                    isFolder ? ("/storage_sd/wiiu/apps/" + item.folder)
+                             : item.displayPath);
+                mPendingDeleteIsDirectories.push_back(isFolder);
+                mPendingDeleteFileNames.push_back(
+                    item.name.empty() ? item.fileName : item.name);
+                mDeleteConfirmSelection = 0;
+                mShowDeleteConfirmModal = true;
+            }
+            return true;
+        }
         return true;
     }
 
@@ -1794,6 +1821,27 @@ bool FileManagerScreen::Update(Input &input) {
         sfx::play(sfx::Id::Select);
         HomebrewReturn::SetCurrentFolder(CurrentManager().GetCurrentPath());
         mAppStore = std::make_unique<AppStoreScreen>();
+        return true;
+    }
+
+    if ((input.data.buttons_d & (Input::BUTTON_ZR | Input::BUTTON_ZL)) && !mSelectionMode &&
+        !mShowContextMenu && !Keyboard::IsActive()) {
+        const size_t selectedIndex = CurrentSelection();
+        const std::string selectedPath =
+            selectedIndex < CurrentManager().GetEntries().size()
+                ? CurrentManager().GetEntries()[selectedIndex].path
+                : std::string();
+        CurrentManager().CycleSortMode((input.data.buttons_d & Input::BUTTON_ZL) != 0);
+        if (!selectedPath.empty()) {
+            const auto& sorted = CurrentManager().GetEntries();
+            for (size_t i = 0; i < sorted.size(); i++) {
+                if (sorted[i].path == selectedPath) {
+                    CurrentSelection() = i;
+                    break;
+                }
+            }
+        }
+        sfx::play(sfx::Id::Select);
         return true;
     }
 
@@ -3182,6 +3230,10 @@ void FileManagerScreen::PerformPendingDelete() {
     CurrentManager().ClearApprovedBrickDeletes();
     RefreshPanes();
     ClearPendingDelete();
+    if (mHomebrewView) {
+        RefreshHomebrewList();
+        EnsureHomebrewVisible();
+    }
 }
 
 std::string FileManagerScreen::PendingDeleteVolumeText() const {
