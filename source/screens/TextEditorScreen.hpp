@@ -6,7 +6,7 @@
 
 class TextEditorScreen : public Screen {
 public:
-    explicit TextEditorScreen(const std::string& filePath);
+    explicit TextEditorScreen(const std::string& filePath, bool readOnly = false);
     ~TextEditorScreen() override;
     
     void Draw() override;

@@ -93,6 +93,7 @@ private:
     std::string mCopyProgressName;
     bool mCopyProgressIsMove;
     bool mCopyProgressIsExtract;
+    bool mCopyProgressIsCompress;
     
     bool mShowDeleteConfirmModal;
     int mDeleteConfirmSelection;
@@ -138,6 +139,15 @@ private:
     std::string mInfoSizeOnDiskText;
     std::string mInfoContentsText;
     std::string mInfoModifiedText;
+
+    bool mShowAdvancedMenu;
+    int  mAdvancedMenuSelection;
+    bool mShowHashMenu;
+    int  mHashMenuSelection;
+    bool mShowHashModal;
+    std::string mHashAlgorithm;
+    std::string mHashFileName;
+    std::string mHashValue;
 
     bool mSdCardRemoved = false;
 
@@ -249,6 +259,8 @@ private:
     static ButtonRect ContextMenuPanelRect(int optionCount);
     static ButtonRect ContextMenuItemRect(const ButtonRect& panel, int index);
 
+    void OpenViewerForFile(const std::string& displayPath, bool readOnlyText = false);
+
     FileManager& CurrentManager();
     size_t& CurrentSelection();
     size_t& CurrentScroll();
@@ -268,9 +280,15 @@ private:
     int  SplitMenuItemIndex();
     bool CanInstallForwarderSelectedEntry();
     int  InstallForwarderMenuItemIndex();
+    bool CanCompressSelectedEntry();
+    void CompressSelectedEntry(const FileEntry& entry);
     bool CanShowInfoOption();
     int  InfoMenuItemIndex();
-    int  FtpMenuItemIndex();
+    int  AdvancedMenuItemIndex();
+    bool CanHashSelectedEntry();
+    void ComputeSelectedHash(const FileEntry& entry, int kind);
+    void DrawAdvancedMenu();
+    void DrawHashMenu();
 
     void ApplyTouch(Input &input);
     void ApplyListTouch(Input &input);
@@ -312,6 +330,7 @@ private:
     void DrawCopyProgressModal();
     void DrawMessageModal();
     void DrawInfoModal();
+    void DrawHashModal();
     void ShowFolderInfo(const FileEntry& entry);
     void DrawSdCardModal();
     bool FtpPaneFocused() const;

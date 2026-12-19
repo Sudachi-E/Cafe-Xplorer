@@ -1,6 +1,7 @@
 #include "Screen.hpp"
 #include "Gfx.hpp"
 #include "utils/DateTimeUtils.hpp"
+#include <nsysnet/netconfig.h>
 #include <cstring>
 #include <vector>
 #include <string>
@@ -8,6 +9,7 @@
 Input::eControllerType Screen::sActiveControllerType = Input::CONTROLLER_TYPE_GAMEPAD;
 int Screen::sTopBarClockLeft = 0;
 bool Screen::sTouchCursorVisible = true;
+uint8_t Screen::sGamepadBatteryLevel = 1;
 
 struct ButtonGlyph {
     const char* token;
@@ -346,8 +348,104 @@ bool Screen::ApplyHintTap(Input &input, Screen::HintButtonResolver resolve,
     return false;
 }
 
+static bool QueryWifiLinkUp() {
+    if (netconf_init() != 0) {
+        return false;
+    }
+    const bool up = netconf_get_if_linkstate(NET_CONF_INTERFACE_TYPE_WIFI) ==
+                    NET_CONF_LINK_STATE_UP;
+    netconf_close();
+    return up;
+}
+
+static bool CachedWifiLinkUp() {
+    static bool polled = false;
+    static bool up = false;
+    static uint32_t lastPoll = 0;
+    const uint32_t now = SDL_GetTicks();
+    if (!polled || now - lastPoll >= 2000) {
+        polled = true;
+        lastPoll = now;
+        up = QueryWifiLinkUp();
+    }
+    return up;
+}
+
+static int BatteryFillPercent(uint8_t level) {
+    switch (level) {
+        case 0: return 100;
+        case 1: return 5;
+        case 2: return 15;
+        case 3: return 35;
+        case 4: return 55;
+        case 5: return 80;
+        case 6: return 100;
+        default: return 100;
+    }
+}
+
+static void DrawChargingBolt(int cx, int cy) {
+    static const float points[6][2] = {
+        { 3.0f, -8.0f }, { -5.0f, 0.0f }, { -1.0f, 0.0f },
+        { -3.0f, 8.0f }, { 5.0f, -1.0f }, { 1.0f, -1.0f }
+    };
+    constexpr int COUNT = 6;
+    for (int row = -8; row < 8; row++) {
+        const float sy = row + 0.5f;
+        float minX = 1000.0f;
+        float maxX = -1000.0f;
+        for (int i = 0; i < COUNT; i++) {
+            const float y0 = points[i][1];
+            const float y1 = points[(i + 1) % COUNT][1];
+            if ((y0 <= sy && sy < y1) || (y1 <= sy && sy < y0)) {
+                const float t = (sy - y0) / (y1 - y0);
+                const float ix = points[i][0] + t * (points[(i + 1) % COUNT][0] - points[i][0]);
+                if (ix < minX) minX = ix;
+                if (ix > maxX) maxX = ix;
+            }
+        }
+        if (maxX > minX) {
+            const int x0 = cx + static_cast<int>(std::floor(minX));
+            const int x1 = cx + static_cast<int>(std::ceil(maxX));
+            if (x1 > x0) {
+                Gfx::DrawRectFilled(x0, cy + row, x1 - x0, 1, Gfx::COLOR_BARS);
+            }
+        }
+    }
+}
+
+static void DrawGamepadBattery(int x, int midY, uint8_t level) {
+    constexpr int BODY_W = 46;
+    constexpr int BODY_H = 24;
+    constexpr int BORDER = 3;
+    constexpr int RADIUS = 4;
+    constexpr int NUB_W = 4;
+    constexpr int NUB_H = 10;
+    constexpr int PAD = 4;
+
+    const int y = midY - BODY_H / 2;
+    Gfx::DrawRoundedOutline(x, y, BODY_W, BODY_H, RADIUS, Gfx::COLOR_ALT_TEXT,
+                            BORDER, Gfx::COLOR_BARS);
+    Gfx::DrawRectFilled(x + BODY_W, midY - NUB_H / 2, NUB_W, NUB_H, Gfx::COLOR_ALT_TEXT);
+
+    const int percent = BatteryFillPercent(level);
+    if (percent <= 0) {
+        return;
+    }
+    const int innerW = BODY_W - PAD * 2;
+    const int innerH = BODY_H - PAD * 2;
+    int fillW = (innerW * percent + 50) / 100;
+    if (fillW < 2) fillW = 2;
+    if (fillW > innerW) fillW = innerW;
+    Gfx::DrawRectRounded(x + PAD, y + PAD, fillW, innerH, 2, Gfx::COLOR_TEXT);
+
+    if (level == 0) {
+        DrawChargingBolt(x + BODY_W / 2, midY);
+    }
+}
+
 void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
-                           int highlightedHint) {
+                           int highlightedHint, const char *itemCounter) {
     constexpr int BAR_Y    = Gfx::SCREEN_HEIGHT - BOTTOM_BAR_HEIGHT;
     constexpr int BAR_H    = BOTTOM_BAR_HEIGHT;
     constexpr int MID_Y    = Gfx::SCREEN_HEIGHT - 40;
@@ -381,10 +479,35 @@ void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const c
                   ICON_SZ, TXT_SZ, GAP, SPACING);
     }
 
+    int rightStartX = static_cast<int>(Gfx::SCREEN_WIDTH) - MARGIN;
     if (rightHint && rightHint[0] != '\0') {
         auto hints = ParseHints(rightHint);
         int w = MeasureHints(hints, ICON_SZ, TXT_SZ, GAP, SPACING);
-        DrawHints(hints, Gfx::SCREEN_WIDTH - MARGIN - w, MID_Y,
-                  ICON_SZ, TXT_SZ, GAP, SPACING);
+        rightStartX = static_cast<int>(Gfx::SCREEN_WIDTH) - MARGIN - w;
+        DrawHints(hints, rightStartX, MID_Y, ICON_SZ, TXT_SZ, GAP, SPACING);
+    }
+
+    {
+        constexpr int BATTERY_TOTAL_W = 50;
+        constexpr int STATUS_GAP = 16;
+        constexpr int HINT_GAP = 28;
+        constexpr int BATTERY_TEXT_GAP = 8;
+        const std::string wifiText = CachedWifiLinkUp() ? "Wi-Fi Active" : "Wi-Fi Inactive";
+        const std::string batteryText =
+            std::to_string(BatteryFillPercent(sGamepadBatteryLevel)) + "%";
+        const int pctRightX = rightStartX - HINT_GAP;
+        const int pctX = pctRightX - Gfx::GetTextWidth(TXT_SZ, batteryText);
+        const int batteryX = pctX - BATTERY_TEXT_GAP - BATTERY_TOTAL_W;
+        const int wifiRightX = batteryX - STATUS_GAP;
+        Gfx::Print(wifiRightX, MID_Y, TXT_SZ, Gfx::COLOR_ALT_TEXT, wifiText,
+                   Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        if (itemCounter && itemCounter[0] != '\0') {
+            const int counterRightX = wifiRightX - Gfx::GetTextWidth(TXT_SZ, wifiText) - STATUS_GAP;
+            Gfx::Print(counterRightX, MID_Y, TXT_SZ, Gfx::COLOR_ALT_TEXT, itemCounter,
+                       Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        }
+        DrawGamepadBattery(batteryX, MID_Y, sGamepadBatteryLevel);
+        Gfx::Print(pctX, MID_Y, TXT_SZ, Gfx::COLOR_ALT_TEXT, batteryText,
+                   Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
     }
 }

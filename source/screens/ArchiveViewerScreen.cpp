@@ -8,6 +8,7 @@
 #include <cctype>
 #include <iomanip>
 #include <sstream>
+#include <sys/stat.h>
 
 static constexpr int ITEM_NAME_FONT_SIZE = 28;
 static constexpr int ITEM_DATE_FONT_SIZE = 22;
@@ -19,6 +20,38 @@ static constexpr int ITEM_DRAG_DISTANCE = 20;
 static std::string BaseName(const std::string& path) {
     size_t lastSlash = path.find_last_of('/');
     return (lastSlash == std::string::npos) ? path : path.substr(lastSlash + 1);
+}
+
+static const char* kArchiveTempDirDisplay = "/storage_sd/wiiu/apps/Cafe-Xplorer/archive_tmp";
+static const char* kArchiveTempDirReal    = "storage_sd:/wiiu/apps/Cafe-Xplorer/archive_tmp";
+
+static bool EnsureArchiveTempDirectory() {
+    mkdir("storage_sd:/wiiu", 0777);
+    mkdir("storage_sd:/wiiu/apps", 0777);
+    mkdir("storage_sd:/wiiu/apps/Cafe-Xplorer", 0777);
+    if (mkdir(kArchiveTempDirReal, 0777) == 0) {
+        return true;
+    }
+    struct stat st;
+    return stat(kArchiveTempDirReal, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool IsViewableFileName(const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    return lower.ends_with(".txt") || lower.ends_with(".json") ||
+           lower.ends_with(".log") || lower.ends_with(".ini") ||
+           lower.ends_with(".cfg") || lower.ends_with(".xml") ||
+           lower.ends_with(".md") || lower.ends_with(".ignore") ||
+           lower.ends_with(".png") || lower.ends_with(".jpg") ||
+           lower.ends_with(".jpeg") || lower.ends_with(".gif") ||
+           lower.ends_with(".pdf") || lower.ends_with(".epub") ||
+           lower.ends_with(".mp4") || lower.ends_with(".avi") ||
+           lower.ends_with(".mkv") || lower.ends_with(".mov") ||
+           lower.ends_with(".mp3") || lower.ends_with(".wav") ||
+           lower.ends_with(".ogg") || lower.ends_with(".flac");
 }
 
 ArchiveViewerScreen::ArchiveViewerScreen(const std::string& archivePath)
@@ -96,13 +129,23 @@ void ArchiveViewerScreen::RebuildItems() {
     }
 }
 
+bool ArchiveViewerScreen::TakeOpenRequest(std::string& path) {
+    if (mPendingOpenPath.empty()) {
+        return false;
+    }
+    path = mPendingOpenPath;
+    mPendingOpenPath.clear();
+    return true;
+}
+
 void ArchiveViewerScreen::OpenSelected() {
-    if (mSelectedIndex >= mItems.size()) {
+    if (mExtracting || mSelectedIndex >= mItems.size()) {
         return;
     }
 
-    const Item& item = mItems[mSelectedIndex];
+    const Item item = mItems[mSelectedIndex];
     if (!item.isDirectory) {
+        OpenArchiveFile(item);
         return;
     }
 
@@ -115,6 +158,54 @@ void ArchiveViewerScreen::OpenSelected() {
     mSelectedIndex = 0;
     mScrollOffset = 0;
     RebuildItems();
+}
+
+void ArchiveViewerScreen::OpenArchiveFile(const Item& item) {
+    if (!IsViewableFileName(item.name)) {
+        mMessageTitle = "Open Failed";
+        mMessageText = "This file type cannot be opened.";
+        mShowMessageModal = true;
+        return;
+    }
+    if (!EnsureArchiveTempDirectory()) {
+        mMessageTitle = "Open Failed";
+        mMessageText = "Could not create the temp folder.";
+        mShowMessageModal = true;
+        return;
+    }
+
+    mExtracting = true;
+    mExtractName = item.name;
+    mExtractBytes = 0;
+    mExtractTotal = 0;
+    Draw();
+    Gfx::Render();
+
+    std::string error;
+    bool extracted = ArchiveExtractor::ExtractEntry(mArchivePath, item.path,
+        kArchiveTempDirDisplay,
+        [this](const std::string& currentFile, uint64_t bytesDone, uint64_t bytesTotal) {
+            mExtractName = currentFile;
+            mExtractBytes = bytesDone;
+            mExtractTotal = bytesTotal;
+            Draw();
+            Gfx::Render();
+        }, error);
+
+    mExtracting = false;
+
+    if (!extracted) {
+        if (error.empty()) {
+            error = "The archive item could not be opened.";
+        }
+        mMessageTitle = "Open Failed";
+        mMessageText = error;
+        mShowMessageModal = true;
+        WHBLogPrintf("Archive: opening %s failed: %s", item.path.c_str(), error.c_str());
+        return;
+    }
+
+    mPendingOpenPath = std::string(kArchiveTempDirDisplay) + "/" + BaseName(item.path);
 }
 
 void ArchiveViewerScreen::GoUp() {

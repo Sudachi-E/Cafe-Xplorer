@@ -46,4 +46,9 @@ bool ExtractEntry(const std::string& archivePath,
                   const ProgressCallback& progress,
                   std::string& error);
 
+bool Compress(const std::string& sourcePath,
+              const std::string& destinationZipPath,
+              const ProgressCallback& progress,
+              std::string& error);
+
 }

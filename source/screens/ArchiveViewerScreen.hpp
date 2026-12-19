@@ -15,6 +15,7 @@ public:
     bool Update(Input &input) override;
 
     bool ShouldClose() const { return mShouldClose; }
+    bool TakeOpenRequest(std::string& path);
 
 private:
     struct Item {
@@ -30,6 +31,7 @@ private:
 
     void RebuildItems();
     void OpenSelected();
+    void OpenArchiveFile(const Item& item);
     void GoUp();
     void ExtractSelected();
     std::string Breadcrumb() const;
@@ -64,6 +66,7 @@ private:
     bool mShowMessageModal;
     std::string mMessageTitle;
     std::string mMessageText;
+    std::string mPendingOpenPath;
 
     bool mTouchTracking;
     bool mTouchScrolling;

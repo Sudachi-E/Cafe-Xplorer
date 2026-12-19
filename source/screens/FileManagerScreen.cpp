@@ -31,6 +31,9 @@
 #include <cstring>
 #include <cctype>
 #include <cstdlib>
+#include <cstdio>
+#include <mbedtls/md.h>
+#include <zlib.h>
 #include "../utils/DateTimeUtils.hpp"
 
 static bool IsGifFile(const std::string& filename) {
@@ -118,6 +121,76 @@ static bool HashFileContent(const std::string& realPath, uint64_t& hash) {
     }
     hash = value;
     return true;
+}
+
+static std::string HexFromBytes(const unsigned char* bytes, size_t length) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(length * 2);
+    for (size_t i = 0; i < length; i++) {
+        out.push_back(digits[bytes[i] >> 4]);
+        out.push_back(digits[bytes[i] & 0x0F]);
+    }
+    return out;
+}
+
+static bool ComputeFileHash(const std::string& realPath, int kind, std::string& hex) {
+    FILE* file = std::fopen(realPath.c_str(), "rb");
+    if (!file) {
+        return false;
+    }
+    unsigned char buffer[8192];
+    bool ok = true;
+    if (kind == 0) {
+        uLong crc = crc32(0L, Z_NULL, 0);
+        size_t count = 0;
+        while ((count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+            crc = crc32(crc, buffer, static_cast<uInt>(count));
+        }
+        ok = !std::ferror(file);
+        if (ok) {
+            char text[16];
+            std::snprintf(text, sizeof(text), "%08lx",
+                          static_cast<unsigned long>(crc & 0xFFFFFFFFUL));
+            hex = text;
+        }
+    } else {
+        mbedtls_md_type_t type = MBEDTLS_MD_SHA256;
+        if (kind == 1) {
+            type = MBEDTLS_MD_MD5;
+        } else if (kind == 2) {
+            type = MBEDTLS_MD_SHA1;
+        }
+        const mbedtls_md_info_t* info = mbedtls_md_info_from_type(type);
+        mbedtls_md_context_t ctx;
+        mbedtls_md_init(&ctx);
+        if (!info || mbedtls_md_setup(&ctx, info, 0) != 0 ||
+            mbedtls_md_starts(&ctx) != 0) {
+            ok = false;
+        } else {
+            size_t count = 0;
+            while ((count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+                if (mbedtls_md_update(&ctx, buffer, count) != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && std::ferror(file)) {
+                ok = false;
+            }
+            if (ok) {
+                unsigned char digest[32];
+                if (mbedtls_md_finish(&ctx, digest) != 0) {
+                    ok = false;
+                } else {
+                    hex = HexFromBytes(digest, mbedtls_md_get_size(info));
+                }
+            }
+        }
+        mbedtls_md_free(&ctx);
+    }
+    std::fclose(file);
+    return ok;
 }
 
 static std::string FormatInfoSize(uint64_t bytes) {
@@ -302,7 +375,7 @@ static constexpr int DATE_FONT_SIZE = 26;
 FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
       mSplitSelectedIndex(0), mSplitScrollOffset(0), mSplitActive(false), mSplitPane(0),
       mSplitDividerX(static_cast<int>(Gfx::SCREEN_WIDTH) / 2), mSplitDividerDragging(false),
-      mPointerDividerDragging(false), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mShowForwarderTargetModal(false), mForwarderTargetSelection(0), mShowForwarderProgressModal(false), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mShowInfoModal(false), mTouchTracking(false), mTouchScrolling(false),
+      mPointerDividerDragging(false), mShowContextMenu(false), mContextMenuSelection(0), mClipboardIsDirectory(false), mClipboardIsMove(false), mShowDeletionModal(false), mShowLoadingModal(false), mLoadingStartTime(0), mShowLaunchConfirmModal(false), mLaunchModalSelection(0), mShowForwarderTargetModal(false), mForwarderTargetSelection(0), mShowForwarderProgressModal(false), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f), mShowCopyProgressModal(false), mCopyProgressBytes(0), mCopyProgressTotal(0), mCopyProgressIsMove(false), mCopyProgressIsExtract(false), mCopyProgressIsCompress(false), mShowDeleteConfirmModal(false), mDeleteConfirmSelection(0), mShowBrickWarningModal(false), mBrickWarningSelection(0), mBrickWarningAction(BrickWarningAction::Delete), mShowOverwriteModal(false), mOverwriteSelection(0), mPendingOverwriteIndex(0), mPendingOverwriteAction(PendingAction::None), mPendingPasteIsMove(false), mSelectionMode(false), mMultiClipboardIsMove(false), mShowMessageModal(false), mShowInfoModal(false), mShowAdvancedMenu(false), mAdvancedMenuSelection(0), mShowHashMenu(false), mHashMenuSelection(0), mShowHashModal(false), mTouchTracking(false), mTouchScrolling(false),
       mTouchStartY(0), mTouchLastY(0), mTouchAccum(0), mTouchTapIndex(0), mLiveRenameIndex(static_cast<size_t>(-1)), mTouchHoldTick(0), mTouchHoldFired(false), mPointerValid(false), mPointerX(0), mPointerY(0), mPointerHint(-1), mPointerHintButton(0) {
     Settings::Initialize();
 
@@ -396,7 +469,8 @@ void FileManagerScreen::Draw() {
             sFileManagerHintW = fmGlyphWidth + 8 + fmLabelWidth + 20;
         }
         DrawHomebrewGrid();
-        DrawBottomBar(BottomBarLeftHint().c_str(), "B: Back", nullptr, mPointerHint);
+        DrawBottomBar(BottomBarLeftHint().c_str(), "B: Back", nullptr, mPointerHint,
+                      info.empty() ? nullptr : info.c_str());
         sStoreHintW = 0;
         sHomebrewHintW = 0;
     } else {
@@ -485,7 +559,22 @@ void FileManagerScreen::Draw() {
         sHomebrewHintW = homeGlyphWidth + 8 + homeLabelWidth + 20;
     }
     
-    DrawBottomBar(BottomBarLeftHint().c_str(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint);
+    std::string itemCounter;
+    if (FtpPaneFocused()) {
+        if (!mFtpEntries.empty() && mFtpSelectedIndex < mFtpEntries.size()) {
+            itemCounter = std::to_string(mFtpSelectedIndex + 1) + " / " +
+                          std::to_string(mFtpEntries.size());
+        }
+    } else {
+        const auto& entries = CurrentManager().GetEntries();
+        const size_t selection = CurrentSelection();
+        if (!entries.empty() && selection < entries.size()) {
+            itemCounter = std::to_string(selection + 1) + " / " +
+                          std::to_string(entries.size());
+        }
+    }
+    DrawBottomBar(BottomBarLeftHint().c_str(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint,
+                  itemCounter.empty() ? nullptr : itemCounter.c_str());
     
     int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
     if (Keyboard::IsActive()) {
@@ -535,6 +624,14 @@ void FileManagerScreen::Draw() {
         DrawContextMenu();
     }
 
+    if (mShowAdvancedMenu) {
+        DrawAdvancedMenu();
+    }
+
+    if (mShowHashMenu) {
+        DrawHashMenu();
+    }
+
     if (mShowFtpMenu) {
         DrawFtpMenu();
     }
@@ -573,6 +670,10 @@ void FileManagerScreen::Draw() {
 
     if (mShowInfoModal) {
         DrawInfoModal();
+    }
+
+    if (mShowHashModal) {
+        DrawHashModal();
     }
 
     if (mShowFtpConnectModal) {
@@ -616,6 +717,14 @@ void FileManagerScreen::ApplyTouch(Input &input) {
         return;
     }
 
+    if (mShowHashModal) {
+        mTouchTracking = false;
+        if (input.data.touchPressed) {
+            input.data.buttons_d |= Input::BUTTON_A;
+        }
+        return;
+    }
+
     if (mShowFtpConnectModal) {
         mTouchTracking = false;
         if (!input.data.touchPressed) return;
@@ -640,6 +749,42 @@ void FileManagerScreen::ApplyTouch(Input &input) {
             input.data.buttons_d |= Input::BUTTON_A;
         } else if (!inside(panel)) {
             input.data.buttons_d |= Input::BUTTON_B;
+        }
+        return;
+    }
+
+    if (mShowHashMenu) {
+        mTouchTracking = false;
+        if (input.data.touchPressed) {
+            const ButtonRect menu = ContextMenuPanelRect(4);
+            for (int i = 0; i < 4; i++) {
+                if (inside(ContextMenuItemRect(menu, i))) {
+                    mHashMenuSelection = i;
+                    input.data.buttons_d |= Input::BUTTON_A;
+                    return;
+                }
+            }
+            if (!inside(menu)) {
+                input.data.buttons_d |= Input::BUTTON_B;
+            }
+        }
+        return;
+    }
+
+    if (mShowAdvancedMenu) {
+        mTouchTracking = false;
+        if (input.data.touchPressed) {
+            const ButtonRect menu = ContextMenuPanelRect(3);
+            for (int i = 0; i < 3; i++) {
+                if (inside(ContextMenuItemRect(menu, i))) {
+                    mAdvancedMenuSelection = i;
+                    input.data.buttons_d |= Input::BUTTON_A;
+                    return;
+                }
+            }
+            if (!inside(menu)) {
+                input.data.buttons_d |= Input::BUTTON_B;
+            }
         }
         return;
     }
@@ -1111,6 +1256,7 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         mVideoPlayer || mAudioPlayer || mArchiveViewer || mAppStore ||
         mShowInfoModal || mShowMessageModal || mShowLaunchConfirmModal || mShowBrickWarningModal ||
         mShowDeleteConfirmModal || mShowOverwriteModal || mShowContextMenu ||
+        mShowAdvancedMenu || mShowHashMenu || mShowHashModal ||
         mShowDeletionModal || mShowLoadingModal || mShowCopyProgressModal ||
         mShowForwarderTargetModal || mShowForwarderProgressModal ||
         mShowFtpConnectModal || mShowFtpMenu || mShowFtpPaneMenu) {
@@ -1343,6 +1489,84 @@ bool FileManagerScreen::Update(Input &input) {
     if (mShowMessageModal) {
         if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
             mShowMessageModal = false;
+        }
+        return true;
+    }
+
+    if (mShowHashModal) {
+        if (input.data.buttons_d & (Input::BUTTON_A | Input::BUTTON_B)) {
+            mShowHashModal = false;
+            sfx::play(sfx::Id::Back);
+        }
+        return true;
+    }
+
+    if (mShowHashMenu) {
+        if (input.data.buttons_d & Input::BUTTON_UP) {
+            mHashMenuSelection = (mHashMenuSelection + 3) % 4;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            mHashMenuSelection = (mHashMenuSelection + 1) % 4;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            if (CanHashSelectedEntry()) {
+                const auto& entries = CurrentManager().GetEntries();
+                const FileEntry entry = entries[CurrentSelection()];
+                const int kind = mHashMenuSelection;
+                mShowHashMenu = false;
+                sfx::play(sfx::Id::Select);
+                ComputeSelectedHash(entry, kind);
+            }
+        } else if (input.data.buttons_d & (Input::BUTTON_B | Input::BUTTON_X)) {
+            mShowHashMenu = false;
+            mShowAdvancedMenu = true;
+            mAdvancedMenuSelection = 0;
+            sfx::play(sfx::Id::Back);
+        }
+        return true;
+    }
+
+    if (mShowAdvancedMenu) {
+        if (input.data.buttons_d & Input::BUTTON_UP) {
+            mAdvancedMenuSelection = (mAdvancedMenuSelection + 2) % 3;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_DOWN) {
+            mAdvancedMenuSelection = (mAdvancedMenuSelection + 1) % 3;
+            sfx::play(sfx::Id::Move);
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            if (mAdvancedMenuSelection == 0) {
+                if (CanHashSelectedEntry()) {
+                    mShowAdvancedMenu = false;
+                    mShowHashMenu = true;
+                    mHashMenuSelection = 0;
+                    sfx::play(sfx::Id::Select);
+                }
+            } else if (mAdvancedMenuSelection == 1) {
+                mShowAdvancedMenu = false;
+                mShowFtpMenu = true;
+                mFtpMenuSelection = 0;
+                mFtpMenuScroll = 0;
+                sfx::play(sfx::Id::Select);
+            } else if (mAdvancedMenuSelection == 2) {
+                if (CanCompressSelectedEntry()) {
+                    const auto& entries = CurrentManager().GetEntries();
+                    const FileEntry entry = entries[CurrentSelection()];
+                    mShowAdvancedMenu = false;
+                    sfx::play(sfx::Id::Select);
+                    CompressSelectedEntry(entry);
+                }
+            }
+        } else if (input.data.buttons_d & (Input::BUTTON_B | Input::BUTTON_X)) {
+            mShowAdvancedMenu = false;
+            mShowContextMenu = true;
+            mContextMenuSelection = AdvancedMenuItemIndex();
+            mHoldTimer = 0.0f;
+            mRepeatAccum = 0.0f;
+            sfx::play(sfx::Id::Back);
         }
         return true;
     }
@@ -1774,6 +1998,11 @@ bool FileManagerScreen::Update(Input &input) {
             if (CurrentSelection() >= entries.size()) {
                 CurrentSelection() = entries.empty() ? 0 : entries.size() - 1;
             }
+        } else {
+            std::string openPath;
+            if (mArchiveViewer->TakeOpenRequest(openPath)) {
+                OpenViewerForFile(openPath, true);
+            }
         }
         return true;
     }
@@ -2074,10 +2303,9 @@ bool FileManagerScreen::Update(Input &input) {
                     } else {
                         BeginSplit();
                     }
-                } else if (mContextMenuSelection == FtpMenuItemIndex()) {
-                    mShowFtpMenu = true;
-                    mFtpMenuSelection = 0;
-                    mFtpMenuScroll = 0;
+                } else if (mContextMenuSelection == AdvancedMenuItemIndex()) {
+                    mShowAdvancedMenu = true;
+                    mAdvancedMenuSelection = 0;
                 }
             }
         }
@@ -2259,6 +2487,24 @@ bool FileManagerScreen::Update(Input &input) {
 }
 
 
+void FileManagerScreen::OpenViewerForFile(const std::string& displayPath, bool readOnlyText) {
+    const std::string fileName = BaseName(displayPath);
+
+    if (IsTextFile(fileName)) {
+        mTextEditor = std::make_unique<TextEditorScreen>(displayPath, readOnlyText);
+    } else if (IsImageFile(fileName)) {
+        mImageViewer = std::make_unique<ImageViewerScreen>(displayPath);
+    } else if (IsGifFile(fileName)) {
+        mGifViewer = std::make_unique<GifViewerScreen>(displayPath);
+    } else if (IsPdfFile(fileName) || IsEpubFile(fileName)) {
+        mPdfViewer = std::make_unique<PdfViewerScreen>(displayPath);
+    } else if (IsVideoFile(fileName)) {
+        mVideoPlayer = std::make_unique<VideoPlayerScreen>(displayPath);
+    } else if (IsAudioFile(fileName)) {
+        mAudioPlayer = std::make_unique<AudioPlayerScreen>(displayPath);
+    }
+}
+
 FileManager& FileManagerScreen::CurrentManager() {
     return (mSplitActive && mSplitPane == 1) ? mSplitManager : mFileManager;
 }
@@ -2409,11 +2655,30 @@ int FileManagerScreen::ContextMenuOptionCount() {
            (CanShowInfoOption() ? 1 : 0) + 1;
 }
 
-int FileManagerScreen::FtpMenuItemIndex() {
+int FileManagerScreen::AdvancedMenuItemIndex() {
     return 8 + (CanExtractSelectedEntry() ? 1 : 0) +
            (CanInstallForwarderSelectedEntry() ? 1 : 0) +
            (CanShowSplitOption() ? 1 : 0) +
            (CanShowInfoOption() ? 1 : 0);
+}
+
+bool FileManagerScreen::CanCompressSelectedEntry() {
+    if (mSelectionMode || !CanCreateInCurrentPath()) {
+        return false;
+    }
+    const auto& entries = CurrentManager().GetEntries();
+    return !entries.empty() && CurrentSelection() < entries.size();
+}
+
+bool FileManagerScreen::CanHashSelectedEntry() {
+    if (mSelectionMode) {
+        return false;
+    }
+    const auto& entries = CurrentManager().GetEntries();
+    if (entries.empty() || CurrentSelection() >= entries.size()) {
+        return false;
+    }
+    return !entries[CurrentSelection()].isDirectory;
 }
 
 bool FileManagerScreen::CanShowInfoOption() {
@@ -2775,7 +3040,7 @@ void FileManagerScreen::DrawContextMenu() {
     const bool canShowInfo = CanShowInfoOption();
     const int infoItemIndex = canShowInfo ? InfoMenuItemIndex() : -1;
     const int splitItemIndex = SplitMenuItemIndex();
-    const int ftpItemIndex = FtpMenuItemIndex();
+    const int advancedItemIndex = AdvancedMenuItemIndex();
     bool canPaste = (!mClipboardPath.empty() || !mMultiClipboardPaths.empty()) &&
                      CanPasteInCurrentPath();
     bool canDelete = CanDeleteInCurrentPath();
@@ -2806,8 +3071,8 @@ void FileManagerScreen::DrawContextMenu() {
         std::string label;
         if (mSelectionMode) {
             label = selectionItems[i];
-        } else if (i == ftpItemIndex) {
-            label = "FTP";
+        } else if (i == advancedItemIndex) {
+            label = "Advanced";
         } else if (i == infoItemIndex) {
             label = "Info";
         } else if (i == splitItemIndex) {
@@ -2853,6 +3118,90 @@ void FileManagerScreen::DrawContextMenu() {
     
     DrawCenteredHints("A: Select  B: Cancel", menuX + menuWidth / 2,
                       menuY + menuHeight - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawAdvancedMenu() {
+    const int optionCount = 3;
+    const ButtonRect menu = ContextMenuPanelRect(optionCount);
+    Gfx::DrawPanel(menu.x, menu.y, menu.w, menu.h);
+    Gfx::Print(menu.x + menu.w / 2, menu.y + 15, 26, Gfx::COLOR_WHITE, "Advanced",
+               Gfx::ALIGN_CENTER);
+    const bool enabled[] = {CanHashSelectedEntry(), true, CanCompressSelectedEntry()};
+    const char* labels[] = {"Hash", "FTP", "Compress to ZIP"};
+    int optionY = menu.y + 50;
+    for (int i = 0; i < optionCount; i++) {
+        const bool selected = (mAdvancedMenuSelection == i);
+        const ButtonRect item = ContextMenuItemRect(menu, i);
+        if (selected) {
+            Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+        }
+        SDL_Color color = !enabled[i] ? Gfx::COLOR_ALT_TEXT
+                         : (selected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT);
+        Gfx::Print(menu.x + menu.w / 2, optionY + 20, 28, color, labels[i],
+                   Gfx::ALIGN_CENTER);
+        optionY += 60;
+    }
+    DrawCenteredHints("A: Select  B: Back", menu.x + menu.w / 2,
+                      menu.y + menu.h - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawHashMenu() {
+    const int optionCount = 4;
+    const ButtonRect menu = ContextMenuPanelRect(optionCount);
+    Gfx::DrawPanel(menu.x, menu.y, menu.w, menu.h);
+    Gfx::Print(menu.x + menu.w / 2, menu.y + 15, 26, Gfx::COLOR_WHITE, "Hash",
+               Gfx::ALIGN_CENTER);
+    const char* labels[] = {"CRC32", "MD5", "SHA1", "SHA256"};
+    int optionY = menu.y + 50;
+    for (int i = 0; i < optionCount; i++) {
+        const bool selected = (mHashMenuSelection == i);
+        const ButtonRect item = ContextMenuItemRect(menu, i);
+        if (selected) {
+            Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+        }
+        Gfx::Print(menu.x + menu.w / 2, optionY + 20, 28,
+                   selected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT, labels[i],
+                   Gfx::ALIGN_CENTER);
+        optionY += 60;
+    }
+    DrawCenteredHints("A: Select  B: Back", menu.x + menu.w / 2,
+                      menu.y + menu.h - 30, 30, 22);
+}
+
+void FileManagerScreen::DrawHashModal() {
+    Gfx::DrawRectFilled(0, 0, Gfx::SCREEN_WIDTH, Gfx::SCREEN_HEIGHT, SDL_Color{0, 0, 0, 180});
+    const ButtonRect panel = ModalPanelRect(1160, 320);
+    Gfx::DrawPanel(panel.x, panel.y, panel.w, panel.h);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 45, 30, Gfx::COLOR_WHITE,
+               mHashAlgorithm, Gfx::ALIGN_CENTER);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 102, 24, Gfx::COLOR_TEXT,
+               Gfx::TruncateToWidth(mHashFileName, 24, panel.w - 80), Gfx::ALIGN_CENTER);
+    Gfx::Print(panel.x + panel.w / 2, panel.y + 180, 24, Gfx::COLOR_WHITE,
+               Gfx::TruncateToWidth(mHashValue, 24, panel.w - 80), Gfx::ALIGN_CENTER);
+    DrawCenteredHints("A: OK  B: Back", panel.x + panel.w / 2,
+                      panel.y + panel.h - 30, 30, 22);
+}
+
+void FileManagerScreen::ComputeSelectedHash(const FileEntry& entry, int kind) {
+    static const char* kAlgorithmNames[] = {"CRC32", "MD5", "SHA1", "SHA256"};
+    if (kind < 0 || kind > 3) {
+        return;
+    }
+    mHashAlgorithm = kAlgorithmNames[kind];
+    mHashFileName = entry.name;
+    mHashValue = "Calculating...";
+    mShowHashModal = true;
+    Draw();
+    Gfx::Render();
+
+    std::string value;
+    const std::string realPath = PathConverter::ToRealPath(entry.path);
+    if (!ComputeFileHash(realPath, kind, value)) {
+        mShowHashModal = false;
+        ShowMessage("Hash Failed", "Could not read the file.");
+        return;
+    }
+    mHashValue = value;
 }
 
 void FileManagerScreen::BeginNewEntry(bool directory) {
@@ -3463,7 +3812,9 @@ void FileManagerScreen::DrawCopyProgressModal() {
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
 
     std::string title = mCopyProgressIsMove ? "Moving" : "Copying";
-    if (mCopyProgressIsExtract) {
+    if (mCopyProgressIsCompress) {
+        title = "Compressing";
+    } else if (mCopyProgressIsExtract) {
         title = "Extracting";
     }
     Gfx::Print(modalX + modalWidth / 2, modalY + 40, 30,
@@ -3888,6 +4239,71 @@ void FileManagerScreen::ExtractArchiveEntry(const FileEntry& entry) {
     } else {
         WHBLogPrintf("Extraction failed: %s", error.c_str());
         ShowMessage("Extract Failed", error);
+    }
+}
+
+void FileManagerScreen::CompressSelectedEntry(const FileEntry& entry) {
+    if (mSelectionMode) {
+        return;
+    }
+
+    std::string baseName = entry.name;
+    if (!entry.isDirectory) {
+        const size_t dot = baseName.find_last_of('.');
+        if (dot != std::string::npos && dot > 0) {
+            baseName = baseName.substr(0, dot);
+        }
+    }
+    if (baseName.empty()) {
+        baseName = entry.name;
+    }
+
+    const std::string currentPath = CurrentManager().GetCurrentPath();
+    const std::string zipName =
+        FileManager::GenerateUniqueName(currentPath, baseName + ".zip");
+    const std::string destination = FileManager::JoinPath(currentPath, zipName);
+
+    WHBLogPrintf("Compressing %s into %s", entry.path.c_str(), destination.c_str());
+
+    mCopyProgressName = entry.name;
+    mCopyProgressBytes = 0;
+    mCopyProgressTotal = 0;
+    mCopyProgressIsMove = false;
+    mCopyProgressIsExtract = false;
+    mCopyProgressIsCompress = true;
+    mShowCopyProgressModal = true;
+    Draw();
+    Gfx::Render();
+
+    std::string error;
+    bool compressed = ArchiveExtractor::Compress(entry.path, destination,
+        [this](const std::string& currentFile, uint64_t bytesDone, uint64_t bytesTotal) {
+            mCopyProgressName = currentFile;
+            mCopyProgressBytes = bytesDone;
+            mCopyProgressTotal = bytesTotal;
+            Draw();
+            Gfx::Render();
+        }, error);
+
+    mShowCopyProgressModal = false;
+    mCopyProgressIsCompress = false;
+
+    RefreshPanes();
+
+    if (compressed) {
+        const auto& entries = CurrentManager().GetEntries();
+        for (size_t i = 0; i < entries.size(); i++) {
+            if (!entries[i].isDirectory && entries[i].name == zipName) {
+                CurrentSelection() = i;
+                break;
+            }
+        }
+    } else {
+        if (error.empty()) {
+            error = "The item could not be compressed.";
+        }
+        WHBLogPrintf("Compression failed: %s", error.c_str());
+        ShowMessage("Compress Failed", error);
     }
 }
 

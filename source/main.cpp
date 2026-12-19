@@ -177,6 +177,8 @@ int main(int argc, char const *argv[]) {
                 }
             }
 
+        Screen::SetGamepadBatteryLevel(vpadInput.data.batteryLevel);
+
         if (!WHBProcIsRunning()) break;
 
         if (!Keyboard::IsActive()) {

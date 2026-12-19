@@ -18,6 +18,8 @@ public:
     static void SetTouchCursorVisible(bool visible) { sTouchCursorVisible = visible; }
     static bool TouchCursorVisible() { return sTouchCursorVisible; }
 
+    static void SetGamepadBatteryLevel(uint8_t level) { sGamepadBatteryLevel = level; }
+
     static constexpr int TOP_BAR_HEIGHT    = 80;
     static constexpr int BOTTOM_BAR_HEIGHT = 80;
 
@@ -37,7 +39,7 @@ protected:
     static void DrawTopBar(const char *title, const char *centerInfo = nullptr, int rightReserve = 0,
                            const char *leftOfInfo = nullptr);
     static void DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
-                              int highlightedHint = -1);
+                              int highlightedHint = -1, const char *itemCounter = nullptr);
     static std::vector<HintBox> BottomBarHints(const char *leftHint, const char *centerHint,
                                                const char *rightHint);
     static std::vector<HintBox> CenteredHints(const char *hint, int centerX, int y,
@@ -63,4 +65,5 @@ protected:
     static bool sTouchCursorVisible;
 
     static Input::eControllerType sActiveControllerType;
+    static uint8_t sGamepadBatteryLevel;
 };

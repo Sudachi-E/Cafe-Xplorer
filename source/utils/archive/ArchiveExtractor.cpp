@@ -6,9 +6,11 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <vector>
 
+#include <dirent.h>
 #include <sys/stat.h>
 #include <whb/log.h>
 #include <zlib.h>
@@ -746,7 +748,546 @@ bool ExtractZipSelection(const std::string& archiveRealPath, const std::string& 
     return true;
 }
 
-} // namespace
+struct ZipWriteEntry {
+    std::string name;
+    uint16_t flags = 0;
+    uint16_t method = 0;
+    uint32_t crc = 0;
+    uint64_t compressedSize = 0;
+    uint64_t uncompressedSize = 0;
+    uint64_t localHeaderOffset = 0;
+    uint16_t dosTime = 0;
+    uint16_t dosDate = 0;
+    bool isDirectory = false;
+    bool zip64Sizes = false;
+};
+
+struct ZipSourceItem {
+    std::string realPath;
+    std::string name;
+    uint64_t size = 0;
+    time_t modifiedTime = 0;
+    bool isDirectory = false;
+};
+
+void PutU16(uint8_t* data, uint16_t value) {
+    data[0] = static_cast<uint8_t>(value & 0xFF);
+    data[1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+}
+
+void PutU32(uint8_t* data, uint32_t value) {
+    data[0] = static_cast<uint8_t>(value & 0xFF);
+    data[1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+    data[2] = static_cast<uint8_t>((value >> 16) & 0xFF);
+    data[3] = static_cast<uint8_t>((value >> 24) & 0xFF);
+}
+
+void PutU64(uint8_t* data, uint64_t value) {
+    PutU32(data, static_cast<uint32_t>(value & 0xFFFFFFFFu));
+    PutU32(data + 4, static_cast<uint32_t>((value >> 32) & 0xFFFFFFFFu));
+}
+
+bool WriteBytes(std::ofstream& output, const void* data, size_t size, uint64_t& bytesWritten) {
+    if (size == 0) {
+        return true;
+    }
+    output.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    if (!output.good()) {
+        return false;
+    }
+    bytesWritten += size;
+    return true;
+}
+
+void EncodeDosDateTime(time_t modifiedTime, uint16_t& dosTime, uint16_t& dosDate) {
+    struct tm timeInfo = {};
+    if (modifiedTime > 0) {
+        gmtime_r(&modifiedTime, &timeInfo);
+    }
+    int year = timeInfo.tm_year + 1900;
+    if (year < 1980) {
+        year = 1980;
+        timeInfo.tm_mon = 0;
+        timeInfo.tm_mday = 1;
+        timeInfo.tm_hour = 0;
+        timeInfo.tm_min = 0;
+        timeInfo.tm_sec = 0;
+    }
+    if (year > 2107) {
+        year = 2107;
+    }
+    dosTime = static_cast<uint16_t>((timeInfo.tm_hour << 11)
+                                  | (timeInfo.tm_min << 5)
+                                  | (timeInfo.tm_sec / 2));
+    dosDate = static_cast<uint16_t>(((year - 1980) << 9)
+                                  | ((timeInfo.tm_mon + 1) << 5)
+                                  | timeInfo.tm_mday);
+}
+
+bool CollectZipItems(const std::string& realDir, const std::string& archiveDir,
+                     std::vector<ZipSourceItem>& items, std::string& error) {
+    DIR* dir = opendir(realDir.c_str());
+    if (!dir) {
+        error = "Could not open the folder " + BaseName(realDir) + ".";
+        return false;
+    }
+
+    std::vector<std::string> names;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") {
+            continue;
+        }
+        names.emplace_back(entry->d_name);
+    }
+    closedir(dir);
+    std::sort(names.begin(), names.end());
+
+    for (const std::string& name : names) {
+        std::string realChild = realDir;
+        if (realChild.empty() || realChild.back() != '/') {
+            realChild += '/';
+        }
+        realChild += name;
+
+        struct stat childStat;
+        if (stat(realChild.c_str(), &childStat) != 0) {
+            error = "Could not read " + name + ".";
+            return false;
+        }
+
+        ZipSourceItem item;
+        item.realPath = realChild;
+        item.modifiedTime = childStat.st_mtime;
+        if (S_ISDIR(childStat.st_mode)) {
+            item.name = archiveDir + name + "/";
+            item.isDirectory = true;
+            items.push_back(item);
+            if (!CollectZipItems(realChild, item.name, items, error)) {
+                return false;
+            }
+        } else {
+            item.name = archiveDir + name;
+            item.isDirectory = false;
+            item.size = childStat.st_size > 0 ? static_cast<uint64_t>(childStat.st_size) : 0;
+            items.push_back(item);
+        }
+    }
+
+    return true;
+}
+
+bool CompressZipArchive(const std::string& sourcePath, const std::string& destinationRealPath,
+                        const ArchiveExtractor::ProgressCallback& progress, std::string& error) {
+    std::string displayPath = sourcePath;
+    while (displayPath.size() > 1 && displayPath.back() == '/') {
+        displayPath.pop_back();
+    }
+    std::string sourceName = BaseName(displayPath);
+    if (sourceName.empty() || sourceName == "." || sourceName == "..") {
+        error = "This item name cannot be used in a ZIP archive.";
+        return false;
+    }
+
+    std::string realSource = PathConverter::ToRealPath(sourcePath);
+    while (realSource.size() > 1 && realSource.back() == '/') {
+        realSource.pop_back();
+    }
+
+    struct stat sourceStat;
+    if (stat(realSource.c_str(), &sourceStat) != 0) {
+        error = "The item could not be found.";
+        return false;
+    }
+
+    std::vector<ZipSourceItem> items;
+    if (S_ISDIR(sourceStat.st_mode)) {
+        ZipSourceItem root;
+        root.realPath = realSource;
+        root.name = sourceName + "/";
+        root.isDirectory = true;
+        root.modifiedTime = sourceStat.st_mtime;
+        items.push_back(root);
+        if (!CollectZipItems(realSource, root.name, items, error)) {
+            return false;
+        }
+    } else {
+        ZipSourceItem root;
+        root.realPath = realSource;
+        root.name = sourceName;
+        root.isDirectory = false;
+        root.size = sourceStat.st_size > 0 ? static_cast<uint64_t>(sourceStat.st_size) : 0;
+        root.modifiedTime = sourceStat.st_mtime;
+        items.push_back(root);
+    }
+
+    uint64_t totalBytes = 0;
+    for (const auto& item : items) {
+        if (!item.isDirectory) {
+            totalBytes += item.size;
+        }
+    }
+
+    std::ofstream output(destinationRealPath.c_str(), std::ios::binary | std::ios::trunc);
+    if (!output.is_open()) {
+        error = "The ZIP file could not be created.";
+        return false;
+    }
+
+    WHBLogPrintf("Archive: compressing %zu items (%llu bytes) into %s", items.size(),
+                 static_cast<unsigned long long>(totalBytes), destinationRealPath.c_str());
+
+    uint64_t bytesWritten = 0;
+    uint64_t bytesDone = 0;
+    uint64_t lastReportedBytes = 0;
+    ArchiveExtractor::ProgressCallback throttledProgress =
+        ThrottleProgress(progress, lastReportedBytes);
+
+    std::vector<uint8_t> inputBuffer(IO_BUFFER_SIZE);
+    std::vector<uint8_t> outputBuffer(IO_BUFFER_SIZE);
+    std::vector<ZipWriteEntry> entries;
+    entries.reserve(items.size());
+
+    bool ok = true;
+    for (const auto& item : items) {
+        if (!ok) {
+            break;
+        }
+        if (item.name.size() > 0xFFFFu) {
+            error = "An item name is too long for a ZIP archive.";
+            ok = false;
+            break;
+        }
+
+        ZipWriteEntry zipEntry;
+        zipEntry.name = item.name;
+        zipEntry.flags = 0x0800; // UTF-8 names
+        zipEntry.method = item.isDirectory ? 0 : 8;
+        zipEntry.isDirectory = item.isDirectory;
+        zipEntry.localHeaderOffset = bytesWritten;
+        EncodeDosDateTime(item.modifiedTime, zipEntry.dosTime, zipEntry.dosDate);
+
+        // Only files near the 4 GiB limit need the ZIP64 size fields.
+        const bool zip64Sizes = !item.isDirectory && item.size >= 0xFF000000ull;
+        zipEntry.zip64Sizes = zip64Sizes;
+
+        const uint16_t nameLength = static_cast<uint16_t>(item.name.size());
+        const uint16_t extraLength = zip64Sizes ? 20 : 0;
+        const uint16_t versionNeeded = zip64Sizes ? 45 : 20;
+
+        uint8_t localHeader[30] = {};
+        PutU32(localHeader, 0x04034b50u);
+        PutU16(localHeader + 4, versionNeeded);
+        PutU16(localHeader + 6, zipEntry.flags);
+        PutU16(localHeader + 8, zipEntry.method);
+        PutU16(localHeader + 10, zipEntry.dosTime);
+        PutU16(localHeader + 12, zipEntry.dosDate);
+        PutU32(localHeader + 14, 0);
+        PutU32(localHeader + 18, zip64Sizes ? 0xFFFFFFFFu : 0);
+        PutU32(localHeader + 22, zip64Sizes ? 0xFFFFFFFFu : 0);
+        PutU16(localHeader + 26, nameLength);
+        PutU16(localHeader + 28, extraLength);
+
+        if (!WriteBytes(output, localHeader, sizeof(localHeader), bytesWritten)
+            || !WriteBytes(output, item.name.data(), item.name.size(), bytesWritten)) {
+            error = "Could not write the ZIP file.";
+            ok = false;
+            break;
+        }
+
+        if (zip64Sizes) {
+            uint8_t extra[20] = {};
+            PutU16(extra, 0x0001);
+            PutU16(extra + 2, 16);
+            PutU64(extra + 4, 0);
+            PutU64(extra + 12, 0);
+            if (!WriteBytes(output, extra, sizeof(extra), bytesWritten)) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+        }
+
+        if (!item.isDirectory) {
+            std::ifstream input(item.realPath.c_str(), std::ios::binary);
+            if (!input.is_open()) {
+                error = "Could not open " + BaseName(item.name) + ".";
+                ok = false;
+                break;
+            }
+
+            z_stream stream;
+            std::memset(&stream, 0, sizeof(stream));
+            if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8,
+                             Z_DEFAULT_STRATEGY) != Z_OK) {
+                error = "Compression could not start.";
+                ok = false;
+                break;
+            }
+
+            uLong checksum = crc32(0L, Z_NULL, 0);
+            uint64_t uncompressedSize = 0;
+            uint64_t compressedSize = 0;
+            bool fileOk = true;
+
+            while (true) {
+                input.read(reinterpret_cast<char*>(inputBuffer.data()),
+                           static_cast<std::streamsize>(inputBuffer.size()));
+                std::streamsize bytesRead = input.gcount();
+                if (bytesRead <= 0) {
+                    if (input.bad()) {
+                        fileOk = false;
+                    }
+                    break;
+                }
+
+                checksum = crc32(checksum, inputBuffer.data(), static_cast<uInt>(bytesRead));
+                uncompressedSize += static_cast<uint64_t>(bytesRead);
+                stream.next_in = inputBuffer.data();
+                stream.avail_in = static_cast<uInt>(bytesRead);
+
+                while (stream.avail_in > 0) {
+                    stream.next_out = outputBuffer.data();
+                    stream.avail_out = static_cast<uInt>(outputBuffer.size());
+                    int result = deflate(&stream, Z_NO_FLUSH);
+                    if (result != Z_OK) {
+                        fileOk = false;
+                        break;
+                    }
+                    size_t produced = outputBuffer.size() - stream.avail_out;
+                    if (produced > 0) {
+                        if (!WriteBytes(output, outputBuffer.data(), produced, bytesWritten)) {
+                            error = "Could not write the ZIP file.";
+                            fileOk = false;
+                            break;
+                        }
+                        compressedSize += produced;
+                    }
+                }
+                if (!fileOk) {
+                    break;
+                }
+
+                bytesDone += static_cast<uint64_t>(bytesRead);
+                if (throttledProgress) {
+                    throttledProgress(item.name, bytesDone, totalBytes);
+                }
+            }
+
+            if (fileOk) {
+                int result = Z_OK;
+                while (result != Z_STREAM_END) {
+                    stream.next_out = outputBuffer.data();
+                    stream.avail_out = static_cast<uInt>(outputBuffer.size());
+                    result = deflate(&stream, Z_FINISH);
+                    if (result != Z_OK && result != Z_STREAM_END) {
+                        fileOk = false;
+                        break;
+                    }
+                    size_t produced = outputBuffer.size() - stream.avail_out;
+                    if (produced > 0) {
+                        if (!WriteBytes(output, outputBuffer.data(), produced, bytesWritten)) {
+                            error = "Could not write the ZIP file.";
+                            fileOk = false;
+                            break;
+                        }
+                        compressedSize += produced;
+                    }
+                }
+            }
+
+            deflateEnd(&stream);
+
+            if (!fileOk) {
+                if (error.empty()) {
+                    error = "Could not read " + BaseName(item.name) + ".";
+                }
+                ok = false;
+                break;
+            }
+
+            zipEntry.crc = static_cast<uint32_t>(checksum);
+            zipEntry.compressedSize = compressedSize;
+            zipEntry.uncompressedSize = uncompressedSize;
+
+            // Fills in the local header now that the sizes and CRC are known.
+            output.seekp(static_cast<std::streamoff>(zipEntry.localHeaderOffset + 14),
+                         std::ios::beg);
+            uint8_t patch[12];
+            PutU32(patch, zipEntry.crc);
+            PutU32(patch + 4, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(compressedSize));
+            PutU32(patch + 8, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(uncompressedSize));
+            output.write(reinterpret_cast<const char*>(patch), sizeof(patch));
+            if (!output.good()) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+            if (zip64Sizes) {
+                output.seekp(static_cast<std::streamoff>(zipEntry.localHeaderOffset + 30
+                                                         + nameLength + 8),
+                             std::ios::beg);
+                uint8_t sizes[16];
+                PutU64(sizes, uncompressedSize);
+                PutU64(sizes + 8, compressedSize);
+                output.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
+                if (!output.good()) {
+                    error = "Could not write the ZIP file.";
+                    ok = false;
+                    break;
+                }
+            }
+            output.seekp(0, std::ios::end);
+            if (!output.good()) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+        }
+
+        entries.push_back(zipEntry);
+    }
+
+    uint64_t centralOffset = 0;
+    uint64_t centralSize = 0;
+    if (ok) {
+        centralOffset = bytesWritten;
+        for (const auto& entry : entries) {
+            const bool zip64Uncompressed = entry.zip64Sizes || entry.uncompressedSize >= 0xFFFFFFFFull;
+            const bool zip64Compressed = entry.zip64Sizes || entry.compressedSize >= 0xFFFFFFFFull;
+            const bool zip64Offset = entry.localHeaderOffset >= 0xFFFFFFFFull;
+            const bool zip64Central = zip64Uncompressed || zip64Compressed || zip64Offset;
+
+            std::vector<uint8_t> extraPayload;
+            if (zip64Uncompressed) {
+                uint8_t value[8];
+                PutU64(value, entry.uncompressedSize);
+                extraPayload.insert(extraPayload.end(), value, value + 8);
+            }
+            if (zip64Compressed) {
+                uint8_t value[8];
+                PutU64(value, entry.compressedSize);
+                extraPayload.insert(extraPayload.end(), value, value + 8);
+            }
+            if (zip64Offset) {
+                uint8_t value[8];
+                PutU64(value, entry.localHeaderOffset);
+                extraPayload.insert(extraPayload.end(), value, value + 8);
+            }
+
+            std::vector<uint8_t> extra;
+            if (!extraPayload.empty()) {
+                extra.resize(4);
+                PutU16(extra.data(), 0x0001);
+                PutU16(extra.data() + 2, static_cast<uint16_t>(extraPayload.size()));
+                extra.insert(extra.end(), extraPayload.begin(), extraPayload.end());
+            }
+
+            if (entry.name.size() > 0xFFFFu || extra.size() > 0xFFFFu) {
+                error = "An item is too large to write into the ZIP file.";
+                ok = false;
+                break;
+            }
+
+            uint8_t centralHeader[46] = {};
+            PutU32(centralHeader, 0x02014b50u);
+            PutU16(centralHeader + 4, 0x031E); // Unix, version 3.0
+            PutU16(centralHeader + 6, zip64Central ? 45 : 20);
+            PutU16(centralHeader + 8, entry.flags);
+            PutU16(centralHeader + 10, entry.method);
+            PutU16(centralHeader + 12, entry.dosTime);
+            PutU16(centralHeader + 14, entry.dosDate);
+            PutU32(centralHeader + 16, entry.crc);
+            PutU32(centralHeader + 20, zip64Compressed ? 0xFFFFFFFFu : static_cast<uint32_t>(entry.compressedSize));
+            PutU32(centralHeader + 24, zip64Uncompressed ? 0xFFFFFFFFu : static_cast<uint32_t>(entry.uncompressedSize));
+            PutU16(centralHeader + 28, static_cast<uint16_t>(entry.name.size()));
+            PutU16(centralHeader + 30, static_cast<uint16_t>(extra.size()));
+            PutU16(centralHeader + 32, 0);
+            PutU16(centralHeader + 34, 0);
+            PutU16(centralHeader + 36, 0);
+            PutU32(centralHeader + 38, entry.isDirectory ? ((0040755u << 16) | 0x10u)
+                                                         : (0100644u << 16));
+            PutU32(centralHeader + 42, zip64Offset ? 0xFFFFFFFFu : static_cast<uint32_t>(entry.localHeaderOffset));
+
+            if (!WriteBytes(output, centralHeader, sizeof(centralHeader), bytesWritten)
+                || !WriteBytes(output, entry.name.data(), entry.name.size(), bytesWritten)
+                || !WriteBytes(output, extra.data(), extra.size(), bytesWritten)) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+        }
+        centralSize = bytesWritten - centralOffset;
+    }
+
+    if (ok) {
+        const uint64_t entryCount = entries.size();
+        const bool needZip64End = entryCount >= 0xFFFFull
+                               || centralSize >= 0xFFFFFFFFull
+                               || centralOffset >= 0xFFFFFFFFull;
+        if (needZip64End) {
+            uint64_t zip64Offset = bytesWritten;
+            uint8_t zip64Record[56] = {};
+            PutU32(zip64Record, 0x06064b50u);
+            PutU64(zip64Record + 4, 44);
+            PutU16(zip64Record + 12, 45);
+            PutU16(zip64Record + 14, 45);
+            PutU32(zip64Record + 16, 0);
+            PutU32(zip64Record + 20, 0);
+            PutU64(zip64Record + 24, entryCount);
+            PutU64(zip64Record + 32, entryCount);
+            PutU64(zip64Record + 40, centralSize);
+            PutU64(zip64Record + 48, centralOffset);
+            if (!WriteBytes(output, zip64Record, sizeof(zip64Record), bytesWritten)) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+            }
+
+            if (ok) {
+                uint8_t locator[20] = {};
+                PutU32(locator, 0x07064b50u);
+                PutU32(locator + 4, 0);
+                PutU64(locator + 8, zip64Offset);
+                PutU32(locator + 16, 1);
+                if (!WriteBytes(output, locator, sizeof(locator), bytesWritten)) {
+                    error = "Could not write the ZIP file.";
+                    ok = false;
+                }
+            }
+        }
+
+        if (ok) {
+            uint8_t endRecord[22] = {};
+            PutU32(endRecord, 0x06054b50u);
+            PutU16(endRecord + 4, 0);
+            PutU16(endRecord + 6, 0);
+            PutU16(endRecord + 8, static_cast<uint16_t>(std::min<uint64_t>(entryCount, 0xFFFFull)));
+            PutU16(endRecord + 10, static_cast<uint16_t>(std::min<uint64_t>(entryCount, 0xFFFFull)));
+            PutU32(endRecord + 12, static_cast<uint32_t>(std::min<uint64_t>(centralSize, 0xFFFFFFFFull)));
+            PutU32(endRecord + 16, static_cast<uint32_t>(std::min<uint64_t>(centralOffset, 0xFFFFFFFFull)));
+            PutU16(endRecord + 20, 0);
+            if (!WriteBytes(output, endRecord, sizeof(endRecord), bytesWritten)) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+            }
+        }
+    }
+
+    output.close();
+    if (!output.good()) {
+        error = "Could not write the ZIP file.";
+        ok = false;
+    }
+
+    if (!ok) {
+        std::remove(destinationRealPath.c_str());
+        return false;
+    }
+
+    return true;
+}
+
+}
 
 namespace ArchiveExtractor {
 
@@ -846,6 +1387,16 @@ bool ExtractEntry(const std::string& archivePath, const std::string& entryPath,
     }
     return ExtractZipSelection(archiveRealPath, selection, destinationRealPath,
                                throttledProgress, error);
+}
+
+bool Compress(const std::string& sourcePath,
+              const std::string& destinationZipPath,
+              const ProgressCallback& progress,
+              std::string& error) {
+    error.clear();
+
+    std::string destinationRealPath = PathConverter::ToRealPath(destinationZipPath);
+    return CompressZipArchive(sourcePath, destinationRealPath, progress, error);
 }
 
 }

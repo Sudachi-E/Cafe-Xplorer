@@ -30,9 +30,9 @@ static uint32_t HintButtonForLabel(const std::string &label) {
 
 }
 
-TextEditorScreen::TextEditorScreen(const std::string& filePath)
+TextEditorScreen::TextEditorScreen(const std::string& filePath, bool readOnly)
     : mFilePath(filePath), mCursorLine(0), mCursorCol(0), mScrollOffset(0),
-      mModified(false), mShouldClose(false), mReadOnly(false), mMode(MODE_VIEW),
+      mModified(false), mShouldClose(false), mReadOnly(readOnly), mMode(MODE_VIEW),
       mWaitingForKeyboard(false), mShowSaveModal(false), mSaveModalSelection(0),
       mWaitingForSaveAsPath(false), mLastUpdateTick(0), mHoldTimer(0.0f), mRepeatAccum(0.0f),
       mTouchTracking(false), mTouchScrolling(false), mTouchStartY(0), mTouchLastY(0),
@@ -71,6 +71,9 @@ bool TextEditorScreen::LoadFile() {
 }
 
 bool TextEditorScreen::SaveFile() {
+    if (mReadOnly) {
+        return false;
+    }
     std::string realPath = PathConverter::ToRealPath(mFilePath);
     std::ofstream file(realPath);
     if (!file.is_open()) {
@@ -101,6 +104,9 @@ void TextEditorScreen::Draw() {
     std::string title = filename;
     if (mModified) {
         title += " *";
+    }
+    if (mReadOnly) {
+        title += " (Read Only)";
     }
     
     DrawTopBar(title.c_str());
@@ -264,12 +270,11 @@ bool TextEditorScreen::Update(Input &input) {
     if (mMode == MODE_VIEW) {
         HandleVerticalNav(input);
         
-        if (input.data.buttons_d & Input::BUTTON_Y) {
-            // Enter edit mode
+                if (!mReadOnly && (input.data.buttons_d & Input::BUTTON_Y)) {
             mMode = MODE_EDIT;
         }
-
-        if ((input.data.buttons_d & Input::BUTTON_A) && mPointerLine >= 0) {
+        
+        if (!mReadOnly && (input.data.buttons_d & Input::BUTTON_A) && mPointerLine >= 0) {
             mMode = MODE_EDIT;
         }
         
@@ -387,10 +392,12 @@ void TextEditorScreen::ApplyTouch(Input &input) {
         if (!mTouchScrolling && mTouchTapLine >= 0 &&
             static_cast<size_t>(mTouchTapLine) < mLines.size()) {
             mCursorLine = static_cast<size_t>(mTouchTapLine);
-            if (mMode == MODE_VIEW) {
-                mMode = MODE_EDIT;
-            } else {
-                BeginLineEdit();
+            if (!mReadOnly) {
+                if (mMode == MODE_VIEW) {
+                    mMode = MODE_EDIT;
+                } else {
+                    BeginLineEdit();
+                }
             }
         }
         mTouchTracking  = false;
@@ -422,7 +429,7 @@ void TextEditorScreen::ApplyTouch(Input &input) {
 }
 
 const char* TextEditorScreen::BottomBarLeftHint() const {
-    if (mWaitingForKeyboard || mWaitingForSaveAsPath) {
+    if (mWaitingForKeyboard || mWaitingForSaveAsPath || mReadOnly) {
         return "";
     }
     return (mMode == MODE_VIEW) ? "Y: Edit Mode" : "A: Edit  X: Delete  Y: Insert";

@@ -42,6 +42,7 @@ public:
         int   pointerX;
         int   pointerY;
         float pointerTilt;
+        uint8_t batteryLevel;
     } PadData;
 
     enum eControllerType {

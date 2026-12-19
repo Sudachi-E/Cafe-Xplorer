@@ -22,6 +22,7 @@ public:
         data.leftStickY = vpad.leftStick.y;
         data.rightStickX = vpad.rightStick.x;
         data.rightStickY = vpad.rightStick.y;
+        data.batteryLevel = vpad.battery;
 
         VPADTouchData tp{};
         VPADGetTPCalibratedPoint(VPAD_CHAN_0, &tp, &vpad.tpFiltered1);
