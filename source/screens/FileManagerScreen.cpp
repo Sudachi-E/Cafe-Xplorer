@@ -363,14 +363,20 @@ static uint32_t HintButtonForLabel(const std::string &label) {
     return 0;
 }
 
-static constexpr int DATE_COLUMN_X = 1480;
-static constexpr int LIST_ROW_TOP = 75;
-static constexpr int LIST_ROW_HEIGHT = 60;
+static constexpr int LIST_ROW_TOP = 80;
+static constexpr int LIST_ROW_HEIGHT = 83;
+static constexpr int LIST_ICON_SIZE = 54;
+static constexpr int LIST_ROW_MARGIN = 28;
 static constexpr int LIST_DRAG_DISTANCE = 20;
 // How long touch is held to open the context menu opens.
 static constexpr uint32_t LIST_HOLD_MS = 450;
-static constexpr int NAME_FONT_SIZE = 28;
-static constexpr int DATE_FONT_SIZE = 26;
+static constexpr int NAME_FONT_SIZE = 36;
+static constexpr int DETAIL_FONT_SIZE = 28;
+static constexpr int DETAIL_LINE_GAP = 16;
+static constexpr int DETAIL_COLUMN_GAP = 24;
+static constexpr int DETAIL_COLUMN_PREFERRED_GAP = 200;
+
+static constexpr SDL_Color LIST_SELECTED_BORDER = {0xf0, 0xc8, 0x98, 0xff};
 
 FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
       mSplitSelectedIndex(0), mSplitScrollOffset(0), mSplitActive(false), mSplitPane(0),
@@ -470,7 +476,7 @@ void FileManagerScreen::Draw() {
         }
         DrawHomebrewGrid();
         DrawBottomBar(BottomBarLeftHint().c_str(), "B: Back", nullptr, mPointerHint,
-                      info.empty() ? nullptr : info.c_str());
+                      info.empty() ? nullptr : info.c_str(), true);
         sStoreHintW = 0;
         sHomebrewHintW = 0;
     } else {
@@ -574,14 +580,14 @@ void FileManagerScreen::Draw() {
         }
     }
     DrawBottomBar(BottomBarLeftHint().c_str(), BOTTOM_BAR_CENTER_HINT, BOTTOM_BAR_RIGHT_HINT, mPointerHint,
-                  itemCounter.empty() ? nullptr : itemCounter.c_str());
+                  itemCounter.empty() ? nullptr : itemCounter.c_str(), true);
     
     int visibleItems = (static_cast<int>(Gfx::SCREEN_HEIGHT) - 160) / LIST_ROW_HEIGHT;
     if (Keyboard::IsActive()) {
         // Keep the list clear of the keyboard sheet.
         const int listBottom = Keyboard::PanelTop() - 60;
         if (listBottom > 160) {
-            visibleItems = (listBottom - 80) / LIST_ROW_HEIGHT;
+            visibleItems = (listBottom - LIST_ROW_TOP) / LIST_ROW_HEIGHT;
         }
     }
     if (visibleItems < 1) {
@@ -2765,9 +2771,10 @@ void FileManagerScreen::DrawEntryList(const std::vector<FileEntry>& entries, siz
     }
 
     const int paneRight = paneX + paneWidth;
-    const int dateColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, DATE_TEXT_SAMPLE);
-    const int sizeColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.99 GB");
-    const int spaceColumnWidth = Gfx::GetTextWidth(DATE_FONT_SIZE, "999.99 GB free / 999.99 GB");
+    const bool showSelectionBoxes = localPane && mSelectionMode && active;
+    const int iconX = paneX + (showSelectionBoxes ? 66 : 22);
+    const int textX = iconX + LIST_ICON_SIZE + 16;
+
     bool hasVolumeSpace = false;
     for (size_t i = scrollOffset;
          i < entries.size() && i < scrollOffset + static_cast<size_t>(visibleItems); i++) {
@@ -2776,56 +2783,74 @@ void FileManagerScreen::DrawEntryList(const std::vector<FileEntry>& entries, siz
             break;
         }
     }
-    const int detailColumnWidth = hasVolumeSpace ? std::max(sizeColumnWidth, spaceColumnWidth)
-                                                 : sizeColumnWidth;
-    const bool showSize = paneWidth >= 560;
-    const bool showDate = paneWidth >= 820;
-    const int sizeRight = std::min(paneRight - 30, static_cast<int>(Gfx::SCREEN_WIDTH) - 60);
-    
-    const int dateRight = showDate
-        ? std::min(DATE_COLUMN_X, showSize ? sizeRight - detailColumnWidth - 40 : paneRight - 20)
-        : paneRight - 20;
-    const bool showSelectionBoxes = localPane && mSelectionMode && active;
-    const int textX = paneX + (showSelectionBoxes ? 108 : 73);
-    const int iconX = paneX + (showSelectionBoxes ? 55 : 20);
-    const int nameRight = showDate
-        ? dateRight - dateColumnWidth - 30
-        : (showSize ? sizeRight - detailColumnWidth - 30 : paneRight - 24);
+
+    const int dateSampleWidth = Gfx::GetTextWidth(DETAIL_FONT_SIZE, DATE_TEXT_SAMPLE);
+    const int sizeSampleWidth = Gfx::GetTextWidth(DETAIL_FONT_SIZE, "999.99 GB");
+    const int volumeSampleWidth = hasVolumeSpace
+        ? Gfx::GetTextWidth(DETAIL_FONT_SIZE, "999.99 GB free / 999.99 GB") : 0;
+    const int maxDetailWidth = paneWidth - (textX - paneX) -
+                               LIST_ROW_MARGIN - 32 - 220;
+    const bool volumeHorizontal = hasVolumeSpace &&
+        dateSampleWidth + DETAIL_COLUMN_GAP + volumeSampleWidth <= maxDetailWidth;
+    int rightSampleWidth = sizeSampleWidth;
+    if (volumeHorizontal && volumeSampleWidth > rightSampleWidth) {
+        rightSampleWidth = volumeSampleWidth;
+    }
+    int detailGap = DETAIL_COLUMN_PREFERRED_GAP;
+    if (dateSampleWidth + detailGap + rightSampleWidth > maxDetailWidth) {
+        detailGap = maxDetailWidth - dateSampleWidth - rightSampleWidth;
+    }
+    if (detailGap < DETAIL_COLUMN_GAP) {
+        detailGap = DETAIL_COLUMN_GAP;
+    }
+    const int detailColumnWidth = dateSampleWidth + detailGap + rightSampleWidth;
+    const bool showDetails = paneWidth >= 620 && maxDetailWidth >= detailColumnWidth;
+    const int detailRight = paneRight - LIST_ROW_MARGIN;
+    const int nameRight = showDetails
+        ? detailRight - detailColumnWidth - 32
+        : paneRight - 24;
     const int nameMaxWidth = std::max(60, nameRight - textX);
 
-    int y = 80;
+    int y = LIST_ROW_TOP;
     for (size_t i = scrollOffset;
          i < entries.size() && i < scrollOffset + static_cast<size_t>(visibleItems); i++) {
         const bool isSelected = active && (i == selectedIndex);
         const bool isCheckSelected = showSelectionBoxes && mSelectedIndices.count(i) > 0;
         const auto& entry = entries[i];
 
-        const int rowCenterY = y + LIST_ROW_HEIGHT / 2 - 5;
+        const int rowCenterY = y + LIST_ROW_HEIGHT / 2;
 
-        Gfx::DrawRectFilled(paneX, y - 5, paneWidth, LIST_ROW_HEIGHT,
+        Gfx::DrawRectFilled(paneX, y, paneWidth, LIST_ROW_HEIGHT,
                             isSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
+        if (isSelected) {
+            Gfx::DrawRectFilled(paneX, y, paneWidth, 4, LIST_SELECTED_BORDER);
+            Gfx::DrawRectFilled(paneX, y + LIST_ROW_HEIGHT - 4, paneWidth, 4,
+                                LIST_SELECTED_BORDER);
+            Gfx::DrawRectFilled(paneX, y, 4, LIST_ROW_HEIGHT, LIST_SELECTED_BORDER);
+            Gfx::DrawRectFilled(paneX + paneWidth - 4, y, 4, LIST_ROW_HEIGHT,
+                                LIST_SELECTED_BORDER);
+        }
 
         if (showSelectionBoxes) {
-            const int boxSize = 30;
-            const int boxX = paneX + 15;
+            const int boxSize = 34;
+            const int boxX = paneX + 18;
             const int boxY = y + (LIST_ROW_HEIGHT - boxSize) / 2;
-            Gfx::DrawRectFilled(boxX, boxY, boxSize, boxSize, Gfx::COLOR_BACKGROUND);
+            Gfx::DrawRoundedOutline(boxX, boxY, boxSize, boxSize, 6,
+                                    Gfx::COLOR_WHITE, 3, Gfx::COLOR_ALT_BACKGROUND);
             if (isCheckSelected) {
-                Gfx::DrawRectFilled(boxX + 4, boxY + 4, boxSize - 8, boxSize - 8,
-                                    Gfx::COLOR_HIGHLIGHTED);
+                Gfx::DrawRectRounded(boxX + 3, boxY + 3, boxSize - 6, boxSize - 6, 3,
+                                     Gfx::COLOR_HIGHLIGHTED);
             }
-            Gfx::DrawRectFilled(boxX, boxY, boxSize, 2, Gfx::COLOR_WHITE);
-            Gfx::DrawRectFilled(boxX, boxY + boxSize - 2, boxSize, 2, Gfx::COLOR_WHITE);
-            Gfx::DrawRectFilled(boxX, boxY, 2, boxSize, Gfx::COLOR_WHITE);
-            Gfx::DrawRectFilled(boxX + boxSize - 2, boxY, 2, boxSize, Gfx::COLOR_WHITE);
         }
 
         const SDL_Color nameColor = isSelected ? Gfx::COLOR_WHITE
                                  : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_TEXT);
+        const SDL_Color iconColor = isSelected ? Gfx::COLOR_WHITE
+                                 : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_TEXT);
         const SDL_Color detailColor = isSelected ? Gfx::COLOR_WHITE
                                    : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_WHITE);
 
-        DrawEntryIcon(entry, iconX, rowCenterY, 40, detailColor);
+        DrawEntryIcon(entry, iconX, rowCenterY, LIST_ICON_SIZE, iconColor);
 
         const bool liveRenaming = localPane && active && (i == mLiveRenameIndex);
         const std::string& shownName = liveRenaming ? mLiveRenameName : entry.displayName;
@@ -2840,16 +2865,28 @@ void FileManagerScreen::DrawEntryList(const std::vector<FileEntry>& entries, siz
                                 Gfx::COLOR_WHITE);
         }
 
-        if (showDate) {
-            Gfx::Print(dateRight, rowCenterY, DATE_FONT_SIZE, detailColor,
-                       entry.dateText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
-        }
-        if (showSize && !entry.spaceText.empty()) {
-            Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
-                       entry.spaceText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
-        } else if (showSize && !entry.isDirectory) {
-            Gfx::Print(sizeRight, rowCenterY, DATE_FONT_SIZE, detailColor,
-                       entry.sizeText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+        if (showDetails) {
+            const int detailLeft = detailRight - detailColumnWidth;
+            const bool hasSpace = entry.isDirectory && !entry.spaceText.empty();
+            if (hasSpace && !volumeHorizontal) {
+                Gfx::Print(detailRight, rowCenterY - DETAIL_LINE_GAP, DETAIL_FONT_SIZE,
+                           detailColor, entry.dateText,
+                           Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+                Gfx::Print(detailRight, rowCenterY + DETAIL_LINE_GAP, DETAIL_FONT_SIZE,
+                           detailColor, entry.spaceText,
+                           Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+            } else {
+                if (!entry.dateText.empty()) {
+                    Gfx::Print(detailLeft, rowCenterY, DETAIL_FONT_SIZE, detailColor,
+                               entry.dateText, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+                }
+                const std::string& rightText = entry.isDirectory ? entry.spaceText
+                                                                 : entry.sizeText;
+                if (!rightText.empty()) {
+                    Gfx::Print(detailRight, rowCenterY, DETAIL_FONT_SIZE, detailColor,
+                               rightText, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+                }
+            }
         }
 
         y += LIST_ROW_HEIGHT;

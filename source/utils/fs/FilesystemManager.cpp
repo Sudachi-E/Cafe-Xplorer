@@ -311,6 +311,7 @@ struct SdRawUnblockState {
 };
 
 SdRawUnblockState g_sdRawUnblock = {{}, 0, false, false};
+volatile bool g_sdSpaceStop = false;
 
 bool DecodeMvnImmediate(uint32_t word, uint32_t& imm, uint32_t& rd) {
     if ((word & 0xFFFF0000u) != 0xE3E00000u) return false;
@@ -567,6 +568,10 @@ bool ScanSdFat32FreeSpace(FSAClientHandle client, int32_t handle, uint64_t total
         bool finished = false;
         bool readOk = true;
         for (uint64_t fatSector = 0; fatSector < sectorsToRead && !finished; ) {
+            if (g_sdSpaceStop) {
+                WHBLogPrintf("[sdspace] raw FAT scan cancelled");
+                break;
+            }
             uint64_t remaining = sectorsToRead - fatSector;
             uint32_t chunk = (uint32_t)(remaining > kChunkSectors ? kChunkSectors : remaining);
             if (!ReadSdSectors(client, handle, fatStartLba + fatSector, chunk, fatBuffer)) {
@@ -607,14 +612,17 @@ bool ScanSdFat32FreeSpace(FSAClientHandle client, int32_t handle, uint64_t total
 
 }
 
-// Free space comes from a read-only scan of FAT through the raw SD device
-// right after. FSAGetFreeSpaceSize stalls the file manager for almost a minute,
-// so it never call it for the SD card. (this was a pain, but it's solved...)
-// hope this is useful or future readers
+// Free space comes from a read-only scan of FAT through the raw SD device.
+// FSAGetFreeSpaceSize for the SD card stalls the file manager: it blocks IOS-FS
+void FilesystemManager::StopSdSpaceScan() {
+    g_sdSpaceStop = true;
+}
+
 bool FilesystemManager::GetSdSpace(uint64_t& freeBytes, uint64_t& totalBytes, bool& freeKnown) {
     freeBytes = 0;
     totalBytes = 0;
     freeKnown = false;
+    if (g_sdSpaceStop) return false;
 
     FSAClientHandle client = GetSdInfoClient();
     if (client < 0) return false;
@@ -640,10 +648,11 @@ bool FilesystemManager::GetSdSpace(uint64_t& freeBytes, uint64_t& totalBytes, bo
     static uint64_t sFreeCacheTick = 0;
     static bool sRawOkLogged = false;
     static bool sRawFailLogged = false;
-    constexpr uint64_t kFreeCacheMs = 15000;
+    static bool sRawPatchFailLogged = false;
+    constexpr uint64_t kRawFreeCacheMs = 15000;
     const uint64_t now = OSTicksToMilliseconds(OSGetSystemTime());
     if (sFreeCacheTick != 0 && sFreeCacheTotal == totalBytes &&
-        now >= sFreeCacheTick && now - sFreeCacheTick < kFreeCacheMs) {
+        now >= sFreeCacheTick && now - sFreeCacheTick < kRawFreeCacheMs) {
         freeBytes = sFreeCacheBytes;
         freeKnown = true;
         return true;
@@ -651,23 +660,27 @@ bool FilesystemManager::GetSdSpace(uint64_t& freeBytes, uint64_t& totalBytes, bo
 
     uint64_t scannedFree = 0;
     bool scanOk = false;
-    if (BeginSdRawAccess()) {
-        int32_t rawHandle = -1;
-        FSError rawRes = FSAEx_RawOpenEx(client, "/dev/sdcard01", &rawHandle);
-        if (rawRes < 0) {
-            if (!sRawFailLogged) {
-                sRawFailLogged = true;
-                WHBLogPrintf("[sdspace] raw SD open failed: %d", rawRes);
-            }
-        } else {
-            scanOk = ScanSdFat32FreeSpace(client, rawHandle, totalBytes, scannedFree);
-            FSAEx_RawCloseEx(client, rawHandle);
+    int32_t rawHandle = -1;
+    bool patched = false;
+    FSError rawRes = FSAEx_RawOpenEx(client, "/dev/sdcard01", &rawHandle);
+    if (rawRes < 0) {
+        
+        if (BeginSdRawAccess()) {
+            patched = true;
+            rawRes = FSAEx_RawOpenEx(client, "/dev/sdcard01", &rawHandle);
+        } else if (!sRawPatchFailLogged) {
+            sRawPatchFailLogged = true;
+            WHBLogPrintf("[sdspace] raw SD unblock patch not found");
         }
-        EndSdRawAccess();
+    }
+    if (rawRes >= 0) {
+        scanOk = ScanSdFat32FreeSpace(client, rawHandle, totalBytes, scannedFree);
+        FSAEx_RawCloseEx(client, rawHandle);
     } else if (!sRawFailLogged) {
         sRawFailLogged = true;
-        WHBLogPrintf("[sdspace] raw SD unblock patch not found");
+        WHBLogPrintf("[sdspace] raw SD open failed: %d", rawRes);
     }
+    if (patched) EndSdRawAccess();
 
     if (scanOk) {
         freeBytes = scannedFree;

@@ -204,6 +204,8 @@ int main(int argc, char const *argv[]) {
         WHBProcShutdown();
     }
     
+    FileManager::StopVolumeSpaceWorker();
+
     FtpServer::Stop();
     WHBLogPrintf("FTP server stopped");
 

@@ -39,7 +39,8 @@ protected:
     static void DrawTopBar(const char *title, const char *centerInfo = nullptr, int rightReserve = 0,
                            const char *leftOfInfo = nullptr);
     static void DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
-                              int highlightedHint = -1, const char *itemCounter = nullptr);
+                              int highlightedHint = -1, const char *itemCounter = nullptr,
+                              bool showDeviceStatus = false);
     static std::vector<HintBox> BottomBarHints(const char *leftHint, const char *centerHint,
                                                const char *rightHint);
     static std::vector<HintBox> CenteredHints(const char *hint, int centerX, int y,

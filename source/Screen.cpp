@@ -445,7 +445,7 @@ static void DrawGamepadBattery(int x, int midY, uint8_t level) {
 }
 
 void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const char *rightHint,
-                           int highlightedHint, const char *itemCounter) {
+                           int highlightedHint, const char *itemCounter, bool showDeviceStatus) {
     constexpr int BAR_Y    = Gfx::SCREEN_HEIGHT - BOTTOM_BAR_HEIGHT;
     constexpr int BAR_H    = BOTTOM_BAR_HEIGHT;
     constexpr int MID_Y    = Gfx::SCREEN_HEIGHT - 40;
@@ -487,7 +487,7 @@ void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const c
         DrawHints(hints, rightStartX, MID_Y, ICON_SZ, TXT_SZ, GAP, SPACING);
     }
 
-    {
+    if (showDeviceStatus) {
         constexpr int BATTERY_TOTAL_W = 50;
         constexpr int STATUS_GAP = 16;
         constexpr int HINT_GAP = 28;

@@ -79,6 +79,8 @@ public:
 
     static std::string GenerateUniqueName(const std::string& dir, const std::string& filename);
 
+    static void StopVolumeSpaceWorker();
+
     void SetProgressCallback(std::function<void()> callback) { mProgressCallback = callback; }
 
     using CopyProgressCallback = std::function<void(uint64_t, uint64_t)>;

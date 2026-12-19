@@ -17,6 +17,7 @@ public:
     static void UnmountSdCard();
     static bool IsSdCardMounted();
     static bool GetSdSpace(uint64_t& freeBytes, uint64_t& totalBytes, bool& freeKnown);
+    static void StopSdSpaceScan();
     static SdCardEvent PollSdCard();
     static void UnmountFatUsb();
     static bool IsFatUsbMounted();

@@ -108,6 +108,7 @@ std::set<std::string>   sVolumeSpaceQueued;
 OSThread sVolumeSpaceThread;
 uint8_t  sVolumeSpaceStack[32 * 1024];
 bool     sVolumeSpaceThreadStarted = false;
+volatile bool sVolumeSpaceStop = false;
 
 constexpr uint64_t kVolumeSpaceMaxAgeMs = 10000;
 
@@ -212,7 +213,7 @@ bool ReadCachedVolumeSpace(const std::string& volumeRealPath, std::string& text)
 }
 
 int VolumeSpaceThread(int, const char*[]) {
-    for (;;) {
+    while (!sVolumeSpaceStop) {
         std::string path;
         {
             std::lock_guard<std::mutex> lock(sVolumeSpaceMutex);
@@ -246,7 +247,7 @@ void StartVolumeSpaceThread() {
     sVolumeSpaceThreadStarted = true;
     if (!OSCreateThread(&sVolumeSpaceThread, (OSThreadEntryPointFn)VolumeSpaceThread, 0, nullptr,
                         sVolumeSpaceStack + sizeof(sVolumeSpaceStack), sizeof(sVolumeSpaceStack), 16,
-                        OS_THREAD_ATTRIB_DETACHED)) {
+                        OS_THREAD_ATTRIB_AFFINITY_ANY)) {
         WHBLogPrintf("[space] could not start the volume space worker");
         return;
     }
@@ -254,6 +255,9 @@ void StartVolumeSpaceThread() {
 }
 
 void QueueVolumeSpace(const std::string& path) {
+    if (sVolumeSpaceStop) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(sVolumeSpaceMutex);
         if (!sVolumeSpaceQueued.insert(path).second) {
@@ -264,6 +268,17 @@ void QueueVolumeSpace(const std::string& path) {
     StartVolumeSpaceThread();
 }
 
+}
+
+void FileManager::StopVolumeSpaceWorker() {
+    if (!sVolumeSpaceThreadStarted) {
+        return;
+    }
+    sVolumeSpaceStop = true;
+    FilesystemManager::StopSdSpaceScan();
+    OSJoinThread(&sVolumeSpaceThread, nullptr);
+    sVolumeSpaceThreadStarted = false;
+    WHBLogPrintf("[space] volume space worker stopped");
 }
 
 std::string FileManager::VolumeSpaceText(const std::string& path) {
