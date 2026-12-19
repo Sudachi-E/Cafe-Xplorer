@@ -52,6 +52,7 @@ namespace Gfx {
     void DrawFolderIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawFileIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawDiscIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
+    void DrawGamepadIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawMusicIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawPlayIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);
     void DrawReelIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);

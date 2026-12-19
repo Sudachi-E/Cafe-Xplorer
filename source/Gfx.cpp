@@ -349,7 +349,7 @@ namespace Gfx {
 
     static constexpr int ICON_SS = 4;
 
-    enum class ShapeKind { Folder, File, Disc, Music, Play, Reel, Coffee, CoffeeAlt };
+    enum class ShapeKind { Folder, File, Disc, Gamepad, Music, Play, Reel, Coffee, CoffeeAlt };
 
     static bool InRect(float u, float v, float x0, float y0, float x1, float y1) {
         return u >= x0 && u <= x1 && v >= y0 && v <= y1;
@@ -377,6 +377,16 @@ namespace Gfx {
         return true;
     }
 
+    static bool RoundedRectShape(float u, float v, float x0, float y0, float x1, float y1,
+                                 float radius) {
+        if (u < x0 || u > x1 || v < y0 || v > y1) return false;
+        const float cx = u < x0 + radius ? x0 + radius : (u > x1 - radius ? x1 - radius : u);
+        const float cy = v < y0 + radius ? y0 + radius : (v > y1 - radius ? y1 - radius : v);
+        const float dx = u - cx;
+        const float dy = v - cy;
+        return dx * dx + dy * dy <= radius * radius;
+    }
+
     static bool DiscShape(float u, float v) {
         const float dx = u - 0.5f;
         const float dy = v - 0.5f;
@@ -384,6 +394,21 @@ namespace Gfx {
         if (radius > 0.47f) return false;
         if (radius < 0.13f) return false;
         if (radius > 0.38f && radius < 0.42f) return false;
+        return true;
+    }
+
+    static bool GamepadShape(float u, float v) {
+        if (!RoundedRectShape(u, v, 0.03f, 0.19f, 0.97f, 0.81f, 0.11f)) return false;
+        if (RoundedRectShape(u, v, 0.26f, 0.285f, 0.74f, 0.715f, 0.025f)) return false;
+        if (InEllipse(u, v, 0.145f, 0.36f, 0.055f, 0.055f)) return false;
+        if (RoundedRectShape(u, v, 0.115f, 0.50f, 0.175f, 0.68f, 0.008f)) return false;
+        if (RoundedRectShape(u, v, 0.085f, 0.56f, 0.205f, 0.62f, 0.008f)) return false;
+        if (InEllipse(u, v, 0.855f, 0.36f, 0.055f, 0.055f)) return false;
+        static constexpr float BUTTON_X[4] = { 0.855f, 0.855f, 0.795f, 0.915f };
+        static constexpr float BUTTON_Y[4] = { 0.54f, 0.66f, 0.60f, 0.60f };
+        for (int i = 0; i < 4; i++) {
+            if (InEllipse(u, v, BUTTON_X[i], BUTTON_Y[i], 0.032f, 0.032f)) return false;
+        }
         return true;
     }
 
@@ -467,6 +492,7 @@ namespace Gfx {
             case ShapeKind::Folder: return FolderShape(u, v);
             case ShapeKind::File:   return FileShape(u, v);
             case ShapeKind::Disc:   return DiscShape(u, v);
+            case ShapeKind::Gamepad: return GamepadShape(u, v);
             case ShapeKind::Music:  return MusicShape(u, v);
             case ShapeKind::Play:   return PlayShape(u, v);
             case ShapeKind::Reel:   return ReelShape(u, v);
@@ -563,6 +589,10 @@ namespace Gfx {
 
     void DrawDiscIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {
         DrawShapeIcon(x, y, size, color, ShapeKind::Disc, align);
+    }
+
+    void DrawGamepadIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {
+        DrawShapeIcon(x, y, size, color, ShapeKind::Gamepad, align);
     }
 
     void DrawMusicIcon(int x, int y, int size, SDL_Color color, AlignFlags align) {

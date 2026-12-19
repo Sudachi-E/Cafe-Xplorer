@@ -2948,7 +2948,7 @@ void FileManagerScreen::DrawEntryIcon(const FileEntry& entry, int x, int y, int 
     if (entry.isDirectory) {
         Gfx::DrawFolderIcon(x, y, size, color, align);
     } else if (IsRPXFile(entry.name) || IsWUHBFile(entry.name)) {
-        Gfx::DrawDiscIcon(x, y, size, color, align);
+        Gfx::DrawGamepadIcon(x, y, size, color, align);
     } else if (IsVideoFile(entry.name)) {
         Gfx::DrawReelIcon(x, y, size, color, align);
     } else if (IsAudioFile(entry.name)) {
