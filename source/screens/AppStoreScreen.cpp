@@ -2786,7 +2786,7 @@ void AppStoreScreen::DrawDetail() {
 
     DrawStatusToast();
 
-    DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint);
+    DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint, nullptr, true);
 }
 
 void AppStoreScreen::DrawOptions() {
@@ -2821,7 +2821,7 @@ void AppStoreScreen::DrawOptions() {
                    Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
     }
 
-    DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint);
+    DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint, nullptr, true);
 }
 
 void AppStoreScreen::DrawInstallModal() {
@@ -2944,7 +2944,7 @@ void AppStoreScreen::Draw() {
         DrawLeaveHint("App Store");
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 40, 38, Gfx::COLOR_TEXT,
                    "Loading...", Gfx::ALIGN_CENTER);
-        DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint);
+        DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint, nullptr, true);
         return;
     }
 
@@ -2956,7 +2956,7 @@ void AppStoreScreen::Draw() {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 10, 26, Gfx::COLOR_ALT_TEXT,
                    Gfx::TruncateToWidth(mLoadError, 26, static_cast<int>(Gfx::SCREEN_WIDTH) - 200),
                    Gfx::ALIGN_CENTER);
-        DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint);
+        DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint, nullptr, true);
         return;
     }
 
@@ -2974,7 +2974,7 @@ void AppStoreScreen::Draw() {
         DrawLeaveHint("App Store");
         DrawGrid();
         DrawStatusToast();
-        DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint);
+        DrawBottomBar(BottomBarLeftHint(), "", BottomBarRightHint(), mPointerHint, nullptr, true);
     }
 
     if (mOptionsOpen) {

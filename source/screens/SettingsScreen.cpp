@@ -1067,7 +1067,7 @@ void SettingsScreen::Draw() {
     }
 
     DrawBottomBar(BOTTOM_BAR_LEFT_HINT, BottomBarCenterHint(), BOTTOM_BAR_RIGHT_HINT,
-                  mPointerHint);
+                  mPointerHint, nullptr, true);
 
     if (mPointerValid) {
         Gfx::DrawPointerCursor(mPointerX, mPointerY);
