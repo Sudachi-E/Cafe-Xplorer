@@ -51,6 +51,7 @@ static constexpr int CAT_DISPLAY = 2;
 static constexpr int CAT_INPUT   = 3;
 static constexpr int CAT_AUDIO   = 4;
 static constexpr int CAT_DEBUG   = 5;
+static constexpr int CAT_STARTUP = 6;
 
 struct CategoryInfo {
     const char* name;
@@ -64,6 +65,7 @@ static const CategoryInfo kCategories[] = {
     { "Input",   "Keyboard"        },
     { "Audio",   "Sound & music"   },
     { "Debug",   "Logging"         },
+    { "Startup", "Start screen"    },
 };
 static constexpr int kCategoryCount =
     static_cast<int>(sizeof(kCategories) / sizeof(kCategories[0]));
@@ -130,6 +132,7 @@ SettingsScreen::SettingsScreen()
     , mShowHiddenFiles(false)
     , mDateFormat(DateFormat::DayMonthYear)
     , mKeyboardType(KeyboardType::System)
+    , mStartPage(StartPage::FileManager)
     , mVibrationEnabled(true)
     , mSfxEnabled(true)
     , mBgmEnabled(true)
@@ -162,6 +165,7 @@ void SettingsScreen::LoadSettings() {
     mShowHiddenFiles = Settings::GetShowHiddenFiles();
     mDateFormat = Settings::GetDateFormat();
     mKeyboardType = Settings::GetKeyboardType();
+    mStartPage = Settings::GetStartPage();
     mVibrationEnabled = Settings::GetVibrationEnabled();
     mSfxEnabled = Settings::GetSfxEnabled();
     mBgmEnabled = Settings::GetBgmEnabled();
@@ -178,6 +182,7 @@ void SettingsScreen::SaveSettings() {
     Settings::SetShowHiddenFiles(mShowHiddenFiles);
     Settings::SetDateFormat(mDateFormat);
     Settings::SetKeyboardType(mKeyboardType);
+    Settings::SetStartPage(mStartPage);
     Settings::SetVibrationEnabled(mVibrationEnabled);
     Settings::SetSfxEnabled(mSfxEnabled);
     Settings::SetBgmEnabled(mBgmEnabled);
@@ -224,6 +229,18 @@ void SettingsScreen::ToggleKeyboardType() {
                       : KeyboardType::System;
     WHBLogPrintf("Toggled keyboard type: %s",
                  mKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+    SaveSettings();
+}
+
+void SettingsScreen::CycleStartPage() {
+    if (mStartPage == StartPage::FileManager) {
+        mStartPage = StartPage::AppStore;
+    } else if (mStartPage == StartPage::AppStore) {
+        mStartPage = StartPage::Homebrew;
+    } else {
+        mStartPage = StartPage::FileManager;
+    }
+    WHBLogPrintf("Changed start page: %d", static_cast<int>(mStartPage));
     SaveSettings();
 }
 
@@ -353,6 +370,7 @@ int SettingsScreen::RowCountForCategory(int category) const {
         case CAT_AUDIO:   return mBgmAvailable ? 2 : 1;
         case CAT_INPUT:   return 2;
         case CAT_DEBUG:   return 1;
+        case CAT_STARTUP: return 1;
         default:         return 1;
     }
 }
@@ -382,6 +400,9 @@ void SettingsScreen::ActivateRow(int category, int row) {
             break;
         case CAT_DEBUG:
             ToggleDebugLogging();
+            break;
+        case CAT_STARTUP:
+            CycleStartPage();
             break;
         default:
             break;
@@ -975,6 +996,9 @@ void SettingsScreen::Draw() {
     }
 
     const bool ftpRunning = FtpServer::IsRunning();
+    const char* startPageValue = (mStartPage == StartPage::AppStore) ? "App Store"
+                               : (mStartPage == StartPage::Homebrew) ? "Homebrew"
+                                                                    : "File Manager";
     const SettingRow rows[] = {
         { CAT_SYSTEM,  "Full Wii U Filesystem Access", "Access all system storage",
           mFullFilesystemAccess, "", nullptr },
@@ -1011,6 +1035,8 @@ void SettingsScreen::Draw() {
           mBgmEnabled, "", nullptr },
         { CAT_DEBUG,   "Enable Logging", "Write logs to Cafe-Xplorer.log in the app folder",
           mDebugLogEnabled, "", nullptr },
+        { CAT_STARTUP, "Start Page", "Page shown when Cafe-Xplorer opens",
+          false, "", startPageValue },
     };
     const int rowCount = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
 

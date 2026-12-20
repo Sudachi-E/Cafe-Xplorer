@@ -1432,7 +1432,6 @@ void AppStoreScreen::PollJobs() {
             RefreshInstalled();
             RebuildVisible();
             StartImageFetch();
-            mStatusText  = "Loaded " + std::to_string(mPackages.size()) + " apps.";
             mStatusUntil = SDL_GetTicks() + 4000;
             WHBLogPrintf("[store] loaded %d packages", static_cast<int>(mPackages.size()));
             sPrefetchList  = mPackages;

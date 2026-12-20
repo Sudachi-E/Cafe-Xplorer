@@ -94,9 +94,16 @@ A multi-purpose file manager for the Nintendo Wii U.
   - [libmocha](https://github.com/wiiu-env/libmocha)
 
 ## Build
-```bash
-make
-```
+
+Run `make` from PowerShell or a bash shell. `DEVKITPRO` must be set.
+
+The first build runs `tools/build-deps.sh`. It downloads the FFmpeg and SDL2
+sources and applies the patches in `tools/patches/`. It installs the libraries
+into `deps/install`. The build uses
+the libraries before the devkitPro libraries.
+
+To build one library only, run `tools/build-deps.sh ffmpeg` or
+`tools/build-deps.sh sdl2` in devkitPro's bash.
 
 ## Installation
 Copy `Café-Xplorer.wuhb` or `.rpx` to `sd:/wiiu/apps/`

@@ -1,0 +1,66 @@
+diff --git a/include/SDL_system.h b/include/SDL_system.h
+index cdd3fc1..e90a1df 100644
+--- a/include/SDL_system.h
++++ b/include/SDL_system.h
+@@ -758,6 +758,16 @@ extern DECLSPEC void SDLCALL SDL_WiiUSetAudioOutputs(SDL_bool tv, SDL_bool gamep
+  */
+ extern DECLSPEC void SDLCALL SDL_WiiUSetGamePadTexture(SDL_Texture * texture);
+ 
++/**
++ * While the GamePad shows a texture of its own (SDL_WiiUSetGamePadTexture), draws
++ * the system keyboard over that texture, on the GamePad only, instead of
++ * switching both screens to the keyboard: the TV keeps the window's picture
++ * (a video playing on). Off by default.
++ *
++ * \param on SDL_TRUE for the keyboard on the GamePad's own picture only
++ */
++extern DECLSPEC void SDLCALL SDL_WiiUSetSWKBDOnGamePadPicture(SDL_bool on);
++
+ /**
+  * Sets the swkbd's hint text.
+  *
+diff --git a/src/render/wiiu/SDL_rpresent_wiiu.c b/src/render/wiiu/SDL_rpresent_wiiu.c
+index 5870e62..c257766 100644
+--- a/src/render/wiiu/SDL_rpresent_wiiu.c
++++ b/src/render/wiiu/SDL_rpresent_wiiu.c
+@@ -49,11 +49,19 @@ static SDL_bool padStreamStopped = SDL_FALSE;
+ /* A picture of its own for the GamePad (SDL_WiiUSetGamePadTexture) */
+ static SDL_Texture *padTexture = NULL;
+ 
++/* The system keyboard drawn over that picture, on the GamePad only (SDL_WiiUSetSWKBDOnGamePadPicture) */
++static SDL_bool padKeyboard = SDL_FALSE;
++
+ void SDL_WiiUSetGamePadTexture(SDL_Texture *texture)
+ {
+     padTexture = texture;
+ }
+ 
++void SDL_WiiUSetSWKBDOnGamePadPicture(SDL_bool on)
++{
++    padKeyboard = on;
++}
++
+ void SDL_WiiUSetGamePadPicture(int mode)
+ {
+     padPicture = mode;
+@@ -176,8 +184,9 @@ int WIIU_SDL_RenderPresent(SDL_Renderer * renderer)
+     /* The GamePad gets the window's 1280x720 copy, if it has one. So does the keyboard, which
+        then shows on the TV from there too (as it does from a 1280x720 window). */
+     /* Its own picture goes to the GamePad as it is: drawn there already, at the size it wants */
+-    if (sendToPad && !keyboard && padTexture && padTexture->driverdata && !(flags & SDL_WINDOW_WIIU_TV_ONLY)) {
++    if (sendToPad && (!keyboard || padKeyboard) && padTexture && padTexture->driverdata && !(flags & SDL_WINDOW_WIIU_TV_ONLY)) {
+         drc = (WIIU_TextureData *) padTexture->driverdata;
++        if (keyboard) tdata = drc;  /* the keyboard goes over the GamePad's picture; the TV keeps the window's */
+     } else if (sendToPad && data->drcTex.driverdata && !(flags & SDL_WINDOW_WIIU_TV_ONLY) && WIIU_SDL_DrawDRCCopy(data)) {
+         drc = (WIIU_TextureData *) data->drcTex.driverdata;
+         tdata = drc;
+@@ -206,7 +215,8 @@ int WIIU_SDL_RenderPresent(SDL_Renderer * renderer)
+ 
+     /* Only render to TV if the window is *not* drc-only */
+     if (!(flags & SDL_WINDOW_WIIU_GAMEPAD_ONLY)) {
+-        GX2CopyColorBufferToScanBuffer(keyboard ? &tdata->cbuf : &window->cbuf, GX2_SCAN_TARGET_TV);
++        const SDL_bool padOnly = padKeyboard && padTexture && tdata == (WIIU_TextureData *) padTexture->driverdata;
++        GX2CopyColorBufferToScanBuffer(keyboard && !padOnly ? &tdata->cbuf : &window->cbuf, GX2_SCAN_TARGET_TV);
+     }
+ 
+     if (sendToPad && !(flags & SDL_WINDOW_WIIU_TV_ONLY)) {

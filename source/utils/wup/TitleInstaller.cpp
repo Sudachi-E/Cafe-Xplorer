@@ -393,20 +393,6 @@ int InstallThread(int arg, const char*[]) {
     if (titleName.empty()) {
         titleName = "Forwarder";
     }
-    // Adds a suffix so the forwarder is easy to tell apart from Homebrew on Menu entries.
-    {
-        const std::string suffix = "(WUP)";
-        const size_t limit = 64 - suffix.size();
-        if (titleName.size() > limit) {
-            size_t length = limit;
-            while (length > 0 && (static_cast<uint8_t>(titleName[length]) & 0xC0) == 0x80) {
-                length--;
-            }
-            titleName.resize(length);
-            titleName = Trim(titleName);
-        }
-        titleName += suffix;
-    }
     if (icon.empty()) {
 
         icon.assign(defaultIconTex_tga, defaultIconTex_tga + defaultIconTex_tga_size);

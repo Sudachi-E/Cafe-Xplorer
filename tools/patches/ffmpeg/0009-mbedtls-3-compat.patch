@@ -1,0 +1,46 @@
+diff --git a/libavformat/tls_mbedtls.c b/libavformat/tls_mbedtls.c
+index 965adf1..435b358 100644
+--- a/libavformat/tls_mbedtls.c
++++ b/libavformat/tls_mbedtls.c
+@@ -19,8 +19,7 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
+-#include <mbedtls/certs.h>
+-#include <mbedtls/config.h>
++#include <mbedtls/build_info.h>
+ #include <mbedtls/ctr_drbg.h>
+ #include <mbedtls/entropy.h>
+ #include <mbedtls/net_sockets.h>
+@@ -130,9 +129,11 @@ static void handle_pk_parse_error(URLContext *h, int ret)
+ static void handle_handshake_error(URLContext *h, int ret)
+ {
+     switch (ret) {
++#ifdef MBEDTLS_ERR_SSL_NO_USABLE_CIPHERSUITE
+     case MBEDTLS_ERR_SSL_NO_USABLE_CIPHERSUITE:
+         av_log(h, AV_LOG_ERROR, "None of the common ciphersuites is usable. Was the local certificate correctly set?\n");
+         break;
++#endif
+     case MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE:
+         av_log(h, AV_LOG_ERROR, "A fatal alert message was received from the peer, has the peer a correct certificate?\n");
+         break;
+@@ -197,9 +198,16 @@ static int tls_open(URLContext *h, const char *uri, int flags, AVDictionary **op
+ 
+     // load key file
+     if (shr->key_file) {
+-        if ((ret = mbedtls_pk_parse_keyfile(&tls_ctx->priv_key,
+-                                            shr->key_file,
+-                                            tls_ctx->priv_key_pw)) != 0) {
++#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
++        ret = mbedtls_pk_parse_keyfile(&tls_ctx->priv_key,
++                                       shr->key_file,
++                                       tls_ctx->priv_key_pw, NULL, NULL);
++#else
++        ret = mbedtls_pk_parse_keyfile(&tls_ctx->priv_key,
++                                       shr->key_file,
++                                       tls_ctx->priv_key_pw);
++#endif
++        if (ret != 0) {
+             handle_pk_parse_error(h, ret);
+             goto fail;
+         }

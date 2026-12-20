@@ -20,6 +20,12 @@ enum class KeyboardType {
     Custom,
 };
 
+enum class StartPage {
+    FileManager,
+    AppStore,
+    Homebrew,
+};
+
 class Settings {
 public:
     static void Initialize();
@@ -36,6 +42,8 @@ public:
     static void SetDateFormat(DateFormat format);
     static KeyboardType GetKeyboardType();
     static void SetKeyboardType(KeyboardType type);
+    static StartPage GetStartPage();
+    static void SetStartPage(StartPage page);
     static bool GetSfxEnabled();
     static void SetSfxEnabled(bool enabled);
     static bool GetVibrationEnabled();
@@ -59,6 +67,7 @@ private:
     static bool sShowHiddenFiles;
     static DateFormat sDateFormat;
     static KeyboardType sKeyboardType;
+    static StartPage sStartPage;
     static bool sSfxEnabled;
     static bool sVibrationEnabled;
     static bool sBgmEnabled;

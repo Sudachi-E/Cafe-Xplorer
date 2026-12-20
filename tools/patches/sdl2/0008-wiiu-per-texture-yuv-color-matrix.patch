@@ -1,0 +1,71 @@
+--- a/include/SDL_system.h
++++ b/include/SDL_system.h
+@@ -722,6 +722,18 @@
+  */
+ extern DECLSPEC int SDLCALL SDL_WiiUSetNVTextureMemory(SDL_Texture * texture, void *Yplane, void *UVplane, int pitch);
+ 
++/* Available only in the app-linked Wii U renderer, not a system-software API. */
++#define SDL_WIIU_YUV_MATRIX 1
++/**
++ * Sets a YUV texture's shader matrix. Sixteen row-major floats contain the
++ * Y/U/V offsets followed by their contributions to RGB. Entries must be finite
++ * and within [-16, 16]. The texture must be a native Wii U NV12/IYUV one.
++ * Queued rendering is flushed before a changed matrix is installed. Existing
++ * decoder memory bindings and GPU-completion ownership are not changed.
++ * Returns 0 on success, or a negative error with the old matrix unchanged.
++ */
++extern DECLSPEC int SDLCALL SDL_WiiUSetYUVTextureMatrix(SDL_Texture * texture, const float *matrix16);
++
+ /**
+  * Chooses what the GamePad gets of the window.
+  *
+--- a/src/render/wiiu/SDL_rtexture_wiiu.c
++++ b/src/render/wiiu/SDL_rtexture_wiiu.c
+@@ -488,6 +488,47 @@
+ #endif
+ }
+ 
++int SDL_WiiUSetYUVTextureMatrix(SDL_Texture * texture, const float *matrix16)
++{
++#if SDL_HAVE_YUV
++    WIIU_RenderData *data;
++    WIIU_TextureData *tdata;
++    int i;
++
++    if (!texture || !texture->renderer || !texture->renderer->driverdata ||
++        texture->renderer->CreateTexture != WIIU_SDL_CreateTexture ||
++        texture->native || !texture->driverdata ||
++        (texture->format != SDL_PIXELFORMAT_NV12 && texture->format != SDL_PIXELFORMAT_IYUV)) {
++        return SDL_InvalidParamError("texture");
++    }
++    if (!matrix16) {
++        return SDL_InvalidParamError("matrix16");
++    }
++    for (i = 0; i < 16; i++) {
++        /* The comparisons also reject infinities; NaN does not equal itself. */
++        if (matrix16[i] != matrix16[i] || matrix16[i] < -16.0f || matrix16[i] > 16.0f) {
++            return SDL_InvalidParamError("matrix16");
++        }
++    }
++    tdata = (WIIU_TextureData *) texture->driverdata;
++    if (SDL_memcmp(tdata->yuvMatrix, matrix16, sizeof(tdata->yuvMatrix)) == 0) {
++        return 0;
++    }
++    /* Earlier draws must consume the old matrix, not a later interpretation. */
++    if (SDL_RenderFlush(texture->renderer) < 0) {
++        return -1;
++    }
++    SDL_memcpy(tdata->yuvMatrix, matrix16, sizeof(tdata->yuvMatrix));
++    data = (WIIU_RenderData *) texture->renderer->driverdata;
++    if (data->drawState.texture == texture) {
++        data->drawState.texture = NULL;
++    }
++    return 0;
++#else
++    return SDL_Unsupported();
++#endif
++}
++
+ void WIIU_SDL_DestroyTexture(SDL_Renderer * renderer, SDL_Texture * texture)
+ {
+     WIIU_VideoData *videodata = (WIIU_VideoData *) SDL_GetVideoDevice()->driverdata;

@@ -399,6 +399,14 @@ FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
     }
 
     AppStoreScreen::Prefetch();
+
+    const StartPage startPage = Settings::GetStartPage();
+    if (startPage == StartPage::Homebrew) {
+        OpenHomebrewView();
+    } else if (startPage == StartPage::AppStore) {
+        HomebrewReturn::SetCurrentFolder(CurrentManager().GetCurrentPath());
+        mAppStore = std::make_unique<AppStoreScreen>();
+    }
 }
 
 FileManagerScreen::~FileManagerScreen() {

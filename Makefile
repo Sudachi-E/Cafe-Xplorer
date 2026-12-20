@@ -65,14 +65,23 @@ CXXFLAGS	:= $(CFLAGS) -std=gnu++20
 ASFLAGS	:=	$(ARCH)
 LDFLAGS	=	$(ARCH) $(RPXSPECS) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=fcntl
 
-LIBS	:=	-lrpxloader -lmocha -lSDL2_mixer -lmpg123 -lmodplug -logg -lavformat -lavcodec -lavfilter -lswscale -lavutil -lswresample -lm -lSDL2_image -lwebp -lSDL2 -lSDL2_ttf -lmupdf -lmupdf-third -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lbrotlidec -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lbrotlicommon -lz -lzstd -lwut
+DEPS_DIR	:=	$(TOPDIR)/deps/install
+FFMPEG_ARCHIVE	:=	$(DEPS_DIR)/lib/libavformat.a
+SDL2_ARCHIVE	:=	$(DEPS_DIR)/lib/libSDL2.a
+
+DEVKIT_BASH	:=	$(firstword $(wildcard $(DEVKITPRO)/msys2/usr/bin/bash.exe) $(wildcard $(DEVKITPRO)/msys2/usr/bin/bash) /usr/bin/bash)
+DEVKITPPC_TOOLS	:=	$(if $(strip $(DEVKITPPC)),$(DEVKITPPC),$(DEVKITPRO)/devkitPPC)
+
+LIBS	:=	-lrpxloader -lmocha -lSDL2_mixer -lmpg123 -lmodplug -logg $(FFMPEG_ARCHIVE) $(DEPS_DIR)/lib/libavcodec.a $(DEPS_DIR)/lib/libswscale.a $(DEPS_DIR)/lib/libavutil.a $(DEPS_DIR)/lib/libswresample.a -lm -lSDL2_image -lwebp $(SDL2_ARCHIVE) -lSDL2_ttf -lmupdf -lmupdf-third -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lbrotlidec -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lbrotlicommon -lz -lzstd -lwut
 
 #-------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level
 # containing include and lib
 #-------------------------------------------------------------------------------
 WUMS_ROOT := $(DEVKITPRO)/wums
-LIBDIRS	:= $(PORTLIBS) $(WUT_ROOT) $(WUT_ROOT)/usr $(WUMS_ROOT)
+LIBDIRS	:=	$(DEPS_DIR) $(PORTLIBS) $(WUT_ROOT) $(WUT_ROOT)/usr $(WUMS_ROOT)
+
+NATIVE_ARCHIVES := $(FFMPEG_ARCHIVE) $(DEPS_DIR)/lib/libavcodec.a $(DEPS_DIR)/lib/libswscale.a $(DEPS_DIR)/lib/libavutil.a $(DEPS_DIR)/lib/libswresample.a $(SDL2_ARCHIVE)
 
 #-------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
@@ -124,17 +133,20 @@ export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES)))
 
 export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
-			-I$(CURDIR)/$(BUILD) -I$(DEVKITPRO)/portlibs/wiiu/include/SDL2 \
+			-I$(CURDIR)/$(BUILD) -I$(DEPS_DIR)/include/SDL2 \
 			-I$(DEVKITPRO)/portlibs/ppc/include/freetype2
 
 export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
+
+TOOLS_REL	:=	tools
+DEPS_LIB_REL	:=	deps/install/lib
 
 .PHONY: $(BUILD) clean all
 
 #-------------------------------------------------------------------------------
 all: $(BUILD)
 
-$(BUILD):
+$(BUILD): deps
 	@$(MAKE) -C forwarder DEVKITPRO=$(DEVKITPRO) DEVKITPPC=$(DEVKITPPC)
 	@$(MAKE) -C return_helper DEVKITPRO=$(DEVKITPRO) DEVKITPPC=$(DEVKITPPC)
 	@$(shell [ ! -d $(BUILD) ] && mkdir -p $(BUILD))
@@ -149,6 +161,9 @@ clean:
 
 #-------------------------------------------------------------------------------
 else
+TOOLS_REL	:=	../tools
+DEPS_LIB_REL	:=	../deps/install/lib
+
 .PHONY:	all
 
 WUHBTOOL_LOCAL := $(firstword $(call wuhb_meta,tools/wuhbtool/wuhbtool.exe) $(call wuhb_meta,tools/wuhbtool/wuhbtool))
@@ -193,7 +208,7 @@ all	:	$(OUTPUT).wuhb
 
 $(OUTPUT).wuhb : $(OUTPUT).rpx
 $(OUTPUT).rpx	:	$(OUTPUT).elf
-$(OUTPUT).elf	:	$(OFILES)
+$(OUTPUT).elf	:	$(OFILES) $(NATIVE_ARCHIVES) | check-native-ffmpeg
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 
@@ -238,3 +253,12 @@ $(OFILES_SRC)	: $(HFILES_BIN)
 #-------------------------------------------------------------------------------
 endif
 #-------------------------------------------------------------------------------
+
+.PHONY: deps check-native-ffmpeg
+
+deps:
+	@"$(DEVKIT_BASH)" $(TOOLS_REL)/build-deps.sh --config "$(DEVKITPRO)" "$(DEVKITPPC_TOOLS)" "$(WUT_ROOT)" "$(TMP)" "$(TEMP)" "$(TMPDIR)" ffmpeg sdl2
+
+check-native-ffmpeg:
+	@"$(DEVKIT_BASH)" $(TOOLS_REL)/check-native-ffmpeg.sh $(DEPS_LIB_REL)/libavformat.a "$(NM)" "$(AR)" "$(DEVKITPPC_TOOLS)" "$(DEVKITPRO)"
+

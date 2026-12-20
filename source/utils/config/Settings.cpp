@@ -11,6 +11,7 @@ bool Settings::sFtpServerEnabled = false;
 bool Settings::sShowHiddenFiles = false;
 DateFormat Settings::sDateFormat = DateFormat::DayMonthYear;
 KeyboardType Settings::sKeyboardType = KeyboardType::System;
+StartPage Settings::sStartPage = StartPage::FileManager;
 bool Settings::sSfxEnabled = true;
 bool Settings::sVibrationEnabled = true;
 bool Settings::sBgmEnabled = true;
@@ -130,6 +131,7 @@ void Settings::Load() {
         sShowHiddenFiles = false;
         sDateFormat = DateFormat::DayMonthYear;
         sKeyboardType = KeyboardType::System;
+        sStartPage = StartPage::FileManager;
         sSfxEnabled = true;
         sVibrationEnabled = true;
         sBgmEnabled = true;
@@ -167,6 +169,16 @@ void Settings::Load() {
                               : KeyboardType::System;
             WHBLogPrintf("Loaded setting: keyboard_type = %s",
                          sKeyboardType == KeyboardType::Custom ? "Custom" : "System");
+        } else if (line.find("start_page=") == 0) {
+            std::string value = line.substr(11);
+            if (value == "1" || value == "app_store") {
+                sStartPage = StartPage::AppStore;
+            } else if (value == "2" || value == "homebrew") {
+                sStartPage = StartPage::Homebrew;
+            } else {
+                sStartPage = StartPage::FileManager;
+            }
+            WHBLogPrintf("Loaded setting: start_page = %d", static_cast<int>(sStartPage));
         } else if (line.find("sfx_enabled=") == 0) {
             std::string value = line.substr(12);
             sSfxEnabled = (value == "1" || value == "true");
@@ -215,6 +227,7 @@ void Settings::Save() {
     file << "show_hidden_files=" << (sShowHiddenFiles ? "1" : "0") << std::endl;
     file << "date_format=" << (sDateFormat == DateFormat::DayMonthYear ? "1" : "0") << std::endl;
     file << "keyboard_type=" << (sKeyboardType == KeyboardType::Custom ? "1" : "0") << std::endl;
+    file << "start_page=" << static_cast<int>(sStartPage) << std::endl;
     file << "sfx_enabled=" << (sSfxEnabled ? "1" : "0") << std::endl;
     file << "vibration_enabled=" << (sVibrationEnabled ? "1" : "0") << std::endl;
     file << "bgm_enabled=" << (sBgmEnabled ? "1" : "0") << std::endl;
@@ -281,6 +294,15 @@ KeyboardType Settings::GetKeyboardType() {
 
 void Settings::SetKeyboardType(KeyboardType type) {
     sKeyboardType = type;
+}
+
+StartPage Settings::GetStartPage() {
+    if (!sInitialized) Initialize();
+    return sStartPage;
+}
+
+void Settings::SetStartPage(StartPage page) {
+    sStartPage = page;
 }
 
 bool Settings::GetSfxEnabled() {

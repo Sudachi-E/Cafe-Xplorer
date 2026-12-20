@@ -32,6 +32,7 @@ private:
     bool mShowHiddenFiles;
     DateFormat mDateFormat;
     KeyboardType mKeyboardType;
+    StartPage mStartPage;
     bool mVibrationEnabled;
     bool mSfxEnabled;
     bool mBgmEnabled;
@@ -91,6 +92,7 @@ private:
     void ToggleShowHiddenFiles();
     void ToggleDateFormat();
     void ToggleKeyboardType();
+    void CycleStartPage();
     void ToggleVibration();
     void ToggleSfx();
     void ToggleBgm();

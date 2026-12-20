@@ -1,4 +1,5 @@
 /build
+/deps
 /forwarder/build
 /root
 *.elf
