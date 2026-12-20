@@ -8,16 +8,48 @@
 
 static constexpr int MIN_FRAME_DELAY = 10;
 
-GifViewerScreen::GifViewerScreen(const std::string& gifPath)
+GifViewerScreen::GifViewerScreen(const std::string& gifPath,
+                                 const std::vector<std::string>& siblingPaths)
     : mGifPath(gifPath),
       mFrameCount(0), mCurrentFrame(0), mLastFrameTime(0),
       mImageWidth(0), mImageHeight(0),
       mZoom(1.0f), mOffsetX(0.f), mOffsetY(0.f), mFitScale(1.0f),
-      mIsPlaying(true), mShouldClose(false), mLoadError(false), mBarsHidden(false) {
+      mIsPlaying(true), mShouldClose(false), mLoadError(false), mBarsHidden(false),
+      mPathIndex(0) {
 
-    WHBLogPrintf("GifViewerScreen: Loading %s", gifPath.c_str());
+    mPaths = siblingPaths;
+    auto it = std::find(mPaths.begin(), mPaths.end(), gifPath);
+    if (it == mPaths.end()) {
+        mPaths.clear();
+        mPaths.push_back(gifPath);
+    } else {
+        mPathIndex = static_cast<size_t>(it - mPaths.begin());
+    }
 
-    std::string realPath = PathConverter::ToRealPath(gifPath);
+    LoadGif();
+}
+
+void GifViewerScreen::LoadGif() {
+    for (auto* tex : mFrames) {
+        SDL_DestroyTexture(tex);
+    }
+    mFrames.clear();
+    mDelays.clear();
+    mFrameCount   = 0;
+    mCurrentFrame = 0;
+    mLastFrameTime = 0;
+    mImageWidth   = 0;
+    mImageHeight  = 0;
+    mZoom         = 1.0f;
+    mOffsetX      = 0.f;
+    mOffsetY      = 0.f;
+    mFitScale     = 1.0f;
+    mIsPlaying    = true;
+    mLoadError    = false;
+
+    WHBLogPrintf("GifViewerScreen: Loading %s", mGifPath.c_str());
+
+    std::string realPath = PathConverter::ToRealPath(mGifPath);
     WHBLogPrintf("GifViewerScreen: Real path: %s", realPath.c_str());
 
     FILE* f = fopen(realPath.c_str(), "rb");
@@ -58,6 +90,7 @@ GifViewerScreen::GifViewerScreen(const std::string& gifPath)
             // Clean up already-created textures and bail
             for (auto* t : mFrames) SDL_DestroyTexture(t);
             mFrames.clear();
+            mDelays.clear();
             IMG_FreeAnimation(anim);
             mLoadError = true;
             return;
@@ -79,6 +112,16 @@ GifViewerScreen::GifViewerScreen(const std::string& gifPath)
     float scaleX = (float)viewportW / mImageWidth;
     float scaleY = (float)viewportH / mImageHeight;
     mFitScale = (scaleX < scaleY) ? scaleX : scaleY;
+}
+
+void GifViewerScreen::StepGif(int direction) {
+    if (mPaths.size() < 2) {
+        return;
+    }
+    const size_t step = (direction < 0) ? mPaths.size() - 1 : 1;
+    mPathIndex = (mPathIndex + step) % mPaths.size();
+    mGifPath = mPaths[mPathIndex];
+    LoadGif();
 }
 
 GifViewerScreen::~GifViewerScreen() {
@@ -118,6 +161,10 @@ void GifViewerScreen::Draw() {
     if (mLoadError) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
                    Gfx::COLOR_WHITE, "Failed to load GIF", Gfx::ALIGN_CENTER);
+        if (mPaths.size() > 1) {
+            DrawSideArrow(-1);
+            DrawSideArrow(1);
+        }
         if (mPointerValid) {
             Gfx::DrawPointerCursor(mPointerX, mPointerY);
         }
@@ -125,6 +172,10 @@ void GifViewerScreen::Draw() {
     }
 
     if (mFrames.empty()) {
+        if (mPaths.size() > 1) {
+            DrawSideArrow(-1);
+            DrawSideArrow(1);
+        }
         if (mPointerValid) {
             Gfx::DrawPointerCursor(mPointerX, mPointerY);
         }
@@ -142,6 +193,11 @@ void GifViewerScreen::Draw() {
     SDL_RenderCopy(Gfx::GetRenderer(), mFrames[mCurrentFrame], nullptr, &dst);
 
     SDL_RenderSetClipRect(Gfx::GetRenderer(), nullptr);
+
+    if (mPaths.size() > 1) {
+        DrawSideArrow(-1);
+        DrawSideArrow(1);
+    }
 
     // Frame counter + zoom
     char info[64];
@@ -297,7 +353,19 @@ void GifViewerScreen::ApplyPointer(Input& input) {
 }
 
 void GifViewerScreen::ApplyTouch(Input& input) {
-    if (!input.data.touchPressed || mLoadError || mFrames.empty()) {
+    if (!input.data.touchPressed) {
+        return;
+    }
+
+    if (mPaths.size() > 1) {
+        const int arrow = SideArrowAt(input.data.touchX, input.data.touchY);
+        if (arrow != 0) {
+            StepGif(arrow);
+            return;
+        }
+    }
+
+    if (mLoadError || mFrames.empty()) {
         return;
     }
 

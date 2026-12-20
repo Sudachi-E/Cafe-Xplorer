@@ -58,6 +58,9 @@ protected:
                              const char *leftHint, const char *centerHint, const char *rightHint,
                              int &highlightedHint, uint32_t &hintButton);
 
+    static int SideArrowAt(int touchX, int touchY);
+    static void DrawSideArrow(int direction, bool highlighted = false);
+
     static void DrawCenteredHints(const char *hint, int centerX, int y,
                                   int iconSize, int textSize);
 

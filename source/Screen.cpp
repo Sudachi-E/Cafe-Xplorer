@@ -348,6 +348,36 @@ bool Screen::ApplyHintTap(Input &input, Screen::HintButtonResolver resolve,
     return false;
 }
 
+int Screen::SideArrowAt(int touchX, int touchY) {
+    const int arrowY = static_cast<int>(Gfx::SCREEN_HEIGHT) / 2;
+    if (touchY < arrowY - 80 || touchY > arrowY + 80) {
+        return 0;
+    }
+    if (touchX < 200) {
+        return -1;
+    }
+    if (touchX > static_cast<int>(Gfx::SCREEN_WIDTH) - 200) {
+        return 1;
+    }
+    return 0;
+}
+
+void Screen::DrawSideArrow(int direction, bool highlighted) {
+    const int arrowW   = 120;
+    const int arrowH   = 160;
+    const int leftX    = 50;
+    const int arrowY   = static_cast<int>(Gfx::SCREEN_HEIGHT) / 2;
+    const int arrowX   = (direction < 0)
+                             ? leftX
+                             : static_cast<int>(Gfx::SCREEN_WIDTH) - leftX - arrowW;
+    const int arrowTop = arrowY - arrowH / 2;
+
+    Gfx::DrawRectRounded(arrowX, arrowTop, arrowW, arrowH, 18,
+                         highlighted ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    Gfx::Print(arrowX + arrowW / 2, arrowY, 56, Gfx::COLOR_TEXT,
+               (direction < 0) ? "<" : ">", Gfx::ALIGN_CENTER);
+}
+
 static bool QueryWifiLinkUp() {
     if (netconf_init() != 0) {
         return false;

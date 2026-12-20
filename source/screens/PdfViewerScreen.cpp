@@ -343,6 +343,10 @@ void PdfViewerScreen::Draw()
         drawBars();
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 28,
                    Gfx::COLOR_ALT_TEXT, "Rendering...", Gfx::ALIGN_CENTER);
+        if (!mAnnotateMode && mPageCount > 1) {
+            DrawSideArrow(-1);
+            DrawSideArrow(1);
+        }
         if (mPointerValid) {
             Gfx::DrawPointerCursor(mPointerX, mPointerY);
         }
@@ -378,6 +382,11 @@ void PdfViewerScreen::Draw()
     }
     Gfx::Print(sTopBarClockLeft - 30, 40, 26,
                Gfx::COLOR_TEXT, info, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+
+    if (!mAnnotateMode && mPageCount > 1) {
+        DrawSideArrow(-1);
+        DrawSideArrow(1);
+    }
 
     if (mAnnotateMode) {
         if (mPointerValid) {

@@ -8,7 +8,8 @@
 
 class GifViewerScreen : public Screen {
 public:
-    explicit GifViewerScreen(const std::string& gifPath);
+    explicit GifViewerScreen(const std::string& gifPath,
+                             const std::vector<std::string>& siblingPaths = {});
     ~GifViewerScreen() override;
 
     void Draw() override;
@@ -17,6 +18,8 @@ public:
     bool ShouldClose() const { return mShouldClose; }
 
 private:
+    void LoadGif();
+    void StepGif(int direction);
     void ApplyTouch(Input& input);
     void ApplyPointer(Input& input);
     void CalculateDisplayRect(SDL_Rect& rect);
@@ -46,6 +49,8 @@ private:
     bool mShouldClose;
     bool mLoadError;
     bool mBarsHidden;
+    std::vector<std::string> mPaths;
+    size_t mPathIndex;
 
     bool mPointerValid = false;
     int  mPointerX = 0;

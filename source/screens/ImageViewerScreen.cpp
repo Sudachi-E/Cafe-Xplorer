@@ -5,12 +5,20 @@
 #include <whb/log.h>
 #include <algorithm>
 
-ImageViewerScreen::ImageViewerScreen(const std::string& imagePath)
+ImageViewerScreen::ImageViewerScreen(const std::string& imagePath,
+                                     const std::vector<std::string>& siblingPaths)
     : mImagePath(imagePath), mTexture(nullptr), mImageWidth(0), mImageHeight(0),
       mZoom(1.0f), mOffsetX(0), mOffsetY(0), mShouldClose(false), mLoadError(false),
-      mBarsHidden(false) {
+      mBarsHidden(false), mPathIndex(0) {
 
-    WHBLogPrintf("Loading image: %s", imagePath.c_str());
+    mPaths = siblingPaths;
+    auto it = std::find(mPaths.begin(), mPaths.end(), imagePath);
+    if (it == mPaths.end()) {
+        mPaths.clear();
+        mPaths.push_back(imagePath);
+    } else {
+        mPathIndex = static_cast<size_t>(it - mPaths.begin());
+    }
 
     int imgFlags = IMG_INIT_PNG | IMG_INIT_JPG;
     if (!(IMG_Init(imgFlags) & imgFlags)) {
@@ -19,7 +27,28 @@ ImageViewerScreen::ImageViewerScreen(const std::string& imagePath)
         return;
     }
 
-    std::string realPath = PathConverter::ToRealPath(imagePath);
+    LoadImage();
+}
+
+void ImageViewerScreen::LoadImage() {
+    if (mTexture) {
+        SDL_DestroyTexture(mTexture);
+        mTexture = nullptr;
+    }
+    mImageWidth   = 0;
+    mImageHeight  = 0;
+    mZoom         = 1.0f;
+    mOffsetX      = 0.f;
+    mOffsetY      = 0.f;
+    mFitScale     = 1.0f;
+    mLoadError    = false;
+    mAnnotateMode = false;
+    mAnnotations.ClearStrokes();
+    Screen::SetTouchCursorVisible(true);
+
+    WHBLogPrintf("Loading image: %s", mImagePath.c_str());
+
+    std::string realPath = PathConverter::ToRealPath(mImagePath);
     SDL_Surface* surface = IMG_Load(realPath.c_str());
     if (!surface) {
         WHBLogPrintf("Failed to load image: %s", IMG_GetError());
@@ -50,7 +79,17 @@ ImageViewerScreen::ImageViewerScreen(const std::string& imagePath)
     mFitScale = (scaleX < scaleY) ? scaleX : scaleY;
 
     mAnnotations.SetDocumentSize(mImageWidth, mImageHeight);
-    mAnnotations.SetSourceDisplayPath(imagePath);
+    mAnnotations.SetSourceDisplayPath(mImagePath);
+}
+
+void ImageViewerScreen::StepImage(int direction) {
+    if (mPaths.size() < 2) {
+        return;
+    }
+    const size_t step = (direction < 0) ? mPaths.size() - 1 : 1;
+    mPathIndex = (mPathIndex + step) % mPaths.size();
+    mImagePath = mPaths[mPathIndex];
+    LoadImage();
 }
 
 ImageViewerScreen::~ImageViewerScreen() {
@@ -109,6 +148,10 @@ void ImageViewerScreen::Draw() {
     if (mLoadError) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
                    Gfx::COLOR_WHITE, "Failed to load image", Gfx::ALIGN_CENTER);
+        if (!mAnnotateMode && mPaths.size() > 1) {
+            DrawSideArrow(-1);
+            DrawSideArrow(1);
+        }
         if (mPointerValid) {
             Gfx::DrawPointerCursor(mPointerX, mPointerY);
         }
@@ -116,6 +159,10 @@ void ImageViewerScreen::Draw() {
     }
 
     if (!mTexture) {
+        if (!mAnnotateMode && mPaths.size() > 1) {
+            DrawSideArrow(-1);
+            DrawSideArrow(1);
+        }
         if (mPointerValid) {
             Gfx::DrawPointerCursor(mPointerX, mPointerY);
         }
@@ -134,6 +181,11 @@ void ImageViewerScreen::Draw() {
     mAnnotations.DrawOverlay(dstRect);
 
     SDL_RenderSetClipRect(Gfx::GetRenderer(), nullptr);
+
+    if (!mAnnotateMode && mPaths.size() > 1) {
+        DrawSideArrow(-1);
+        DrawSideArrow(1);
+    }
 
     if (mAnnotateMode && !mBarsHidden) {
         mAnnotations.DrawToolbar();
@@ -387,6 +439,14 @@ void ImageViewerScreen::ApplyTouch(Input &input) {
             }
         }
         return;
+    }
+
+    if (input.data.touchPressed && mPaths.size() > 1) {
+        const int arrow = SideArrowAt(input.data.touchX, input.data.touchY);
+        if (arrow != 0) {
+            StepImage(arrow);
+            return;
+        }
     }
 
     if (!input.data.touchPressed || mLoadError || !mTexture) {

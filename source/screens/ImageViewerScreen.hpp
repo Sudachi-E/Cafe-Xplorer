@@ -4,10 +4,12 @@
 #include "../utils/ui/AnnotationLayer.hpp"
 #include <SDL.h>
 #include <string>
+#include <vector>
 
 class ImageViewerScreen : public Screen {
 public:
-    explicit ImageViewerScreen(const std::string& imagePath);
+    explicit ImageViewerScreen(const std::string& imagePath,
+                               const std::vector<std::string>& siblingPaths = {});
     ~ImageViewerScreen() override;
     void Draw() override;
     bool Update(Input &input) override;
@@ -31,6 +33,8 @@ private:
     bool mShouldClose;
     bool mLoadError;
     bool mBarsHidden;
+    std::vector<std::string> mPaths;
+    size_t mPathIndex;
 
     AnnotationLayer mAnnotations;
     bool mAnnotateMode = false;
@@ -41,6 +45,8 @@ private:
     int      mPointerHint = -1;
     uint32_t mPointerHintButton = 0;
 
+    void LoadImage();
+    void StepImage(int direction);
     void ApplyTouch(Input &input);
     void ApplyPointer(Input &input);
     void ApplyPointerAnnotation(Input &input);

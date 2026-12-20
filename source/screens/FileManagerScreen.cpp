@@ -2411,10 +2411,22 @@ bool FileManagerScreen::Update(Input &input) {
                         mTextEditor = std::make_unique<TextEditorScreen>(entry.path);
                     }
                     else if (IsImageFile(entry.name)) {
-                        mImageViewer = std::make_unique<ImageViewerScreen>(entry.path);
+                        std::vector<std::string> paths;
+                        for (const auto& item : entries) {
+                            if (!item.isDirectory && IsImageFile(item.name)) {
+                                paths.push_back(item.path);
+                            }
+                        }
+                        mImageViewer = std::make_unique<ImageViewerScreen>(entry.path, paths);
                     }
                     else if (IsGifFile(entry.name)) {
-                        mGifViewer = std::make_unique<GifViewerScreen>(entry.path);
+                        std::vector<std::string> paths;
+                        for (const auto& item : entries) {
+                            if (!item.isDirectory && IsGifFile(item.name)) {
+                                paths.push_back(item.path);
+                            }
+                        }
+                        mGifViewer = std::make_unique<GifViewerScreen>(entry.path, paths);
                     }
                     else if (IsPdfFile(entry.name) || IsEpubFile(entry.name)) {
                         mPdfViewer = std::make_unique<PdfViewerScreen>(entry.path);
