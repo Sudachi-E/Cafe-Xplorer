@@ -25,7 +25,7 @@
 
 namespace {
 
-const std::string kCurrentVersion = "v3.1.0";
+const std::string kCurrentVersion = "v3.1.1";
 
 constexpr const char *kReleaseApiUrl =
     "https://api.github.com/repos/Sudachi-E/Cafe-Xplorer/releases/latest";

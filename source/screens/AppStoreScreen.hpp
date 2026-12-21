@@ -27,6 +27,7 @@ public:
 
     struct LoadJob;
     struct InstallJob;
+    struct ScanJob;
 
 private:
     enum class View { Grid, Detail };
@@ -184,6 +185,8 @@ private:
     static int  LoadThread(int arg, const char *argv[]);
     static int  InstallThread(int arg, const char *argv[]);
     static int  ImageThread(int arg, const char *argv[]);
+    static int  ScanThread(int arg, const char *argv[]);
+    static void StartInstalledScan();
     static void DownloadProgress(long long done, long long total);
 
     std::shared_ptr<LoadJob>    mLoad;
@@ -238,6 +241,7 @@ private:
     bool        mShouldClose;
 
     uint32_t    mListTime;
+    uint32_t    mInstalledVersion;
     bool        mInstalledSomething;
 
     std::string mLoadError;

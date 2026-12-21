@@ -41,6 +41,8 @@ constexpr const char *kInstalledDirReal = "fs:/vol/external01/wiiu/apps/Cafe-Xpl
 int gLeaveHintX = 0;
 int gLeaveHintW = 0;
 
+constexpr const char *kViewerHint = "Left/Right: Next  B: Back";
+
 uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Info" || label == "Choose" || label == "Install"
         || label == "Select") {
@@ -153,7 +155,7 @@ std::string TrimSpace(const std::string &text) {
     return text.substr(start, end - start);
 }
 
-std::string InstalledRecordPath(const std::string &packageName) {
+std::string SafePackageFile(const std::string &packageName, const char *extension) {
     std::string safe;
     for (const char c : packageName) {
         const unsigned char value = static_cast<unsigned char>(c);
@@ -165,7 +167,66 @@ std::string InstalledRecordPath(const std::string &packageName) {
     if (safe.empty()) {
         safe = "unknown";
     }
-    return std::string(kInstalledDirReal) + "/" + safe + ".txt";
+    return std::string(kInstalledDirReal) + "/" + safe + extension;
+}
+
+std::string InstalledRecordPath(const std::string &packageName) {
+    return SafePackageFile(packageName, ".txt");
+}
+
+std::string InstalledManifestPath(const std::string &packageName) {
+    return SafePackageFile(packageName, ".files");
+}
+
+// Reads the list of files that were unpacked for one package.
+std::vector<std::string> ReadInstalledManifest(const std::string &packageName) {
+    std::vector<std::string> files;
+    FILE *file = std::fopen(InstalledManifestPath(packageName).c_str(), "rb");
+    if (!file) {
+        return files;
+    }
+
+    std::string text;
+    char buffer[1024];
+    size_t count = 0;
+    while (text.size() < 1024 * 1024
+           && (count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        text.append(buffer, count);
+    }
+    std::fclose(file);
+
+    size_t start = 0;
+    while (start < text.size()) {
+        size_t end = text.find('\n', start);
+        if (end == std::string::npos) {
+            end = text.size();
+        }
+        const std::string line = TrimSpace(text.substr(start, end - start));
+        if (line.rfind("wiiu/", 0) == 0 && line.find("..") == std::string::npos) {
+            files.push_back(line);
+        }
+        start = end + 1;
+    }
+    return files;
+}
+
+void WriteInstalledManifest(const std::string &packageName,
+                            const std::vector<std::string> &files) {
+    mkdir(kInstalledDirReal, 0777);
+    FILE *file = std::fopen(InstalledManifestPath(packageName).c_str(), "wb");
+    if (!file) {
+        WHBLogPrintf("[store] could not save the file list of %s", packageName.c_str());
+        return;
+    }
+    for (const std::string &path : files) {
+        std::fwrite(path.c_str(), 1, path.size(), file);
+        std::fputc('\n', file);
+    }
+    std::fclose(file);
+}
+
+void RemoveInstalledManifest(const std::string &packageName) {
+    std::remove(InstalledManifestPath(packageName).c_str());
 }
 
 std::string ReadInstalledVersion(const std::string &packageName) {
@@ -243,6 +304,13 @@ struct AppStoreScreen::LoadJob {
     std::string                 error;
 };
 
+struct AppStoreScreen::ScanJob {
+    std::atomic<int>            stage{0};
+    std::vector<store::Package> packages;
+    std::vector<uint8_t>        installed;
+    std::vector<uint8_t>        update;
+};
+
 struct AppStoreScreen::InstallJob {
     std::atomic<int>      stage{0};
     std::atomic<int>      phase{0};
@@ -271,6 +339,8 @@ std::vector<uint8_t> sPrefetchInstalled;
 std::vector<uint8_t> sPrefetchUpdate;
 size_t               sInstalledScan     = 0;
 bool                 sInstalledScanDone = true;
+uint32_t             sInstalledScanVersion = 0;
+std::shared_ptr<AppStoreScreen::ScanJob> sScanJob;
 
 AppStoreScreen::InstallJob *sProgressJob = nullptr;
 
@@ -620,6 +690,30 @@ int AppStoreScreen::InstallThread(int arg, const char *[]) {
         return 0;
     }
 
+    std::vector<ArchiveExtractor::Entry> entries;
+    std::string listError;
+    if (ArchiveExtractor::List(kTempZipDisplay, entries, listError)) {
+        std::vector<std::string> manifest;
+        for (const auto &entry : entries) {
+            if (entry.isDirectory) {
+                continue;
+            }
+            std::string path = entry.path;
+            std::replace(path.begin(), path.end(), '\\', '/');
+            while (!path.empty() && path.front() == '/') {
+                path.erase(path.begin());
+            }
+            if (path.rfind("wiiu/", 0) != 0 || path.find("..") != std::string::npos) {
+                continue;
+            }
+            manifest.push_back(path);
+        }
+        WriteInstalledManifest(job->name, manifest);
+    } else {
+        WHBLogPrintf("[store] could not list the files of %s: %s", job->name.c_str(),
+                     listError.c_str());
+    }
+
     WriteInstalledVersion(job->name, job->version);
 
     job->stage = 1;
@@ -638,7 +732,7 @@ AppStoreScreen::AppStoreScreen()
       mSelected(0), mScroll(0), mDetail(0),
       mDetailScroll(0), mDetailScrollMax(0), mDetailColumn(0), mDetailButton(1),
       mShouldClose(false),
-      mListTime(0),
+      mListTime(0), mInstalledVersion(0),
       mInstalledSomething(false), mStatusUntil(0),
       mShowChangelog(false), mChangelogScroll(0), mChangelogScrollMax(0),
       mShowInstallError(false),
@@ -651,23 +745,15 @@ AppStoreScreen::AppStoreScreen()
     PollPrefetch();
     if (sPrefetchReady) {
         mPackages = sPrefetchList;
-        if (sInstalledScanDone && sPrefetchInstalled.size() == mPackages.size()
+        if (sPrefetchInstalled.size() == mPackages.size()
             && sPrefetchUpdate.size() == mPackages.size()) {
             mInstalled = sPrefetchInstalled;
             mUpdate    = sPrefetchUpdate;
         } else {
-            // Ends here
             mInstalled.assign(mPackages.size(), 0);
             mUpdate.assign(mPackages.size(), 0);
-            for (size_t i = 0; i < mPackages.size(); i++) {
-                mInstalled[i] = IsInstalled(mPackages[i]) ? 1 : 0;
-                mUpdate[i]    = (mInstalled[i] && HasUpdate(mPackages[i])) ? 1 : 0;
-            }
-            sPrefetchInstalled = mInstalled;
-            sPrefetchUpdate    = mUpdate;
-            sInstalledScan     = mPackages.size();
-            sInstalledScanDone = true;
         }
+        mInstalledVersion = sInstalledScanVersion;
         mListTime = sPrefetchTime;
         RebuildVisible();
         StartImageFetch();
@@ -800,54 +886,239 @@ static bool StartFileOf(const store::Package &package, std::string &path) {
     return path.rfind("wiiu/", 0) == 0 && path.size() > 5;
 }
 
-static std::string InstalledFolderOf(const store::Package &package) {
+static bool IsAppFileName(const std::string &name) {
+    std::string lower;
+    lower.reserve(name.size());
+    for (const char c : name) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".rpx") == 0)
+        || (lower.size() > 5 && lower.compare(lower.size() - 5, 5, ".wuhb") == 0);
+}
+
+static std::string SquashAppName(const std::string &text) {
+    std::string out;
+    for (const char c : text) {
+        const unsigned char value = static_cast<unsigned char>(c);
+        if (value == '-' || value == ' ' || value == '_' || value == '.') {
+            continue;
+        }
+        out.push_back(static_cast<char>(std::tolower(value)));
+    }
+    return out;
+}
+
+static const char *FolderAliasOf(const store::Package &package) {
+    static const char *const kAliases[][2] = {
+        {"SpotifyforWiiU", "spotify-wiiu"},
+        {"UfinAWiiUJFClient", "ufin"},
+        {"ftpiiu-cbhc", "fpiiu-cbhc"},
+    };
+    for (const auto &alias : kAliases) {
+        if (package.name == alias[0]) {
+            return alias[1];
+        }
+    }
+    return nullptr;
+}
+
+struct SharedFolderApp {
+    const char *package;
+    const char *folder;
+    const char *const *files;
+    size_t fileCount;
+};
+
+static const char *const kWupLegacyFiles[] = {
+    "meta.xml",
+    "icon.png",
+    "wup_installer_gx2.elf",
+};
+static const char *const kWupAromaFiles[] = {
+    "wup_installer_gx2.wuhb",
+};
+static const SharedFolderApp kSharedFolderApps[] = {
+    {"wup_installer_gx2", "wup_installer_gx2", kWupLegacyFiles, 3},
+    {"wup_installer_gx2_wuhb", "wup_installer_gx2", kWupAromaFiles, 1},
+};
+
+static const SharedFolderApp *SharedAppOf(const store::Package &package) {
+    for (const auto &app : kSharedFolderApps) {
+        if (package.name == app.package) {
+            return &app;
+        }
+    }
+    return nullptr;
+}
+
+struct InstalledAppEntry {
+    std::string                 name;
+    bool                        isFile = false;
+    const SharedFolderApp      *shared = nullptr;
+};
+
+static bool AppNamesMatch(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    const std::string &shorter = (a.size() < b.size()) ? a : b;
+    const std::string &longer  = (a.size() < b.size()) ? b : a;
+    return shorter.size() >= 4 && longer.rfind(shorter, 0) == 0;
+}
+
+static bool IsSharedDirectory(const std::string &relativeDir) {
+    return relativeDir == "wiiu"
+        || relativeDir == "wiiu/apps"
+        || relativeDir == "wiiu/themes"
+        || relativeDir == "wiiu/environments"
+        || relativeDir == "wiiu/environments/aroma"
+        || relativeDir == "wiiu/environments/aroma/plugins"
+        || relativeDir == "wiiu/environments/aroma/modules"
+        || relativeDir == "wiiu/environments/aroma/menus";
+}
+
+static void RemoveEmptyParents(const std::string &relativeFile) {
+    size_t slash = relativeFile.find_last_of('/');
+    while (slash != std::string::npos) {
+        const std::string dirRel = relativeFile.substr(0, slash);
+        if (!IsSharedDirectory(dirRel)) {
+            rmdir((std::string(kSdReal) + "/" + dirRel).c_str());
+        }
+        slash = dirRel.find_last_of('/');
+    }
+}
+
+static std::vector<std::string> FindLegacyPluginFiles(const store::Package &package) {
+    std::vector<std::string> found;
+    const std::string wantedName  = SquashAppName(package.name);
+    const std::string wantedTitle = SquashAppName(package.title);
+    if (wantedName.empty() && wantedTitle.empty()) {
+        return found;
+    }
+
+    static const char *const kDirs[] = {
+        "wiiu/environments/aroma/plugins",
+        "wiiu/environments/aroma/modules",
+    };
+    for (const char *rel : kDirs) {
+        const std::string real = std::string(kSdReal) + "/" + rel;
+        DIR *dir = opendir(real.c_str());
+        if (!dir) {
+            continue;
+        }
+        while (struct dirent *entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            if (name == "." || name == "..") {
+                continue;
+            }
+            struct stat info {};
+            if (stat((real + "/" + name).c_str(), &info) != 0 || S_ISDIR(info.st_mode)) {
+                continue;
+            }
+            const size_t dot  = name.find_last_of('.');
+            const std::string stem = SquashAppName(dot == std::string::npos ? name
+                                                                          : name.substr(0, dot));
+            if (AppNamesMatch(stem, wantedName) || AppNamesMatch(stem, wantedTitle)) {
+                found.push_back(std::string(rel) + "/" + name);
+            }
+        }
+        closedir(dir);
+    }
+    return found;
+}
+
+static InstalledAppEntry FindInstalledApp(const store::Package &package) {
     const std::string prefix = "wiiu/apps/";
+    const std::string appsDir = std::string(kSdReal) + "/wiiu/apps";
+
+    InstalledAppEntry result;
+
+    if (const SharedFolderApp *shared = SharedAppOf(package)) {
+        const std::string folderPath = appsDir + "/" + shared->folder;
+        for (size_t i = 0; i < shared->fileCount; i++) {
+            struct stat info {};
+            const std::string filePath = folderPath + "/" + shared->files[i];
+            if (stat(filePath.c_str(), &info) == 0 && !S_ISDIR(info.st_mode)) {
+                result.name   = shared->folder;
+                result.shared = shared;
+                break;
+            }
+        }
+        return result;
+    }
 
     std::string path;
     if (StartFileOf(package, path) && path.rfind(prefix, 0) == 0) {
         const std::string rest = path.substr(prefix.size());
         const size_t slash = rest.find('/');
-        if (slash == std::string::npos || slash == 0) {
-            return std::string();
+        if (slash == std::string::npos) {
+            if (!rest.empty()) {
+                result.name = rest;
+                result.isFile = true;
+            }
+            return result;
         }
-        return rest.substr(0, slash);
+        if (slash > 0) {
+            result.name = rest.substr(0, slash);
+        }
+        return result;
     }
 
-    const auto squash = [](const std::string &text) {
-        std::string out;
-        for (const char c : text) {
-            const unsigned char value = static_cast<unsigned char>(c);
-            if (value == '-' || value == ' ' || value == '_' || value == '.') {
-                continue;
-            }
-            out.push_back(static_cast<char>(std::tolower(value)));
-        }
-        return out;
+    const auto isFolder = [&appsDir](const std::string &name) {
+        struct stat info {};
+        const std::string full = appsDir + "/" + name;
+        return stat(full.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
     };
 
-    const std::string wanted = squash(package.name.empty() ? package.title : package.name);
-    if (wanted.empty()) {
-        return std::string();
+    if (const char *alias = FolderAliasOf(package); alias && isFolder(alias)) {
+        result.name = alias;
+        return result;
     }
 
-    const std::string appsDir = std::string(kSdReal) + "/wiiu/apps";
+    const std::string wantedName = SquashAppName(package.name);
+    const std::string wantedTitle = SquashAppName(package.title);
+    if (wantedName.empty() && wantedTitle.empty()) {
+        return result;
+    }
+
     DIR *dir = opendir(appsDir.c_str());
     if (!dir) {
-        return std::string();
+        return result;
     }
-    std::string found;
+
+    std::string flat;
     while (struct dirent *entry = readdir(dir)) {
         const std::string name = entry->d_name;
         if (name == "." || name == "..") {
             continue;
         }
-        if (squash(name) == wanted) {
-            found = name;
-            break;
+        if (isFolder(name)) {
+            const std::string squashed = SquashAppName(name);
+            if ((!wantedName.empty() && squashed == wantedName)
+                || (!wantedTitle.empty() && squashed == wantedTitle)) {
+                result.name = name;
+                closedir(dir);
+                return result;
+            }
+        } else if (flat.empty() && IsAppFileName(name)) {
+            const size_t dot = name.find_last_of('.');
+            const std::string stem = SquashAppName(name.substr(0, dot));
+            if ((!wantedName.empty() && stem == wantedName)
+                || (!wantedTitle.empty() && stem == wantedTitle)) {
+                flat = name;
+            }
         }
     }
     closedir(dir);
-    return found;
+
+    if (!flat.empty()) {
+        result.name = flat;
+        result.isFile = true;
+    }
+    return result;
 }
 
 std::string NormalizeVersion(const std::string &text) {
@@ -896,11 +1167,11 @@ std::string ReadXmlVersion(const std::string &path) {
 }
 
 std::string ReadInstalledMetaVersion(const store::Package &package) {
-    const std::string folder = InstalledFolderOf(package);
-    if (folder.empty()) {
+    const InstalledAppEntry app = FindInstalledApp(package);
+    if (app.name.empty() || app.isFile || app.shared) {
         return std::string();
     }
-    const std::string base = std::string(kSdReal) + "/wiiu/apps/" + folder + "/";
+    const std::string base = std::string(kSdReal) + "/wiiu/apps/" + app.name + "/";
     std::string version = ReadXmlVersion(base + "meta.xml");
     if (version.empty()) {
         version = ReadXmlVersion(base + "app.xml");
@@ -926,18 +1197,38 @@ bool AppStoreScreen::HasUpdate(const store::Package &package) {
 
 bool AppStoreScreen::IsInstalled(const store::Package &package) {
 
+    const std::vector<std::string> manifest = ReadInstalledManifest(package.name);
+    if (!manifest.empty()) {
+        for (const std::string &file : manifest) {
+            if (FileManager::PathExists(std::string(kSdDisplay) + "/" + file)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string path;
     if (StartFileOf(package, path)) {
         return FileManager::PathExists(std::string(kSdDisplay) + "/" + path);
     }
 
-    const std::string folder = InstalledFolderOf(package);
-    if (folder.empty()) {
+    const InstalledAppEntry app = FindInstalledApp(package);
+    if (app.name.empty()) {
+        if (!ReadInstalledVersion(package.name).empty()) {
+            for (const std::string &file : FindLegacyPluginFiles(package)) {
+                if (FileManager::PathExists(std::string(kSdDisplay) + "/" + file)) {
+                    return true;
+                }
+            }
+        }
         return false;
     }
     bool isDirectory = false;
-    return FileManager::PathExists(std::string(kSdDisplay) + "/wiiu/apps/" + folder, &isDirectory)
-        && isDirectory;
+    if (!FileManager::PathExists(std::string(kSdDisplay) + "/wiiu/apps/" + app.name,
+                                 &isDirectory)) {
+        return false;
+    }
+    return app.isFile ? !isDirectory : isDirectory;
 }
 
 static bool FindStartFile(const std::string &realDir, std::string &found) {
@@ -990,35 +1281,39 @@ static bool LaunchFileOf(const store::Package &package, std::string &path) {
     }
 
     std::string found;
-    const std::string folder = InstalledFolderOf(package);
-    if (!folder.empty()) {
-        const std::string base   = "wiiu/apps/" + folder;
+    const InstalledAppEntry app = FindInstalledApp(package);
+    if (!app.name.empty()) {
+        const std::string base   = "wiiu/apps/" + app.name;
         const std::string real   = std::string(kSdReal) + "/" + base;
-        std::string name;
-        if (FindStartFile(real, name)) {
-            found = base + "/" + name;
+        if (app.isFile) {
+            found = base;
         } else {
+            std::string name;
+            if (FindStartFile(real, name)) {
+                found = base + "/" + name;
+            } else {
 
-            std::string names;
-            if (DIR *dir = opendir(real.c_str())) {
-                int count = 0;
-                while (struct dirent *entry = readdir(dir)) {
-                    const std::string name = entry->d_name;
-                    if (name == "." || name == "..") {
-                        continue;
+                std::string names;
+                if (DIR *dir = opendir(real.c_str())) {
+                    int count = 0;
+                    while (struct dirent *entry = readdir(dir)) {
+                        const std::string name = entry->d_name;
+                        if (name == "." || name == "..") {
+                            continue;
+                        }
+                        if (count > 0) {
+                            names += ", ";
+                        }
+                        names += name;
+                        if (++count >= 8) {
+                            names += ", ...";
+                            break;
+                        }
                     }
-                    if (count > 0) {
-                        names += ", ";
-                    }
-                    names += name;
-                    if (++count >= 8) {
-                        names += ", ...";
-                        break;
-                    }
+                    closedir(dir);
                 }
-                closedir(dir);
+                WHBLogPrintf("[store] no start file: %s has [%s]", base.c_str(), names.c_str());
             }
-            WHBLogPrintf("[store] no start file: %s has [%s]", base.c_str(), names.c_str());
         }
     }
 
@@ -1169,7 +1464,29 @@ bool AppStoreScreen::CurrentUpdateAvailable() const {
     return mUpdate[index] != 0;
 }
 
+static bool SamePackageList(const std::vector<store::Package> &a,
+                           const std::vector<store::Package> &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (a[i].name != b[i].name || a[i].version != b[i].version) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void AppStoreScreen::RefreshInstalled() {
+    if (sPrefetchReady && SamePackageList(mPackages, sPrefetchList)
+        && sPrefetchInstalled.size() == mPackages.size()
+        && sPrefetchUpdate.size() == mPackages.size()) {
+        mInstalled = sPrefetchInstalled;
+        mUpdate    = sPrefetchUpdate;
+        mInstalledVersion = sInstalledScanVersion;
+        return;
+    }
+
     mInstalled.assign(mPackages.size(), 0);
     mUpdate.assign(mPackages.size(), 0);
     for (size_t i = 0; i < mPackages.size(); i++) {
@@ -1182,7 +1499,9 @@ void AppStoreScreen::RefreshInstalled() {
         sPrefetchUpdate    = mUpdate;
         sInstalledScan     = mInstalled.size();
         sInstalledScanDone = true;
+        sInstalledScanVersion++;
     }
+    mInstalledVersion = sInstalledScanVersion;
 }
 
 void AppStoreScreen::RebuildVisible() {
@@ -1339,6 +1658,8 @@ void AppStoreScreen::PollPrefetch() {
         sPrefetchUpdate.assign(sPrefetchList.size(), 0);
         sInstalledScan     = 0;
         sInstalledScanDone = sPrefetchList.empty();
+        sInstalledScanVersion++;
+        StartInstalledScan();
         WHBLogPrintf("[store] preloaded %d packages", static_cast<int>(sPrefetchList.size()));
     } else {
         sPrefetchError   = sPrefetchJob->error;
@@ -1348,26 +1669,73 @@ void AppStoreScreen::PollPrefetch() {
     sPrefetchJob.reset();
 }
 
-void AppStoreScreen::ScanInstalled() {
-    if (!sPrefetchReady || sInstalledScanDone
-        || sPrefetchInstalled.size() != sPrefetchList.size()) {
+int AppStoreScreen::ScanThread(int arg, const char *[]) {
+    std::shared_ptr<ScanJob> job = TakeJob<ScanJob>(arg);
+    if (!job) {
+        return 0;
+    }
+
+    job->installed.assign(job->packages.size(), 0);
+    job->update.assign(job->packages.size(), 0);
+    for (size_t i = 0; i < job->packages.size(); i++) {
+        const bool installed = IsInstalled(job->packages[i]);
+        job->installed[i] = installed ? 1 : 0;
+        job->update[i] = (installed && HasUpdate(job->packages[i])) ? 1 : 0;
+        usleep(1000);
+    }
+    job->stage = 1;
+    return 0;
+}
+
+void AppStoreScreen::StartInstalledScan() {
+    sScanJob.reset();
+    if (sPrefetchList.empty()) {
+        sInstalledScanDone = true;
         return;
     }
 
-    constexpr size_t kPerCall = 4;
-    for (size_t step = 0; step < kPerCall && sInstalledScan < sPrefetchList.size(); step++) {
-        const bool installed = IsInstalled(sPrefetchList[sInstalledScan]);
-        sPrefetchInstalled[sInstalledScan] = installed ? 1 : 0;
-        if (sInstalledScan < sPrefetchUpdate.size()) {
-            sPrefetchUpdate[sInstalledScan] =
-                (installed && HasUpdate(sPrefetchList[sInstalledScan])) ? 1 : 0;
-        }
-        sInstalledScan++;
+    auto job = std::make_shared<ScanJob>();
+    job->packages = sPrefetchList;
+    sScanJob = job;
+
+    auto *holder = new std::shared_ptr<ScanJob>(job);
+    struct ScanSlot {
+        OSThread thread;
+        alignas(16) uint8_t stack[128 * 1024];
+    };
+    static ScanSlot slots[2];
+    static int      next = 0;
+    ScanSlot       &slot = slots[next];
+    next = (next + 1) % 2;
+    if (!OSCreateThread(&slot.thread, &AppStoreScreen::ScanThread,
+                        static_cast<int>(reinterpret_cast<intptr_t>(holder)), nullptr,
+                        slot.stack + sizeof(slot.stack), sizeof(slot.stack), 20,
+                        OS_THREAD_ATTRIB_DETACHED)) {
+        delete holder;
+        sScanJob.reset();
+        sInstalledScanDone = true;
+        WHBLogPrintf("[store] could not start the installed scan");
+        return;
+    }
+    OSResumeThread(&slot.thread);
+}
+
+void AppStoreScreen::ScanInstalled() {
+    if (!sScanJob || sScanJob->stage.load() == 0) {
+        return;
     }
 
-    if (sInstalledScan >= sPrefetchList.size()) {
+    if (sScanJob->installed.size() == sPrefetchList.size()
+        && sScanJob->update.size() == sPrefetchList.size()) {
+        sPrefetchInstalled = std::move(sScanJob->installed);
+        sPrefetchUpdate    = std::move(sScanJob->update);
+        sInstalledScan     = sPrefetchList.size();
         sInstalledScanDone = true;
+        sInstalledScanVersion++;
+        WHBLogPrintf("[store] scanned %d installed packages",
+                     static_cast<int>(sPrefetchList.size()));
     }
+    sScanJob.reset();
 }
 
 void AppStoreScreen::BeginInstall() {
@@ -1404,6 +1772,7 @@ void AppStoreScreen::PollJobs() {
 
     Prefetch();
     PollPrefetch();
+    ScanInstalled();
 
     const bool followingPrefetch = mLoad && sPrefetchJob && mLoad == sPrefetchJob;
     if (followingPrefetch) {
@@ -1460,6 +1829,7 @@ void AppStoreScreen::PollJobs() {
                 shownName = shown->name;
             }
 
+            sScanJob.reset();
             RefreshInstalled();
 
             LaunchFileCache().clear();
@@ -1510,6 +1880,46 @@ void AppStoreScreen::PollJobs() {
 
     if (sPrefetchReady && !mLoad && sPrefetchTime != mListTime) {
         ApplyNewList();
+    }
+
+    if (mInstalledVersion != sInstalledScanVersion && sPrefetchReady
+        && SamePackageList(mPackages, sPrefetchList)
+        && sPrefetchInstalled.size() == mPackages.size()
+        && sPrefetchUpdate.size() == mPackages.size()) {
+        std::string chosenName;
+        if (const store::Package *package = CurrentPackage()) {
+            chosenName = package->name;
+        }
+        std::string detailName;
+        if (mView == View::Detail && mDetail < mPackages.size()) {
+            detailName = mPackages[mDetail].name;
+        }
+        mInstalled = sPrefetchInstalled;
+        mUpdate    = sPrefetchUpdate;
+        mInstalledVersion = sInstalledScanVersion;
+        RebuildVisible();
+        StartImageFetch();
+        if (!chosenName.empty()) {
+            for (size_t i = 0; i < mVisible.size(); i++) {
+                if (mPackages[mVisible[i]].name == chosenName) {
+                    mSelected = i;
+                    break;
+                }
+            }
+        }
+        EnsureVisible();
+        if (mView == View::Detail) {
+            size_t found = mPackages.size();
+            for (size_t i = 0; i < mPackages.size(); i++) {
+                if (mPackages[i].name == detailName) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found < mPackages.size()) {
+                mDetail = found;
+            }
+        }
     }
 
     TrimPictures();
@@ -1867,6 +2277,13 @@ void AppStoreScreen::ApplyPointer(Input &input) {
 void AppStoreScreen::ApplyTouch(Input &input) {
 
     if (mShowChangelog) {
+        if (mHintTapSent) {
+            mTouchTracking = false;
+            if (!input.data.touched && !input.data.touchPressed) {
+                mHintTapSent = false;
+            }
+            return;
+        }
         if (!input.data.touched && !input.data.touchPressed) {
             if (mTouchTracking) {
                 mTouchTracking  = false;
@@ -1958,16 +2375,15 @@ void AppStoreScreen::ApplyTouch(Input &input) {
                 return;
             }
         }
-        input.data.buttons_d |= Input::BUTTON_B;
+        if (ApplyHintTap(input, HintButtonForLabel, kViewerHint, "", "", mPointerHint,
+                         mPointerHintButton)) {
+            mHintTapSent = true;
+        }
         return;
     }
 
     if (mOptionsOpen) {
-
-        if (input.data.touched && !mHintTapSent) {
-            input.data.touchPressed = true;
-        }
-        if (!input.data.touchPressed) {
+        if (!input.data.touchPressed || mHintTapSent) {
             return;
         }
         mTouchTracking = false;
@@ -2153,11 +2569,15 @@ void AppStoreScreen::ApplyTouch(Input &input) {
         }
 
         const DetailLayout layout = GetDetailLayout(*package);
-        for (int shot = 1; shot <= ShotCount(*package); shot++) {
-            const SDL_Rect box = ShotRect(layout, shot);
-            if (tx >= box.x && tx < box.x + box.w && ty >= box.y && ty < box.y + box.h) {
-                mTouchTapShot = shot;
-                return;
+        const bool inContent = tx >= layout.contentX && tx < layout.contentX + layout.contentW
+                               && ty >= layout.contentY && ty < layout.contentY + layout.contentH;
+        if (inContent) {
+            for (int shot = 1; shot <= ShotCount(*package); shot++) {
+                const SDL_Rect box = ShotRect(layout, shot);
+                if (tx >= box.x && tx < box.x + box.w && ty >= box.y && ty < box.y + box.h) {
+                    mTouchTapShot = shot;
+                    return;
+                }
             }
         }
         return;
@@ -2251,7 +2671,7 @@ void AppStoreScreen::DrawViewer() {
                          (mPointerArrow == 1) ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
     Gfx::Print(rightX + arrowW / 2, arrowY, 56, Gfx::COLOR_TEXT, ">", Gfx::ALIGN_CENTER);
 
-    DrawBottomBar("Left/Right: Next  B: Back", "", "", mPointerHint);
+    DrawBottomBar(kViewerHint, "", "", mPointerHint);
 }
 
 AppStoreScreen::DetailButtons AppStoreScreen::GetDetailButtons(const store::Package &package,
@@ -2440,30 +2860,108 @@ void AppStoreScreen::PerformUninstall() {
         return;
     }
 
-    const std::string folder = InstalledFolderOf(*package);
-    if (folder.empty()) {
-        WHBLogPrintf("[store] uninstall failed: unknown app folder");
-        mInstallError     = "The app folder is unknown, so nothing was deleted.";
+    const size_t index      = CurrentPackageIndex();
+    const std::string title = package->title;
+
+    const auto failed = [this](const char *reason, const char *message) {
+        WHBLogPrintf("[store] uninstall failed: %s", reason);
+        mInstallError     = message;
         mErrorTitle       = "The uninstall failed.";
         mShowInstallError = true;
-        return;
+    };
+
+    const std::vector<std::string> manifest = ReadInstalledManifest(package->name);
+    if (!manifest.empty()) {
+        bool failedAny = false;
+        for (const std::string &file : manifest) {
+            const std::string full = std::string(kSdReal) + "/" + file;
+            struct stat info {};
+            if (stat(full.c_str(), &info) != 0) {
+                continue;
+            }
+            if (::remove(full.c_str()) != 0) {
+                WHBLogPrintf("[store] could not delete %s", full.c_str());
+                failedAny = true;
+                continue;
+            }
+            RemoveEmptyParents(file);
+        }
+        if (failedAny) {
+            failed(package->name.c_str(), "The app could not be deleted.");
+            return;
+        }
+        WHBLogPrintf("[store] removed files of %s", package->name.c_str());
+    } else {
+        const InstalledAppEntry app = FindInstalledApp(*package);
+        std::vector<std::string> pluginFiles;
+        if (app.name.empty() && !ReadInstalledVersion(package->name).empty()) {
+            for (const std::string &file : FindLegacyPluginFiles(*package)) {
+                struct stat info {};
+                if (stat((std::string(kSdReal) + "/" + file).c_str(), &info) == 0) {
+                    pluginFiles.push_back(file);
+                }
+            }
+        }
+        if (app.name.empty() && pluginFiles.empty()) {
+            failed("app not found",
+                   "The app could not be found on the SD card, so nothing was deleted.");
+            return;
+        }
+
+        bool removed = true;
+        if (!app.name.empty()) {
+            const std::string realPath = std::string(kSdReal) + "/wiiu/apps/" + app.name;
+            if (app.shared) {
+                bool removedAny = false;
+                bool failedFile = false;
+                for (size_t i = 0; i < app.shared->fileCount; i++) {
+                    const std::string filePath = realPath + "/" + app.shared->files[i];
+                    struct stat info {};
+                    if (stat(filePath.c_str(), &info) != 0) {
+                        continue;
+                    }
+                    if (::remove(filePath.c_str()) == 0) {
+                        removedAny = true;
+                    } else {
+                        failedFile = true;
+                    }
+                }
+                if (!failedFile) {
+                    rmdir(realPath.c_str());
+                    removed = removedAny;
+                } else {
+                    removed = false;
+                }
+            } else if (app.isFile) {
+                removed = (std::remove(realPath.c_str()) == 0);
+            } else {
+                removed = RemoveFolder(realPath);
+            }
+            if (removed) {
+                WHBLogPrintf("[store] removed %s", realPath.c_str());
+            }
+        }
+
+        bool failedPlugin = false;
+        for (const std::string &file : pluginFiles) {
+            const std::string full = std::string(kSdReal) + "/" + file;
+            if (::remove(full.c_str()) == 0) {
+                RemoveEmptyParents(file);
+                WHBLogPrintf("[store] removed %s", full.c_str());
+            } else {
+                failedPlugin = true;
+            }
+        }
+        if (!removed || failedPlugin) {
+            failed(package->name.c_str(), "The app could not be deleted.");
+            return;
+        }
     }
 
-    const size_t index          = CurrentPackageIndex();
-    const std::string title     = package->title;
-    const std::string realPath  = std::string(kSdReal) + "/wiiu/apps/" + folder;
-
-    if (!RemoveFolder(realPath)) {
-        WHBLogPrintf("[store] uninstall failed: %s", realPath.c_str());
-        mInstallError     = "The app folder could not be deleted.";
-        mErrorTitle       = "The uninstall failed.";
-        mShowInstallError = true;
-        return;
-    }
-    WHBLogPrintf("[store] removed %s", realPath.c_str());
-
+    sScanJob.reset();
     LaunchFileCache().clear();
 
+    RemoveInstalledManifest(package->name);
     RemoveInstalledVersion(package->name);
     if (index < mInstalled.size()) {
         mInstalled[index] = 0;
