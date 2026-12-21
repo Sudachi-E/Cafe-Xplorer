@@ -121,4 +121,6 @@ Copy `Café-Xplorer.wuhb` or `.rpx` to `sd:/wiiu/apps/`
 - [@wiiu-env](https://github.com/wiiu-env) for [libntfs](https://github.com/wiiu-env/libntfs) for NTFS support
 - [RARLab](https://www.rarlab.com) for [UnRAR](https://www.rarlab.com/rar_add.htm) for reading RAR archives
 - [zlib](https://zlib.net) by Jean-loup Gailly and Mark Adler for ZIP compression and decompression
+- [hb-appstore](https://github.com/fortheusers/hb-appstore)
 - [CoffeeFlix](https://github.com/Roastedd/CoffeeFlix) by [@Roastedd](https://github.com/Roastedd) for patched SDL2 / FFmpeg build
+- Everyone whos contributed to [wiiubrew](https://wiiubrew.org/wiki/Main_Page) which helped with researching

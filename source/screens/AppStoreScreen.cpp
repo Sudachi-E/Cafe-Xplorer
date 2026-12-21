@@ -256,6 +256,90 @@ void RemoveInstalledVersion(const std::string &packageName) {
     std::remove(InstalledRecordPath(packageName).c_str());
 }
 
+std::string OfficialPackageDir(const std::string &packageName) {
+    if (packageName.empty() || packageName == "." || packageName == ".."
+        || packageName.find('/') != std::string::npos
+        || packageName.find('\\') != std::string::npos
+        || packageName.find("..") != std::string::npos) {
+        return std::string();
+    }
+    return std::string(kSdReal) + "/wiiu/apps/appstore/.get/packages/" + packageName;
+}
+
+std::string JsonInfoVersion(const std::string &text) {
+    const std::string key = "\"version\"";
+    size_t pos = 0;
+    while ((pos = text.find(key, pos)) != std::string::npos) {
+        size_t i = pos + key.size();
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r'
+                                   || text[i] == '\n')) {
+            i++;
+        }
+        if (i >= text.size() || text[i] != ':') {
+            pos += key.size();
+            continue;
+        }
+        i++;
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r'
+                                   || text[i] == '\n')) {
+            i++;
+        }
+        if (i >= text.size() || text[i] != '"') {
+            pos += key.size();
+            continue;
+        }
+        std::string value;
+        for (i++; i < text.size(); i++) {
+            const char c = text[i];
+            if (c == '"') {
+                return value;
+            }
+            if (c == '\\' && i + 1 < text.size()) {
+                i++;
+                const char e = text[i];
+                if (e == 'n') value.push_back('\n');
+                else if (e == 'r') value.push_back('\r');
+                else if (e == 't') value.push_back('\t');
+                else value.push_back(e);
+            } else {
+                value.push_back(c);
+            }
+        }
+        return std::string();
+    }
+    return std::string();
+}
+
+std::string ReadInstalledInfoVersion(const std::string &packageName) {
+    const std::string dir = OfficialPackageDir(packageName);
+    if (dir.empty()) {
+        return std::string();
+    }
+    FILE *file = std::fopen((dir + "/info.json").c_str(), "rb");
+    if (!file) {
+        return std::string();
+    }
+    std::string text;
+    char        buffer[1024];
+    size_t      count = 0;
+    while (text.size() < 64 * 1024
+           && (count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        text.append(buffer, count);
+    }
+    std::fclose(file);
+    return TrimSpace(JsonInfoVersion(text));
+}
+
+void RemoveOfficialPackageInfo(const std::string &packageName) {
+    const std::string dir = OfficialPackageDir(packageName);
+    if (dir.empty()) {
+        return;
+    }
+    std::remove((dir + "/info.json").c_str());
+    std::remove((dir + "/manifest.install").c_str());
+    rmdir(dir.c_str());
+}
+
 bool HasChangelogText(const std::string &text) {
     const std::string trimmed = TrimSpace(text);
     if (trimmed.empty()) {
@@ -679,6 +763,10 @@ int AppStoreScreen::InstallThread(int arg, const char *[]) {
 
     auto filter = [](const std::string &name) { return name.rfind("wiiu/", 0) == 0; };
 
+    std::vector<ArchiveExtractor::Entry> entries;
+    std::string listError;
+    const bool listed = ArchiveExtractor::List(kTempZipDisplay, entries, listError);
+
     std::string extractError;
     const bool extracted = ArchiveExtractor::Extract(kTempZipDisplay, kSdDisplay, progress,
                                                      extractError, filter);
@@ -690,9 +778,7 @@ int AppStoreScreen::InstallThread(int arg, const char *[]) {
         return 0;
     }
 
-    std::vector<ArchiveExtractor::Entry> entries;
-    std::string listError;
-    if (ArchiveExtractor::List(kTempZipDisplay, entries, listError)) {
+    if (listed) {
         std::vector<std::string> manifest;
         for (const auto &entry : entries) {
             if (entry.isDirectory) {
@@ -732,7 +818,7 @@ AppStoreScreen::AppStoreScreen()
       mSelected(0), mScroll(0), mDetail(0),
       mDetailScroll(0), mDetailScrollMax(0), mDetailColumn(0), mDetailButton(1),
       mShouldClose(false),
-      mListTime(0), mInstalledVersion(0),
+      mListTime(0), mInstalledVersion(0), mWaitingScan(false),
       mInstalledSomething(false), mStatusUntil(0),
       mShowChangelog(false), mChangelogScroll(0), mChangelogScrollMax(0),
       mShowInstallError(false),
@@ -745,18 +831,20 @@ AppStoreScreen::AppStoreScreen()
     PollPrefetch();
     if (sPrefetchReady) {
         mPackages = sPrefetchList;
-        if (sPrefetchInstalled.size() == mPackages.size()
+        mInstalledVersion = sInstalledScanVersion;
+        mListTime = sPrefetchTime;
+        if (sInstalledScanDone && sPrefetchInstalled.size() == mPackages.size()
             && sPrefetchUpdate.size() == mPackages.size()) {
             mInstalled = sPrefetchInstalled;
             mUpdate    = sPrefetchUpdate;
+            mWaitingScan = false;
+            RebuildVisible();
+            StartImageFetch();
         } else {
             mInstalled.assign(mPackages.size(), 0);
             mUpdate.assign(mPackages.size(), 0);
+            mWaitingScan = true;
         }
-        mInstalledVersion = sInstalledScanVersion;
-        mListTime = sPrefetchTime;
-        RebuildVisible();
-        StartImageFetch();
     } else if (sPrefetchJob) {
         mLoad = sPrefetchJob;
     } else {
@@ -1185,9 +1273,12 @@ bool AppStoreScreen::HasUpdate(const store::Package &package) {
         return false;
     }
 
-    std::string installed = ReadInstalledMetaVersion(package);
+    std::string installed = NormalizeVersion(ReadInstalledInfoVersion(package.name));
     if (installed.empty()) {
         installed = NormalizeVersion(ReadInstalledVersion(package.name));
+    }
+    if (installed.empty()) {
+        installed = ReadInstalledMetaVersion(package);
     }
     if (installed.empty()) {
         return false;
@@ -1481,12 +1572,21 @@ void AppStoreScreen::RefreshInstalled() {
     if (sPrefetchReady && SamePackageList(mPackages, sPrefetchList)
         && sPrefetchInstalled.size() == mPackages.size()
         && sPrefetchUpdate.size() == mPackages.size()) {
+        if (!sInstalledScanDone) {
+            mInstalled.assign(mPackages.size(), 0);
+            mUpdate.assign(mPackages.size(), 0);
+            mInstalledVersion = sInstalledScanVersion;
+            mWaitingScan = true;
+            return;
+        }
         mInstalled = sPrefetchInstalled;
         mUpdate    = sPrefetchUpdate;
         mInstalledVersion = sInstalledScanVersion;
+        mWaitingScan = false;
         return;
     }
 
+    mWaitingScan = false;
     mInstalled.assign(mPackages.size(), 0);
     mUpdate.assign(mPackages.size(), 0);
     for (size_t i = 0; i < mPackages.size(); i++) {
@@ -1520,6 +1620,11 @@ void AppStoreScreen::RebuildVisible() {
     const auto less = [this](size_t lhsIndex, size_t rhsIndex) {
         const store::Package &lhs = mPackages[lhsIndex];
         const store::Package &rhs = mPackages[rhsIndex];
+        const bool lhsUpdate = (lhsIndex < mUpdate.size()) && mUpdate[lhsIndex] != 0;
+        const bool rhsUpdate = (rhsIndex < mUpdate.size()) && mUpdate[rhsIndex] != 0;
+        if (lhsUpdate != rhsUpdate) {
+            return lhsUpdate;
+        }
         const bool lhsInstalled = (lhsIndex < mInstalled.size()) && mInstalled[lhsIndex] != 0;
         const bool rhsInstalled = (rhsIndex < mInstalled.size()) && mInstalled[rhsIndex] != 0;
         if (lhsInstalled != rhsInstalled) {
@@ -1897,6 +2002,7 @@ void AppStoreScreen::PollJobs() {
         mInstalled = sPrefetchInstalled;
         mUpdate    = sPrefetchUpdate;
         mInstalledVersion = sInstalledScanVersion;
+        mWaitingScan = false;
         RebuildVisible();
         StartImageFetch();
         if (!chosenName.empty()) {
@@ -2963,6 +3069,7 @@ void AppStoreScreen::PerformUninstall() {
 
     RemoveInstalledManifest(package->name);
     RemoveInstalledVersion(package->name);
+    RemoveOfficialPackageInfo(package->name);
     if (index < mInstalled.size()) {
         mInstalled[index] = 0;
     }
@@ -3400,7 +3507,7 @@ void AppStoreScreen::DrawLeaveHint(const char *title) {
 }
 
 const char *AppStoreScreen::BottomBarLeftHint() const {
-    if (mLoad) {
+    if (mLoad || mWaitingScan) {
         return "";
     }
     if (!mLoadError.empty()) {
@@ -3437,7 +3544,7 @@ const char *AppStoreScreen::BottomBarRightHint() const {
 void AppStoreScreen::Draw() {
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
 
-    if (mLoad) {
+    if (mLoad || mWaitingScan) {
         DrawTopBar("App Store", "Loading...");
         DrawLeaveHint("App Store");
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 40, 38, Gfx::COLOR_TEXT,
@@ -3718,7 +3825,7 @@ bool AppStoreScreen::Update(Input &input) {
         return true;
     }
 
-    if (mLoad) {
+    if (mLoad || mWaitingScan) {
         return true;
     }
 

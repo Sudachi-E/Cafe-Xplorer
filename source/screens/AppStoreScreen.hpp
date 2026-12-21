@@ -242,6 +242,7 @@ private:
 
     uint32_t    mListTime;
     uint32_t    mInstalledVersion;
+    bool        mWaitingScan;
     bool        mInstalledSomething;
 
     std::string mLoadError;
