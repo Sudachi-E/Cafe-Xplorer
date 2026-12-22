@@ -1856,17 +1856,47 @@ bool FileManagerScreen::Update(Input &input) {
             CloseHomebrewView();
             return true;
         }
-        if (input.data.buttons_d & Input::BUTTON_LEFT) {
-            MoveHomebrewSelection(-1, 0);
+        uint32_t now = SDL_GetTicks();
+        float dt = (mLastUpdateTick > 0) ? (now - mLastUpdateTick) / 1000.0f : 0.016f;
+        if (dt > 0.1f) {
+            dt = 0.1f;
         }
-        if (input.data.buttons_d & Input::BUTTON_RIGHT) {
-            MoveHomebrewSelection(1, 0);
+        mLastUpdateTick = now;
+
+        constexpr uint32_t kHomeDirections = Input::BUTTON_LEFT | Input::BUTTON_RIGHT |
+                                             Input::BUTTON_UP | Input::BUTTON_DOWN;
+        const uint32_t pressed = input.data.buttons_d & kHomeDirections;
+        const uint32_t held    = input.data.buttons_h & kHomeDirections;
+        int moveX = 0;
+        int moveY = 0;
+        if (pressed != 0) {
+            if (pressed & Input::BUTTON_LEFT)       moveX = -1;
+            else if (pressed & Input::BUTTON_RIGHT) moveX = 1;
+            else if (pressed & Input::BUTTON_UP)    moveY = -1;
+            else if (pressed & Input::BUTTON_DOWN)  moveY = 1;
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+        } else if (held != 0) {
+            mHoldTimer += dt;
+            if (mHoldTimer >= 0.3f) {
+                const float interval = (mHoldTimer < 1.5f) ? 0.12f : 0.04f;
+                mRepeatAccum += dt;
+                if (mRepeatAccum >= interval) {
+                    mRepeatAccum -= interval;
+                    if (held & Input::BUTTON_LEFT)       moveX = -1;
+                    else if (held & Input::BUTTON_RIGHT) moveX = 1;
+                    else if (held & Input::BUTTON_UP)    moveY = -1;
+                    else if (held & Input::BUTTON_DOWN)  moveY = 1;
+                }
+            }
+        } else {
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
         }
-        if (input.data.buttons_d & Input::BUTTON_UP) {
-            MoveHomebrewSelection(0, -1);
-        }
-        if (input.data.buttons_d & Input::BUTTON_DOWN) {
-            MoveHomebrewSelection(0, 1);
+        if (moveX != 0) {
+            MoveHomebrewSelection(moveX, 0);
+        } else if (moveY != 0) {
+            MoveHomebrewSelection(0, moveY);
         }
         if (input.data.buttons_d & Input::BUTTON_A) {
             if (mHomebrewSelected < mHomebrewItems.size()) {

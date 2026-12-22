@@ -1,5 +1,3 @@
-// This was a pain to implement as it's my first time doing something like this, but what's done is done... except my sanity... hope it works
-
 #include "UpdateChecker.hpp"
 
 #include "../../Gfx.hpp"
@@ -25,7 +23,7 @@
 
 namespace {
 
-const std::string kCurrentVersion = "v3.1.1";
+const std::string kCurrentVersion = "V3.1.1";
 
 constexpr const char *kReleaseApiUrl =
     "https://api.github.com/repos/Sudachi-E/Cafe-Xplorer/releases/latest";
@@ -386,6 +384,8 @@ bool FindReleaseAsset(const std::string &json, const std::string &name,
     return false;
 }
 
+std::string DetectInstalledVersion();
+
 bool FetchLatestRelease(UpdateInfo &info, std::string &error, int attempts,
                         long timeoutSeconds) {
     const int maxAttempts = (attempts < 1) ? 1 : attempts;
@@ -432,8 +432,10 @@ bool FetchLatestRelease(UpdateInfo &info, std::string &error, int attempts,
         WHBLogPrintf("[Update] the release has no %s asset", kBundleName);
     }
 
-    info.available =
-        !info.latestVersion.empty() && IsNewer(info.latestVersion, kCurrentVersion);
+    const std::string installedVersion = UpdateChecker::CurrentVersion();
+    info.currentVersion                = installedVersion;
+    info.available = !info.latestVersion.empty() &&
+                     IsNewer(info.latestVersion, installedVersion);
     info.succeeded = true;
     return true;
 }
@@ -497,6 +499,77 @@ std::string TargetPath() {
 
     mkdir((root + kAppFolder).c_str(), 0777);
     return inFolder;
+}
+
+bool ReadVersionMarker(const std::string &target, std::string &version) {
+    struct stat bundle;
+    if (stat(target.c_str(), &bundle) != 0) {
+        return false;
+    }
+
+    const std::string marker = target + ".version";
+    FILE *file = fopen(marker.c_str(), "rb");
+    if (!file) {
+        return false;
+    }
+
+    char tag[128] = {0};
+    long long size = 0;
+    long long mtime = 0;
+    const bool readOk =
+        fgets(tag, sizeof(tag), file) != nullptr &&
+        fscanf(file, "%lld %lld", &size, &mtime) == 2;
+    fclose(file);
+    if (!readOk) {
+        return false;
+    }
+
+    std::string value(tag);
+    while (!value.empty() &&
+           (value.back() == '\n' || value.back() == '\r' || value.back() == ' ')) {
+        value.pop_back();
+    }
+    if (value.empty()) {
+        return false;
+    }
+    if (size != static_cast<long long>(bundle.st_size) ||
+        mtime != static_cast<long long>(bundle.st_mtime)) {
+        WHBLogPrintf("[Update] version marker is for another bundle; ignoring it");
+        return false;
+    }
+    version = value;
+    return true;
+}
+
+void WriteVersionMarker(const std::string &target, const std::string &version) {
+    struct stat bundle;
+    if (stat(target.c_str(), &bundle) != 0) {
+        WHBLogPrintf("[Update] could not read the new bundle's details");
+        return;
+    }
+
+    const std::string marker = target + ".version";
+    FILE *file = fopen(marker.c_str(), "wb");
+    if (!file) {
+        WHBLogPrintf("[Update] could not save the installed version");
+        return;
+    }
+    fprintf(file, "%s\n%lld %lld\n", version.c_str(),
+            static_cast<long long>(bundle.st_size),
+            static_cast<long long>(bundle.st_mtime));
+    fclose(file);
+    WHBLogPrintf("[Update] installed version saved: %s", version.c_str());
+}
+
+std::string DetectInstalledVersion() {
+    const std::string target = TargetPath();
+    std::string version;
+    if (ReadVersionMarker(target, version)) {
+        WHBLogPrintf("[Update] installed version is %s (from the last install)",
+                     version.c_str());
+        return version;
+    }
+    return kCurrentVersion;
 }
 
 void SetInstallState(InstallState state) {
@@ -612,6 +685,7 @@ int InstallThread(int, const char *[]) {
         }
 
         if (installed) {
+            WriteVersionMarker(target, info.latestVersion);
             sInstallPercentValue = 100;
             sInstallMessage = "Version " + info.latestVersion + " is installed";
             sInstallStateValue = static_cast<int>(InstallState::Done);
@@ -642,7 +716,7 @@ int InstallThread(int, const char *[]) {
 int LaunchCheckThread(int, const char *[]) {
     UpdateInfo *info = new UpdateInfo();
     info->checked        = true;
-    info->currentVersion = kCurrentVersion;
+    info->currentVersion = UpdateChecker::CurrentVersion();
 
     std::string error;
 
@@ -682,7 +756,13 @@ void StartCheckThread() {
 namespace UpdateChecker {
 
 const std::string &CurrentVersion() {
-    return kCurrentVersion;
+    static std::string sVersion;
+    static bool sQueried = false;
+    if (!sQueried) {
+        sQueried = true;
+        sVersion = DetectInstalledVersion();
+    }
+    return sVersion;
 }
 
 const UpdateInfo &CheckNow() {
@@ -696,7 +776,7 @@ const UpdateInfo &CheckNow() {
 
     UpdateInfo info;
     info.checked        = true;
-    info.currentVersion = kCurrentVersion;
+    info.currentVersion = CurrentVersion();
 
     std::string error;
 
@@ -726,6 +806,8 @@ const UpdateInfo &Result() {
 }
 
 void StartLaunchCheck(uint32_t noticeMs) {
+
+    CurrentVersion();
 
     sLaunchNoticeMs  = noticeMs;
     sAutoCheckWanted = true;

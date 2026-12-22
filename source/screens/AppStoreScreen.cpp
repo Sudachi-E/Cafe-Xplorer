@@ -574,6 +574,9 @@ void AppStoreScreen::StartImageFetch() {
         }
         const store::Package &package = mPackages[index];
         RequestPicture("icon-" + package.name, store::IconUrl(package), position < page);
+        if (ShotCount(package) > 0) {
+            RequestPicture("shot-" + package.name + "-1", store::ScreenUrl(package, 1), false);
+        }
     }
 }
 
@@ -2318,6 +2321,17 @@ void AppStoreScreen::OpenDetail(size_t position) {
     mDetailButton = 1;
     mView         = View::Detail;
     mViewerOpen   = false;
+
+    const size_t index = mVisible[position];
+    if (index < mPackages.size()) {
+        const store::Package &package = mPackages[index];
+        RequestPicture("banner-" + package.name, store::BannerUrl(package), false);
+        const int shots = ShotCount(package);
+        for (int shot = 1; shot <= shots; shot++) {
+            RequestPicture("shot-" + package.name + "-" + std::to_string(shot),
+                           store::ScreenUrl(package, shot), false);
+        }
+    }
 }
 
 void AppStoreScreen::OpenViewer(int shot) {

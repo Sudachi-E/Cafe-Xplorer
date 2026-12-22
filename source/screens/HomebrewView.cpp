@@ -189,6 +189,9 @@ void FileManagerScreen::OpenHomebrewView() {
     mPointerHintButton = 0;
     mHomebrewSelected = 0;
     mHomebrewScrollRow = 0;
+    mLastUpdateTick = 0;
+    mHoldTimer = 0.0f;
+    mRepeatAccum = 0.0f;
     RefreshHomebrewList();
     EnsureHomebrewVisible();
 }

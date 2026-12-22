@@ -118,6 +118,14 @@ int main(int argc, char const *argv[]) {
 
     bool exitIssued = false;
 
+    const auto exitToMenu = [&]() {
+        if (!fromHbl) {
+            SYSLaunchMenu();
+            while (WHBProcIsRunning()) {
+            }
+        }
+    };
+
     while (true) {
         if (!WHBProcIsRunning()) break;
 
@@ -125,9 +133,7 @@ int main(int argc, char const *argv[]) {
 
         if (UpdateChecker::ExitRequested() && !exitIssued) {
             exitIssued = true;
-            if (!fromHbl) {
-                SYSLaunchMenu();
-            }
+            exitToMenu();
             break;
         }
 
@@ -170,9 +176,7 @@ int main(int argc, char const *argv[]) {
             }
 
             if (!fileManagerScreen->Update(baseInput)) {
-                    if (!fromHbl) {
-                        SYSLaunchMenu();
-                    }
+                    exitToMenu();
                     break;
                 }
             }

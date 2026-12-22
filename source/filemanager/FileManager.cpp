@@ -436,6 +436,11 @@ bool FileManager::ScanDirectory(const std::string& path) {
     
     mCurrentPath = path;
     
+    std::string realDir = realPath;
+    if (!realDir.empty() && realDir.back() != '/') {
+        realDir += '/';
+    }
+
     struct dirent* entry;
     bool showHidden = Settings::GetShowHiddenFiles();
     while ((entry = readdir(dir)) != nullptr) {
@@ -455,9 +460,15 @@ bool FileManager::ScanDirectory(const std::string& path) {
             fileEntry.path = path + "/" + entry->d_name;
         }
         
-        std::string realEntryPath = PathConverter::ToRealPath(fileEntry.path);
         struct stat st;
-        if (stat(realEntryPath.c_str(), &st) == 0) {
+        bool gotStat = false;
+        if (entry->d_stat.st_mode != 0) {
+            st = entry->d_stat;
+            gotStat = true;
+        } else if (stat((realDir + entry->d_name).c_str(), &st) == 0) {
+            gotStat = true;
+        }
+        if (gotStat) {
             fileEntry.isDirectory = S_ISDIR(st.st_mode);
             fileEntry.size = st.st_size;
             fileEntry.modifiedTime = st.st_mtime;
@@ -466,10 +477,12 @@ bool FileManager::ScanDirectory(const std::string& path) {
             fileEntry.size = 0;
         }
 
-        PopulateFileEntryDisplay(fileEntry);
         PopulateVolumeSpace(fileEntry);
 
         mEntries.push_back(fileEntry);
+        if (mProgressCallback && (mEntries.size() % 16) == 0) {
+            mProgressCallback();
+        }
     }
     closedir(dir);
     
