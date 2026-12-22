@@ -531,9 +531,8 @@ void FileManagerScreen::DrawHomebrewGrid() {
                                  selected ? Gfx::COLOR_HIGHLIGHTED
                                           : Gfx::COLOR_ALT_BACKGROUND);
             if (selected) {
-                Gfx::DrawRoundedOutline(x, y, HOME_TILE_W, HOME_TILE_H, 16,
-                                        Gfx::COLOR_WHITE, 6,
-                                        Gfx::COLOR_HIGHLIGHTED);
+                Gfx::DrawHighlightOutline(x, y, HOME_TILE_W, HOME_TILE_H, 16, 6,
+                                          Gfx::COLOR_HIGHLIGHTED);
             }
 
             const int iconX = x + HOME_ICON_LEFT;

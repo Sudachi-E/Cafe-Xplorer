@@ -140,6 +140,8 @@ void TextEditorScreen::Draw() {
         
         if (isCursorLine) {
             Gfx::DrawRectFilled(110, y - 5, Gfx::SCREEN_WIDTH - 130, lineHeight, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(110, y - 5, Gfx::SCREEN_WIDTH - 130, lineHeight, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         
         std::string displayLine = mLines[i];
@@ -674,6 +676,8 @@ void TextEditorScreen::DrawSaveModal() {
         if (isSelected) {
             Gfx::DrawRectFilled(option.x, option.y, option.w, option.h,
                                 Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(option.x, option.y, option.w, option.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
 
         Gfx::Print(option.x + option.w / 2, option.y + option.h / 2 + 5, 32,

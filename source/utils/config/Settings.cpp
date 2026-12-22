@@ -12,6 +12,7 @@ bool Settings::sShowHiddenFiles = false;
 DateFormat Settings::sDateFormat = DateFormat::DayMonthYear;
 KeyboardType Settings::sKeyboardType = KeyboardType::System;
 StartPage Settings::sStartPage = StartPage::FileManager;
+ThemeSetting Settings::sTheme = ThemeSetting::Cafe;
 bool Settings::sSfxEnabled = true;
 bool Settings::sVibrationEnabled = true;
 bool Settings::sBgmEnabled = true;
@@ -132,6 +133,7 @@ void Settings::Load() {
         sDateFormat = DateFormat::DayMonthYear;
         sKeyboardType = KeyboardType::System;
         sStartPage = StartPage::FileManager;
+        sTheme = ThemeSetting::Cafe;
         sSfxEnabled = true;
         sVibrationEnabled = true;
         sBgmEnabled = true;
@@ -179,6 +181,18 @@ void Settings::Load() {
                 sStartPage = StartPage::FileManager;
             }
             WHBLogPrintf("Loaded setting: start_page = %d", static_cast<int>(sStartPage));
+        } else if (line.find("theme=") == 0) {
+            std::string value = line.substr(6);
+            if (value == "2" || value == "white") {
+                sTheme = ThemeSetting::White;
+            } else if (value == "1" || value == "black" || value == "deep_black") {
+                sTheme = ThemeSetting::Black;
+            } else {
+                sTheme = ThemeSetting::Cafe;
+            }
+            WHBLogPrintf("Loaded setting: theme = %s",
+                         sTheme == ThemeSetting::White ? "White"
+                         : sTheme == ThemeSetting::Black ? "Black" : "Cafe");
         } else if (line.find("sfx_enabled=") == 0) {
             std::string value = line.substr(12);
             sSfxEnabled = (value == "1" || value == "true");
@@ -228,6 +242,7 @@ void Settings::Save() {
     file << "date_format=" << (sDateFormat == DateFormat::DayMonthYear ? "1" : "0") << std::endl;
     file << "keyboard_type=" << (sKeyboardType == KeyboardType::Custom ? "1" : "0") << std::endl;
     file << "start_page=" << static_cast<int>(sStartPage) << std::endl;
+    file << "theme=" << static_cast<int>(sTheme) << std::endl;
     file << "sfx_enabled=" << (sSfxEnabled ? "1" : "0") << std::endl;
     file << "vibration_enabled=" << (sVibrationEnabled ? "1" : "0") << std::endl;
     file << "bgm_enabled=" << (sBgmEnabled ? "1" : "0") << std::endl;
@@ -303,6 +318,15 @@ StartPage Settings::GetStartPage() {
 
 void Settings::SetStartPage(StartPage page) {
     sStartPage = page;
+}
+
+ThemeSetting Settings::GetTheme() {
+    if (!sInitialized) Initialize();
+    return sTheme;
+}
+
+void Settings::SetTheme(ThemeSetting theme) {
+    sTheme = theme;
 }
 
 bool Settings::GetSfxEnabled() {

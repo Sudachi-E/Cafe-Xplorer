@@ -33,6 +33,7 @@ private:
     DateFormat mDateFormat;
     KeyboardType mKeyboardType;
     StartPage mStartPage;
+    ThemeSetting mTheme;
     bool mVibrationEnabled;
     bool mSfxEnabled;
     bool mBgmEnabled;
@@ -93,6 +94,7 @@ private:
     void ToggleDateFormat();
     void ToggleKeyboardType();
     void CycleStartPage();
+    void ToggleTheme();
     void ToggleVibration();
     void ToggleSfx();
     void ToggleBgm();

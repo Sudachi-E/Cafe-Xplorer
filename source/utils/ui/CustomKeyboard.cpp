@@ -739,9 +739,6 @@ void CustomKeyboard::Draw() {
         }
     }
 
-    const float    pulse      = std::sin(static_cast<float>(SDL_GetTicks()) / 300.0f) * 0.3f + 0.7f;
-    const uint8_t  pulseAlpha = static_cast<uint8_t>(180.0f * pulse + 75.0f);
-
     for (size_t r = 0; r < sRows.size(); r++) {
         const KeyRow& row = sRows[r];
         for (size_t c = 0; c < row.size(); c++) {
@@ -758,9 +755,7 @@ void CustomKeyboard::Draw() {
             Gfx::DrawRectRounded(key.x, keyY, key.w, key.h, KEY_RADIUS, bg);
 
             if (selected) {
-                const SDL_Color accent = Gfx::COLOR_ACCENT;
-                Gfx::DrawRoundedOutline(key.x, keyY, key.w, key.h, KEY_RADIUS,
-                                        SDL_Color{accent.r, accent.g, accent.b, pulseAlpha}, 3, bg);
+                Gfx::DrawHighlightOutline(key.x, keyY, key.w, key.h, KEY_RADIUS, 3, bg);
             }
 
             const int fontSize = (key.type == KeyType::Character) ? KEY_FONT : ACTION_FONT;

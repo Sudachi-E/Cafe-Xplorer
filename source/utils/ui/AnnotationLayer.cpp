@@ -188,6 +188,10 @@ bool FileExists(const std::string& displayPath) {
 void DrawButton(const SDL_Rect& rect, const std::string& label, bool active) {
     Gfx::DrawRectRounded(rect.x, rect.y, rect.w, rect.h, 10,
                          active ? Gfx::COLOR_ACCENT : Gfx::COLOR_HIGHLIGHTED);
+    if (active) {
+        Gfx::DrawHighlightOutline(rect.x, rect.y, rect.w, rect.h, 10, 3,
+                                  Gfx::COLOR_ACCENT);
+    }
     Gfx::Print(rect.x + rect.w / 2, rect.y + rect.h / 2, 24,
                active ? Gfx::COLOR_BARS : Gfx::COLOR_TEXT, label, Gfx::ALIGN_CENTER);
 }
@@ -817,7 +821,7 @@ void AnnotationLayer::DrawOverlay(const SDL_Rect& docRect) {
     if (mCurrent.eraser) {
         int sx, sy;
         toScreen(mCurrent.points.back(), sx, sy);
-        DrawCircleOutline(renderer, sx, sy, radius, Gfx::COLOR_WHITE);
+        DrawCircleOutline(renderer, sx, sy, radius, Gfx::COLOR_FIXED_WHITE);
         return;
     }
 
@@ -848,7 +852,7 @@ void AnnotationLayer::DrawPointerRing(int screenX, int screenY,
     }
 
     DrawCircleOutline(renderer, screenX, screenY, radius,
-                      mEraser ? Gfx::COLOR_WHITE : mColor);
+                      mEraser ? Gfx::COLOR_FIXED_WHITE : mColor);
     // A centre dot keeps the thinnest brush visible.
     FillCircleRenderer(renderer, screenX, screenY, 1);
 }

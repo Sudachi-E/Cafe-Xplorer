@@ -139,6 +139,53 @@ namespace Gfx {
     }
 
 
+    static Theme sCurrentTheme = Theme::Cafe;
+
+    Theme GetTheme() {
+        return sCurrentTheme;
+    }
+
+    void SetTheme(Theme theme) {
+        sCurrentTheme = theme;
+        if (theme == Theme::Black) {
+            COLOR_BACKGROUND     = {0x00, 0x00, 0x00, 0xff};
+            COLOR_ALT_BACKGROUND = {0x0c, 0x0c, 0x0c, 0xff};
+            COLOR_HIGHLIGHTED    = {0x24, 0x24, 0x24, 0xff};
+            COLOR_TEXT           = {0xf8, 0xf8, 0xf8, 0xff};
+            COLOR_ALT_TEXT       = {0xa8, 0xa8, 0xa8, 0xff};
+            COLOR_BARS           = {0x18, 0x18, 0x18, 0xff};
+            COLOR_ACCENT         = {0x5a, 0x5a, 0x5a, 0xff};
+            COLOR_HIDDEN         = {0x80, 0x80, 0x80, 0xff};
+            COLOR_BAR_BOTTOM_TOP = {0x10, 0x10, 0x10, 0xff};
+            COLOR_BAR_BOTTOM_BOT = {0x00, 0x00, 0x00, 0xff};
+            COLOR_WHITE          = {0xff, 0xff, 0xff, 0xff};
+        } else if (theme == Theme::White) {
+            COLOR_BACKGROUND     = {0xff, 0xff, 0xff, 0xff};
+            COLOR_ALT_BACKGROUND = {0xf0, 0xf0, 0xf0, 0xff};
+            COLOR_HIGHLIGHTED    = {0xd6, 0xd6, 0xd6, 0xff};
+            COLOR_TEXT           = {0x18, 0x18, 0x18, 0xff};
+            COLOR_ALT_TEXT       = {0x55, 0x55, 0x55, 0xff};
+            COLOR_BARS           = {0xe8, 0xe8, 0xe8, 0xff};
+            COLOR_ACCENT         = {0x8c, 0x8c, 0x8c, 0xff};
+            COLOR_HIDDEN         = {0x8a, 0x8a, 0x8a, 0xff};
+            COLOR_BAR_BOTTOM_TOP = {0xf4, 0xf4, 0xf4, 0xff};
+            COLOR_BAR_BOTTOM_BOT = {0xd8, 0xd8, 0xd8, 0xff};
+            COLOR_WHITE          = {0x18, 0x18, 0x18, 0xff};
+        } else {
+            COLOR_BACKGROUND     = {0xd4, 0xa5, 0x74, 0xff};
+            COLOR_ALT_BACKGROUND = {0xc9, 0x9a, 0x6a, 0xff};
+            COLOR_HIGHLIGHTED    = {0x8b, 0x5a, 0x3c, 0xff};
+            COLOR_TEXT           = {0xf8, 0xf8, 0xf8, 0xff};
+            COLOR_ALT_TEXT       = {0xe0, 0xd0, 0xc0, 0xff};
+            COLOR_BARS           = {0x5c, 0x3d, 0x2e, 0xff};
+            COLOR_ACCENT         = {0xd4, 0xa5, 0x74, 0xff};
+            COLOR_HIDDEN         = {0xbf, 0xbf, 0xbf, 0xff};
+            COLOR_BAR_BOTTOM_TOP = {0x3a, 0x26, 0x1a, 0xff};
+            COLOR_BAR_BOTTOM_BOT = {0x28, 0x18, 0x10, 0xff};
+            COLOR_WHITE          = {0xff, 0xff, 0xff, 0xff};
+        }
+    }
+
     bool Init() {
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) {
             return false;
@@ -622,7 +669,7 @@ namespace Gfx {
         const ShapeKind  kind     = altFrame ? ShapeKind::CoffeeAlt : ShapeKind::Coffee;
         const double     tilt     = static_cast<double>(tiltDeg);
         DrawShapeIcon(x + 2, y + 2, SIZE, SDL_Color{0, 0, 0, 110}, kind, ALIGN_CENTER, tilt);
-        DrawShapeIcon(x, y, SIZE, COLOR_WHITE, kind, ALIGN_CENTER, tilt);
+        DrawShapeIcon(x, y, SIZE, COLOR_FIXED_WHITE, kind, ALIGN_CENTER, tilt);
     }
 
     void SetPointerTilt(float degrees) {
@@ -688,6 +735,218 @@ namespace Gfx {
         DrawRectRounded(x + thickness, y + thickness,
                         w - 2 * thickness, h - 2 * thickness,
                         innerRadius > 0 ? innerRadius : 0, innerColor);
+    }
+
+    namespace {
+        struct WheelRgb { float r, g, b; };
+
+        WheelRgb LerpRgb(const WheelRgb& a, const WheelRgb& b, float t) {
+            return {a.r + (b.r - a.r) * t,
+                    a.g + (b.g - a.g) * t,
+                    a.b + (b.b - a.b) * t};
+        }
+
+        SDL_Color ToColor(const WheelRgb& c, uint8_t alpha = 0xff) {
+            return {static_cast<uint8_t>(c.r + 0.5f),
+                    static_cast<uint8_t>(c.g + 0.5f),
+                    static_cast<uint8_t>(c.b + 0.5f), alpha};
+        }
+
+        struct HighlightWheel {
+            WheelRgb c[4];
+            float rot;
+        };
+
+        HighlightWheel MakeHighlightWheel() {
+            constexpr float TURN_MS = 6000.0f;
+            constexpr float PULSE_LAG = 0.2f;
+            const uint32_t ms  = SDL_GetTicks();
+            const float    rot = std::fmod(static_cast<float>(ms), TURN_MS) / TURN_MS;
+            const float    pulseA = (std::cos(6.2831853f * 4.0f * rot) + 1.0f) * 0.5f;
+            const float    pulseB =
+                (std::cos(6.2831853f * (4.0f * rot - PULSE_LAG)) + 1.0f) * 0.5f;
+
+            WheelRgb c0, c1, c2, c3;
+            WheelRgb deep1, deep3;
+            if (sCurrentTheme == Theme::Black) {
+                c0 = {0xff, 0xff, 0xff};
+                c1 = {0xe8, 0xea, 0xef};
+                c2 = {0x8a, 0x8e, 0x99};
+                c3 = {0xd8, 0xdc, 0xe4};
+                deep1 = {0x92, 0x97, 0xa4};
+                deep3 = {0x70, 0x74, 0x80};
+            } else if (sCurrentTheme == Theme::White) {
+                c0 = {0x14, 0x14, 0x16};
+                c1 = {0x78, 0x78, 0x80};
+                c2 = {0x30, 0x30, 0x34};
+                c3 = {0x8a, 0x8a, 0x92};
+                deep1 = {0x3c, 0x3c, 0x42};
+                deep3 = {0x52, 0x52, 0x5a};
+            } else {
+                c0 = {0xff, 0xcf, 0x8a};
+                c1 = {0xff, 0xf3, 0xdf};
+                c2 = {0xe6, 0xa1, 0x5f};
+                c3 = {0xff, 0xe4, 0xc4};
+                deep1 = {0xe8, 0xcf, 0xa8};
+                deep3 = {0xef, 0xc4, 0x94};
+            }
+
+            HighlightWheel w;
+            w.c[0] = c0;
+            w.c[1] = LerpRgb(c1, deep1, pulseA);
+            w.c[2] = c2;
+            w.c[3] = LerpRgb(c3, deep3, pulseB);
+            w.rot  = rot;
+            return w;
+        }
+
+        WheelRgb WheelAt(const HighlightWheel& w, float s) {
+            s -= w.rot;
+            s -= std::floor(s);
+            const float seg = s * 4.0f;
+            const int   i   = static_cast<int>(seg) & 3;
+            const float f   = seg - std::floor(seg);
+            return LerpRgb(w.c[(i + 3) & 3], w.c[i], f);
+        }
+
+        struct RingMesh {
+            SDL_Vertex vertices[512];
+            int        indices[768];
+            int        vertexCount = 0;
+            int        indexCount  = 0;
+
+            int AddVertex(float x, float y, const WheelRgb& c) {
+                if (vertexCount >= 512) return 0;
+                SDL_Vertex& v = vertices[vertexCount];
+                v.position.x  = x;
+                v.position.y  = y;
+                v.color       = ToColor(c);
+                v.tex_coord.x = 0.0f;
+                v.tex_coord.y = 0.0f;
+                return vertexCount++;
+            }
+
+            void AddQuad(int a, int b, int c, int d) {
+                if (indexCount + 6 > 768) return;
+                indices[indexCount++] = a;
+                indices[indexCount++] = b;
+                indices[indexCount++] = c;
+                indices[indexCount++] = a;
+                indices[indexCount++] = c;
+                indices[indexCount++] = d;
+            }
+        };
+
+        float LerpF(float a, float b, float t) {
+            return a + (b - a) * t;
+        }
+    }
+
+    void DrawHighlightOutline(int x, int y, int w, int h, int radius,
+                              int thickness, SDL_Color innerColor) {
+        if (w <= 0 || h <= 0 || thickness <= 0) return;
+
+        int r = radius;
+        if (r < 0) r = 0;
+        if (r * 2 > w) r = w / 2;
+        if (r * 2 > h) r = h / 2;
+        int t = thickness;
+        if (t * 2 > w) t = w / 2;
+        if (t * 2 > h) t = h / 2;
+        if (t <= 0) return;
+
+        const int innerRadius = r - t > 0 ? r - t : 0;
+        if (innerColor.a > 0) {
+            DrawRectRounded(x + t, y + t, w - 2 * t, h - 2 * t, innerRadius, innerColor);
+        }
+
+        const HighlightWheel wheel = MakeHighlightWheel();
+        RingMesh mesh;
+
+        const float xo = static_cast<float>(x);
+        const float yo = static_cast<float>(y);
+        const float x1 = xo + w;
+        const float y1 = yo + h;
+        const float xi = xo + t;
+        const float yi = yo + t;
+        const float xj = x1 - t;
+        const float yj = y1 - t;
+        const float ro = static_cast<float>(r);
+        const float ri = static_cast<float>(innerRadius);
+
+        const float ocxL = xo + ro, ocxR = x1 - ro;
+        const float ocyT = yo + ro, ocyB = y1 - ro;
+        const float icxL = xi + ri, icxR = xj - ri;
+        const float icyT = yi + ri, icyB = yj - ri;
+
+        struct Side {
+            float ax, ay, bx, by;
+            float iax, iay, ibx, iby;
+            float s0, s1;
+        };
+        const Side sides[4] = {
+            {ocxL, yo, ocxR, yo, icxL, yi, icxR, yi, 0.00f, 0.25f},
+            {x1, ocyT, x1, ocyB, xj, icyT, xj, icyB, 0.25f, 0.50f},
+            {ocxR, y1, ocxL, y1, icxR, yj, icxL, yj, 0.50f, 0.75f},
+            {xo, ocyB, xo, ocyT, xi, icyB, xi, icyT, 0.75f, 1.00f}
+        };
+        constexpr int SIDE_STEPS = 16;
+        for (const Side& side : sides) {
+            for (int k = 0; k < SIDE_STEPS; k++) {
+                const float u0 = static_cast<float>(k) / SIDE_STEPS;
+                const float u1 = static_cast<float>(k + 1) / SIDE_STEPS;
+                const float s0 = LerpF(side.s0, side.s1, u0);
+                const float s1 = LerpF(side.s0, side.s1, u1);
+                const WheelRgb c0 = WheelAt(wheel, s0);
+                const WheelRgb c1 = WheelAt(wheel, s1);
+                int a = mesh.AddVertex(LerpF(side.ax, side.bx, u0),
+                                       LerpF(side.ay, side.by, u0), c0);
+                int b = mesh.AddVertex(LerpF(side.ax, side.bx, u1),
+                                       LerpF(side.ay, side.by, u1), c1);
+                int c = mesh.AddVertex(LerpF(side.iax, side.ibx, u1),
+                                       LerpF(side.iay, side.iby, u1), c1);
+                int d = mesh.AddVertex(LerpF(side.iax, side.ibx, u0),
+                                       LerpF(side.iay, side.iby, u0), c0);
+                mesh.AddQuad(a, b, c, d);
+            }
+        }
+
+        struct Corner {
+            float ocx, ocy, icx, icy;
+            float a0, a1;
+            float s;
+        };
+        const float PI = 3.14159265f;
+        const Corner corners[4] = {
+            {ocxL, ocyT, icxL, icyT, PI, PI * 1.5f, 0.00f},
+            {ocxR, ocyT, icxR, icyT, PI * 1.5f, PI * 2.0f, 0.25f},
+            {ocxR, ocyB, icxR, icyB, 0.0f, PI * 0.5f, 0.50f},
+            {ocxL, ocyB, icxL, icyB, PI * 0.5f, PI, 0.75f},
+        };
+        constexpr int CORNER_STEPS = 8;
+        for (const Corner& corner : corners) {
+            const WheelRgb color = WheelAt(wheel, corner.s);
+            if (r <= 0) continue;
+            for (int k = 0; k < CORNER_STEPS; k++) {
+                const float u0 = static_cast<float>(k) / CORNER_STEPS;
+                const float u1 = static_cast<float>(k + 1) / CORNER_STEPS;
+                const float a0 = LerpF(corner.a0, corner.a1, u0);
+                const float a1 = LerpF(corner.a0, corner.a1, u1);
+                const float co0 = std::cos(a0), so0 = std::sin(a0);
+                const float co1 = std::cos(a1), so1 = std::sin(a1);
+                int a = mesh.AddVertex(corner.ocx + ro * co0, corner.ocy + ro * so0, color);
+                int b = mesh.AddVertex(corner.ocx + ro * co1, corner.ocy + ro * so1, color);
+                int c = mesh.AddVertex(corner.icx + ri * co1, corner.icy + ri * so1, color);
+                int d = mesh.AddVertex(corner.icx + ri * co0, corner.icy + ri * so0, color);
+                mesh.AddQuad(a, b, c, d);
+            }
+        }
+
+        if (SDL_RenderGeometry(sRenderer, nullptr, mesh.vertices, mesh.vertexCount,
+                               mesh.indices, mesh.indexCount) != 0) {
+            DrawRectRounded(x, y, w, h, r, ToColor(WheelAt(wheel, 0.0f)));
+            DrawRectRounded(x + t, y + t, w - 2 * t, h - 2 * t, innerRadius, innerColor);
+        }
     }
 
     void Print(int x, int y, int size, SDL_Color color, const std::string& text, AlignFlags align) {

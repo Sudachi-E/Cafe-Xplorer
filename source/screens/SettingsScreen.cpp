@@ -61,7 +61,7 @@ struct CategoryInfo {
 static const CategoryInfo kCategories[] = {
     { "System",  "Storage & files" },
     { "Network", "FTP & updates"  },
-    { "Display", "Date & time"     },
+    { "Display", "Date & theme"    },
     { "Input",   "Keyboard"        },
     { "Audio",   "Sound & music"   },
     { "Debug",   "Logging"         },
@@ -86,11 +86,7 @@ static void DrawSettingRow(int x, int y, int w, const SettingRow& row, bool sele
     Gfx::DrawRectRounded(x, y, w, ROW_H, ROW_RADIUS, rowBg);
 
     if (selected) {
-        const float pulse = std::sin(static_cast<float>(SDL_GetTicks()) / 300.0f) * 0.3f + 0.7f;
-        const uint8_t alpha = static_cast<uint8_t>(180.0f * pulse + 75.0f);
-        const SDL_Color accent = Gfx::COLOR_ACCENT;
-        Gfx::DrawRoundedOutline(x, y, w, ROW_H, ROW_RADIUS,
-                                SDL_Color{accent.r, accent.g, accent.b, alpha}, 3, rowBg);
+        Gfx::DrawHighlightOutline(x, y, w, ROW_H, ROW_RADIUS, 3, rowBg);
         Gfx::DrawRectFilled(x + 4, y, 6, ROW_H, Gfx::COLOR_ACCENT);
     }
 
@@ -133,6 +129,7 @@ SettingsScreen::SettingsScreen()
     , mDateFormat(DateFormat::DayMonthYear)
     , mKeyboardType(KeyboardType::System)
     , mStartPage(StartPage::FileManager)
+    , mTheme(ThemeSetting::Cafe)
     , mVibrationEnabled(true)
     , mSfxEnabled(true)
     , mBgmEnabled(true)
@@ -166,6 +163,14 @@ void SettingsScreen::LoadSettings() {
     mDateFormat = Settings::GetDateFormat();
     mKeyboardType = Settings::GetKeyboardType();
     mStartPage = Settings::GetStartPage();
+    mTheme = Settings::GetTheme();
+    if (mTheme == ThemeSetting::White) {
+        Gfx::SetTheme(Gfx::Theme::White);
+    } else if (mTheme == ThemeSetting::Black) {
+        Gfx::SetTheme(Gfx::Theme::Black);
+    } else {
+        Gfx::SetTheme(Gfx::Theme::Cafe);
+    }
     mVibrationEnabled = Settings::GetVibrationEnabled();
     mSfxEnabled = Settings::GetSfxEnabled();
     mBgmEnabled = Settings::GetBgmEnabled();
@@ -183,6 +188,14 @@ void SettingsScreen::SaveSettings() {
     Settings::SetDateFormat(mDateFormat);
     Settings::SetKeyboardType(mKeyboardType);
     Settings::SetStartPage(mStartPage);
+    Settings::SetTheme(mTheme);
+    if (mTheme == ThemeSetting::White) {
+        Gfx::SetTheme(Gfx::Theme::White);
+    } else if (mTheme == ThemeSetting::Black) {
+        Gfx::SetTheme(Gfx::Theme::Black);
+    } else {
+        Gfx::SetTheme(Gfx::Theme::Cafe);
+    }
     Settings::SetVibrationEnabled(mVibrationEnabled);
     Settings::SetSfxEnabled(mSfxEnabled);
     Settings::SetBgmEnabled(mBgmEnabled);
@@ -241,6 +254,20 @@ void SettingsScreen::CycleStartPage() {
         mStartPage = StartPage::FileManager;
     }
     WHBLogPrintf("Changed start page: %d", static_cast<int>(mStartPage));
+    SaveSettings();
+}
+
+void SettingsScreen::ToggleTheme() {
+    if (mTheme == ThemeSetting::Cafe) {
+        mTheme = ThemeSetting::Black;
+    } else if (mTheme == ThemeSetting::Black) {
+        mTheme = ThemeSetting::White;
+    } else {
+        mTheme = ThemeSetting::Cafe;
+    }
+    WHBLogPrintf("Changed theme: %s",
+                 mTheme == ThemeSetting::White ? "White"
+                 : mTheme == ThemeSetting::Black ? "Black" : "Cafe");
     SaveSettings();
 }
 
@@ -366,6 +393,7 @@ uint32_t SettingsScreen::PollStickButtons(const Input& input) {
 int SettingsScreen::RowCountForCategory(int category) const {
     switch (category) {
         case CAT_SYSTEM:  return 4;
+        case CAT_DISPLAY: return 2;
         case CAT_NETWORK: return 2;
         case CAT_AUDIO:   return mBgmAvailable ? 2 : 1;
         case CAT_INPUT:   return 2;
@@ -388,7 +416,8 @@ void SettingsScreen::ActivateRow(int category, int row) {
             else          OpenUpdateModal();
             break;
         case CAT_DISPLAY:
-            ToggleDateFormat();
+            if (row == 0) ToggleDateFormat();
+            else          ToggleTheme();
             break;
         case CAT_INPUT:
             if (row == 0) ToggleKeyboardType();
@@ -935,10 +964,18 @@ void SettingsScreen::Draw() {
         SDL_Color stopColor = (mFtpModalOption == 1) ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS;
 
         Gfx::DrawRectFilled(bgButton.x, bgButton.y, bgButton.w, bgButton.h, bgColor);
+        if (mFtpModalOption == 0) {
+            Gfx::DrawHighlightOutline(bgButton.x, bgButton.y, bgButton.w, bgButton.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
+        }
         Gfx::Print(bgButton.x + bgButton.w / 2, bgButton.y + bgButton.h / 2 + 5, 26,
                    Gfx::COLOR_WHITE, "Background (A)", Gfx::ALIGN_CENTER);
 
         Gfx::DrawRectFilled(stopButton.x, stopButton.y, stopButton.w, stopButton.h, stopColor);
+        if (mFtpModalOption == 1) {
+            Gfx::DrawHighlightOutline(stopButton.x, stopButton.y, stopButton.w, stopButton.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
+        }
         Gfx::Print(stopButton.x + stopButton.w / 2, stopButton.y + stopButton.h / 2 + 5, 26,
                    Gfx::COLOR_WHITE, "Stop (B)", Gfx::ALIGN_CENTER);
 
@@ -976,12 +1013,8 @@ void SettingsScreen::Draw() {
                              active ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
 
         if (focused) {
-            const float pulse = std::sin(static_cast<float>(SDL_GetTicks()) / 300.0f) * 0.3f + 0.7f;
-            const uint8_t alpha = static_cast<uint8_t>(180.0f * pulse + 75.0f);
-            const SDL_Color accent = Gfx::COLOR_ACCENT;
-            Gfx::DrawRoundedOutline(item.x, item.y, item.w, item.h, ROW_RADIUS,
-                                    SDL_Color{accent.r, accent.g, accent.b, alpha}, 3,
-                                    Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(item.x, item.y, item.w, item.h, ROW_RADIUS, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         if (active) {
             Gfx::DrawRectFilled(item.x + 4, item.y, 6, item.h, Gfx::COLOR_ACCENT);
@@ -1024,6 +1057,10 @@ void SettingsScreen::Draw() {
         { CAT_DISPLAY, "Date Format", "Order of day and month in dates",
           mDateFormat == DateFormat::DayMonthYear, "",
           mDateFormat == DateFormat::DayMonthYear ? "DD/MM/YYYY" : "MM/DD/YYYY" },
+        { CAT_DISPLAY, "Theme", "Color style of the app",
+          mTheme != ThemeSetting::Cafe, "",
+          mTheme == ThemeSetting::White ? "White"
+          : mTheme == ThemeSetting::Black ? "Black" : "Cafe" },
         { CAT_INPUT,   "Keyboard", "Change On-screen keyboard",
           mKeyboardType == KeyboardType::Custom, "",
           mKeyboardType == KeyboardType::Custom ? "Custom" : "System" },
@@ -1054,7 +1091,7 @@ void SettingsScreen::Draw() {
                kCategories[mSelectedCategory].subtitle, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
 
     Gfx::DrawRectFilled(contentX + CONTENT_PAD, contentY + CONTENT_HEADER_H,
-                        contentW - 2 * CONTENT_PAD, 2, SDL_Color{0xc9, 0x9a, 0x6a, 0xff});
+                        contentW - 2 * CONTENT_PAD, 2, Gfx::COLOR_ALT_BACKGROUND);
 
     int visibleRow = 0;
     for (int i = 0; i < rowCount; i++) {

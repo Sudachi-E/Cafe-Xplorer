@@ -376,8 +376,6 @@ static constexpr int DETAIL_LINE_GAP = 16;
 static constexpr int DETAIL_COLUMN_GAP = 24;
 static constexpr int DETAIL_COLUMN_PREFERRED_GAP = 200;
 
-static constexpr SDL_Color LIST_SELECTED_BORDER = {0xf0, 0xc8, 0x98, 0xff};
-
 FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
       mSplitSelectedIndex(0), mSplitScrollOffset(0), mSplitActive(false), mSplitPane(0),
       mSplitDividerX(static_cast<int>(Gfx::SCREEN_WIDTH) / 2), mSplitDividerDragging(false),
@@ -2873,12 +2871,8 @@ void FileManagerScreen::DrawEntryList(const std::vector<FileEntry>& entries, siz
         Gfx::DrawRectFilled(paneX, y, paneWidth, LIST_ROW_HEIGHT,
                             isSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
         if (isSelected) {
-            Gfx::DrawRectFilled(paneX, y, paneWidth, 4, LIST_SELECTED_BORDER);
-            Gfx::DrawRectFilled(paneX, y + LIST_ROW_HEIGHT - 4, paneWidth, 4,
-                                LIST_SELECTED_BORDER);
-            Gfx::DrawRectFilled(paneX, y, 4, LIST_ROW_HEIGHT, LIST_SELECTED_BORDER);
-            Gfx::DrawRectFilled(paneX + paneWidth - 4, y, 4, LIST_ROW_HEIGHT,
-                                LIST_SELECTED_BORDER);
+            Gfx::DrawHighlightOutline(paneX, y, paneWidth, LIST_ROW_HEIGHT, 0, 4,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
 
         if (showSelectionBoxes) {
@@ -2895,7 +2889,7 @@ void FileManagerScreen::DrawEntryList(const std::vector<FileEntry>& entries, siz
 
         const SDL_Color nameColor = isSelected ? Gfx::COLOR_WHITE
                                  : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_TEXT);
-        const SDL_Color iconColor = isSelected ? Gfx::COLOR_WHITE
+        SDL_Color iconColor = isSelected ? Gfx::COLOR_WHITE
                                  : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_TEXT);
         const SDL_Color detailColor = isSelected ? Gfx::COLOR_WHITE
                                    : (entry.isHidden ? Gfx::COLOR_HIDDEN : Gfx::COLOR_WHITE);
@@ -2954,10 +2948,8 @@ void FileManagerScreen::DrawActivePaneBorder() {
                                : static_cast<int>(Gfx::SCREEN_WIDTH) - divider - 2;
     const int height = bottom - top;
 
-    Gfx::DrawRectFilled(x, top, width, kThickness, Gfx::COLOR_WHITE);
-    Gfx::DrawRectFilled(x, top + height - kThickness, width, kThickness, Gfx::COLOR_WHITE);
-    Gfx::DrawRectFilled(x, top, kThickness, height, Gfx::COLOR_WHITE);
-    Gfx::DrawRectFilled(x + width - kThickness, top, kThickness, height, Gfx::COLOR_WHITE);
+    Gfx::DrawHighlightOutline(x, top, width, height, 0, kThickness,
+                              SDL_Color{0, 0, 0, 0});
 }
 
 void FileManagerScreen::DrawSplitDivider() {
@@ -3032,16 +3024,39 @@ bool FileManagerScreen::IsWUHBFile(const std::string& filename) {
 void FileManagerScreen::DrawEntryIcon(const FileEntry& entry, int x, int y, int size, SDL_Color color) {
     const Gfx::AlignFlags align = Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL;
 
+    enum class IconKind { Folder, Gamepad, Reel, Music, File };
+    IconKind kind = IconKind::File;
     if (entry.isDirectory) {
-        Gfx::DrawFolderIcon(x, y, size, color, align);
+        kind = IconKind::Folder;
     } else if (IsRPXFile(entry.name) || IsWUHBFile(entry.name)) {
-        Gfx::DrawGamepadIcon(x, y, size, color, align);
+        kind = IconKind::Gamepad;
     } else if (IsVideoFile(entry.name)) {
-        Gfx::DrawReelIcon(x, y, size, color, align);
+        kind = IconKind::Reel;
     } else if (IsAudioFile(entry.name)) {
-        Gfx::DrawMusicIcon(x, y, size, color, align);
+        kind = IconKind::Music;
+    }
+
+    auto draw = [&](int ox, int oy, SDL_Color c) {
+        switch (kind) {
+            case IconKind::Folder:  Gfx::DrawFolderIcon(ox, oy, size, c, align); break;
+            case IconKind::Gamepad: Gfx::DrawGamepadIcon(ox, oy, size, c, align); break;
+            case IconKind::Reel:    Gfx::DrawReelIcon(ox, oy, size, c, align); break;
+            case IconKind::Music:   Gfx::DrawMusicIcon(ox, oy, size, c, align); break;
+            default:                Gfx::DrawFileIcon(ox, oy, size, c, align); break;
+        }
+    };
+
+    if (Gfx::GetTheme() == Gfx::Theme::White) {
+        constexpr int EDGE = 3;
+        for (int dx = -EDGE; dx <= EDGE; dx += EDGE) {
+            for (int dy = -EDGE; dy <= EDGE; dy += EDGE) {
+                if (dx == 0 && dy == 0) continue;
+                draw(x + dx, y + dy, Gfx::COLOR_BLACK);
+            }
+        }
+        draw(x, y, Gfx::COLOR_FIXED_WHITE);
     } else {
-        Gfx::DrawFileIcon(x, y, size, color, align);
+        draw(x, y, color);
     }
 }
 
@@ -3188,6 +3203,8 @@ void FileManagerScreen::DrawContextMenu() {
         const ButtonRect item = ContextMenuItemRect(menu, i);
         if (selected) {
             Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(item.x, item.y, item.w, item.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         
         SDL_Color color;
@@ -3221,6 +3238,8 @@ void FileManagerScreen::DrawAdvancedMenu() {
         const ButtonRect item = ContextMenuItemRect(menu, i);
         if (selected) {
             Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(item.x, item.y, item.w, item.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         SDL_Color color = !enabled[i] ? Gfx::COLOR_ALT_TEXT
                          : (selected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT);
@@ -3245,6 +3264,8 @@ void FileManagerScreen::DrawHashMenu() {
         const ButtonRect item = ContextMenuItemRect(menu, i);
         if (selected) {
             Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(item.x, item.y, item.w, item.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         Gfx::Print(menu.x + menu.w / 2, optionY + 20, 28,
                    selected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT, labels[i],
@@ -3628,6 +3649,11 @@ void FileManagerScreen::DrawDeleteConfirmModal() {
                         mDeleteConfirmSelection == 0 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
     Gfx::DrawRectFilled(deleteButton.x, deleteButton.y, deleteButton.w, deleteButton.h,
                         mDeleteConfirmSelection == 0 ? Gfx::COLOR_BARS : Gfx::COLOR_HIGHLIGHTED);
+    {
+        const ButtonRect& chosen = (mDeleteConfirmSelection == 0) ? cancelButton : deleteButton;
+        Gfx::DrawHighlightOutline(chosen.x, chosen.y, chosen.w, chosen.h, 0, 3,
+                                  Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(cancelButton.x + cancelButton.w / 2, cancelButton.y + cancelButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
     Gfx::Print(deleteButton.x + deleteButton.w / 2, deleteButton.y + deleteButton.h / 2 + 5, 28,
@@ -3806,6 +3832,11 @@ void FileManagerScreen::DrawBrickWarningModal() {
                         mBrickWarningSelection == 0 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
     Gfx::DrawRectFilled(confirmButton.x, confirmButton.y, confirmButton.w, confirmButton.h,
                         mBrickWarningSelection == 0 ? Gfx::COLOR_BARS : Gfx::COLOR_HIGHLIGHTED);
+    {
+        const ButtonRect& chosen = (mBrickWarningSelection == 0) ? cancelButton : confirmButton;
+        Gfx::DrawHighlightOutline(chosen.x, chosen.y, chosen.w, chosen.h, 0, 3,
+                                  Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(cancelButton.x + cancelButton.w / 2, cancelButton.y + cancelButton.h / 2 + 5, 26,
                Gfx::COLOR_WHITE, "Cancel", Gfx::ALIGN_CENTER);
     Gfx::Print(confirmButton.x + confirmButton.w / 2, confirmButton.y + confirmButton.h / 2 + 5, 26,
@@ -3863,6 +3894,10 @@ void FileManagerScreen::DrawOverwriteModal() {
             OverwriteButtonRect(modalX, modalWidth, optionCount, i, modalY + 215);
         Gfx::DrawRectFilled(button.x, button.y, button.w, button.h,
                             mOverwriteSelection == i ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+        if (mOverwriteSelection == i) {
+            Gfx::DrawHighlightOutline(button.x, button.y, button.w, button.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
+        }
         Gfx::Print(button.x + button.w / 2, button.y + button.h / 2 + 5, 28,
                    Gfx::COLOR_WHITE, labels[i], Gfx::ALIGN_CENTER);
     }
@@ -4010,6 +4045,11 @@ void FileManagerScreen::DrawLaunchConfirmModal() {
 
     Gfx::DrawRectFilled(noButton.x, noButton.y, noButton.w, noButton.h,
                         mLaunchModalSelection == 1 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    {
+        const ButtonRect& chosen = (mLaunchModalSelection == 0) ? yesButton : noButton;
+        Gfx::DrawHighlightOutline(chosen.x, chosen.y, chosen.w, chosen.h, 0, 3,
+                                  Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(noButton.x + noButton.w / 2, noButton.y + noButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Never mind", Gfx::ALIGN_CENTER);
 }
@@ -4032,6 +4072,10 @@ void FileManagerScreen::DrawForwarderTargetModal() {
         const ButtonRect button = OverwriteButtonRect(panel.x, panel.w, 3, i, panel.y + 215);
         Gfx::DrawRectFilled(button.x, button.y, button.w, button.h,
                             mForwarderTargetSelection == i ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+        if (mForwarderTargetSelection == i) {
+            Gfx::DrawHighlightOutline(button.x, button.y, button.w, button.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
+        }
         Gfx::Print(button.x + button.w / 2, button.y + button.h / 2 + 5, 28,
                    Gfx::COLOR_WHITE, labels[i], Gfx::ALIGN_CENTER);
     }
@@ -5126,6 +5170,8 @@ void FileManagerScreen::DrawFtpMenu() {
         const ButtonRect item = ContextMenuItemRect(menu, row);
         if (selected) {
             Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(item.x, item.y, item.w, item.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         const std::string label = (option == 0) ? std::string("Connect")
                                                : connections[option - 1].name;
@@ -5160,6 +5206,8 @@ void FileManagerScreen::DrawFtpPaneMenu() {
         const ButtonRect item = ContextMenuItemRect(menu, i);
         if (selected) {
             Gfx::DrawRectFilled(item.x, item.y, item.w, item.h, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(item.x, item.y, item.w, item.h, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         SDL_Color color = Gfx::COLOR_TEXT;
         if (!enabled) {
@@ -5192,6 +5240,10 @@ void FileManagerScreen::DrawFtpConnectModal() {
         const bool selected = (mFtpConnectSelection == i);
         Gfx::DrawRectFilled(fieldX, fieldY, fieldW, 52,
                             selected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+        if (selected) {
+            Gfx::DrawHighlightOutline(fieldX, fieldY, fieldW, 52, 0, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
+        }
         std::string shown = *values[i];
         if (i == 4) {
             shown = std::string(shown.size(), '*');
@@ -5252,6 +5304,14 @@ void FileManagerScreen::DrawFtpConnectModal() {
                         (connectSelected && canConnect) ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
     Gfx::DrawRectFilled(cancelButton.x, cancelButton.y, cancelButton.w, cancelButton.h,
                         cancelSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    if (connectSelected && canConnect) {
+        Gfx::DrawHighlightOutline(connectButton.x, connectButton.y, connectButton.w, connectButton.h,
+                                  0, 3, Gfx::COLOR_HIGHLIGHTED);
+    }
+    if (cancelSelected) {
+        Gfx::DrawHighlightOutline(cancelButton.x, cancelButton.y, cancelButton.w, cancelButton.h,
+                                  0, 3, Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(connectButton.x + connectButton.w / 2, connectButton.y + connectButton.h / 2 + 5, 28,
                canConnect ? Gfx::COLOR_WHITE : Gfx::COLOR_ALT_TEXT, "Connect", Gfx::ALIGN_CENTER);
     Gfx::Print(cancelButton.x + cancelButton.w / 2, cancelButton.y + cancelButton.h / 2 + 5, 28,

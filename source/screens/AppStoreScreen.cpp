@@ -2105,8 +2105,7 @@ void AppStoreScreen::ApplyNewList() {
 void AppStoreScreen::DrawTile(int x, int y, const store::Package &package, bool installed,
                               bool updatable, bool selected, const TileText *text) {
     if (selected) {
-        Gfx::DrawRoundedOutline(x, y, TILE_W, TILE_H, 18, Gfx::COLOR_ACCENT, 5,
-                                Gfx::COLOR_HIGHLIGHTED);
+        Gfx::DrawHighlightOutline(x, y, TILE_W, TILE_H, 18, 5, Gfx::COLOR_HIGHLIGHTED);
     } else {
         Gfx::DrawRectRounded(x, y, TILE_W, TILE_H, 18, Gfx::COLOR_BARS);
     }
@@ -2785,10 +2784,18 @@ void AppStoreScreen::DrawViewer() {
 
     Gfx::DrawRectRounded(leftX, arrowTop, arrowW, arrowH, 18,
                          (mPointerArrow == -1) ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    if (mPointerArrow == -1) {
+        Gfx::DrawHighlightOutline(leftX, arrowTop, arrowW, arrowH, 18, 4,
+                                  Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(leftX + arrowW / 2, arrowY, 56, Gfx::COLOR_TEXT, "<", Gfx::ALIGN_CENTER);
 
     Gfx::DrawRectRounded(rightX, arrowTop, arrowW, arrowH, 18,
                          (mPointerArrow == 1) ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    if (mPointerArrow == 1) {
+        Gfx::DrawHighlightOutline(rightX, arrowTop, arrowW, arrowH, 18, 4,
+                                  Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(rightX + arrowW / 2, arrowY, 56, Gfx::COLOR_TEXT, ">", Gfx::ALIGN_CENTER);
 
     DrawBottomBar(kViewerHint, "", "", mPointerHint);
@@ -3137,19 +3144,26 @@ void AppStoreScreen::DrawUninstallConfirm() {
 
     Gfx::DrawRectRounded(box.noX, box.buttonY, box.buttonW, box.buttonH, 16,
                          focusNo ? Gfx::COLOR_ACCENT : Gfx::COLOR_BARS);
-    Gfx::DrawRoundedOutline(box.noX, box.buttonY, box.buttonW, box.buttonH, 16,
-                            focusNo ? Gfx::COLOR_WHITE : Gfx::COLOR_HIGHLIGHTED,
-                            focusNo ? 6 : 4,
-                            focusNo ? Gfx::COLOR_ACCENT : Gfx::COLOR_BARS);
+    if (focusNo) {
+        Gfx::DrawHighlightOutline(box.noX, box.buttonY, box.buttonW, box.buttonH, 16, 6,
+                                  Gfx::COLOR_ACCENT);
+    } else {
+        Gfx::DrawRoundedOutline(box.noX, box.buttonY, box.buttonW, box.buttonH, 16,
+                                Gfx::COLOR_HIGHLIGHTED, 4, Gfx::COLOR_BARS);
+    }
     Gfx::Print(box.noX + box.buttonW / 2, box.buttonY + box.buttonH / 2, 28,
                focusNo ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT, "No", Gfx::ALIGN_CENTER);
 
     Gfx::DrawRectRounded(box.yesX, box.buttonY, box.buttonW, box.buttonH, 16, kUninstallFill);
-    Gfx::DrawRoundedOutline(box.yesX, box.buttonY, box.buttonW, box.buttonH, 16,
-                            focusYes ? Gfx::COLOR_WHITE : Gfx::COLOR_HIGHLIGHTED,
-                            focusYes ? 6 : 4, kUninstallFill);
+    if (focusYes) {
+        Gfx::DrawHighlightOutline(box.yesX, box.buttonY, box.buttonW, box.buttonH, 16, 6,
+                                  kUninstallFill);
+    } else {
+        Gfx::DrawRoundedOutline(box.yesX, box.buttonY, box.buttonW, box.buttonH, 16,
+                                Gfx::COLOR_HIGHLIGHTED, 4, kUninstallFill);
+    }
     Gfx::Print(box.yesX + box.buttonW / 2, box.buttonY + box.buttonH / 2, 28,
-               Gfx::COLOR_WHITE, "Uninstall", Gfx::ALIGN_CENTER);
+               Gfx::COLOR_FIXED_WHITE, "Uninstall", Gfx::ALIGN_CENTER);
 
     DrawBottomBar("Left/Right: Select  A: Choose  B: Cancel", "", "", mPointerHint);
 }
@@ -3259,9 +3273,12 @@ void AppStoreScreen::DrawDetail() {
     const int leftH = static_cast<int>(Gfx::SCREEN_HEIGHT) - BOTTOM_BAR_HEIGHT - leftY - 40;
     Gfx::DrawRectRounded(leftX, leftY, leftW, leftH, 20, Gfx::COLOR_BARS);
 
-    Gfx::DrawRoundedOutline(leftX, leftY, leftW, leftH, 20,
-                            (mDetailColumn == 0) ? Gfx::COLOR_ACCENT : Gfx::COLOR_BARS, 4,
-                            Gfx::COLOR_BARS);
+    if (mDetailColumn == 0) {
+        Gfx::DrawHighlightOutline(leftX, leftY, leftW, leftH, 20, 4, Gfx::COLOR_BARS);
+    } else {
+        Gfx::DrawRoundedOutline(leftX, leftY, leftW, leftH, 20, Gfx::COLOR_BARS, 4,
+                                Gfx::COLOR_BARS);
+    }
 
     std::string body = package->details.empty() ? package->description : package->details;
     if (body.empty()) {
@@ -3365,42 +3382,42 @@ void AppStoreScreen::DrawDetail() {
         Gfx::DrawRectRounded(buttons.x, buttons.installY, buttons.w, buttons.installH, 16,
                              Gfx::COLOR_ACCENT);
         if (focusInstall || hover == 1) {
-            Gfx::DrawRoundedOutline(buttons.x, buttons.installY, buttons.w, buttons.installH, 16,
-                                    Gfx::COLOR_WHITE, 6, Gfx::COLOR_ACCENT);
+            Gfx::DrawHighlightOutline(buttons.x, buttons.installY, buttons.w, buttons.installH, 16,
+                                      6, Gfx::COLOR_ACCENT);
         } else {
             Gfx::DrawRoundedOutline(buttons.x, buttons.installY, buttons.w, buttons.installH, 16,
                                     Gfx::COLOR_HIGHLIGHTED, 4, Gfx::COLOR_ACCENT);
         }
         Gfx::Print(buttons.x + buttons.w / 2, buttons.installY + buttons.installH / 2, 28,
-                   Gfx::COLOR_WHITE, installed ? "Update" : "Install", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, installed ? "Update" : "Install", Gfx::ALIGN_CENTER);
     }
 
     if (buttons.launch) {
         Gfx::DrawRectRounded(buttons.x, buttons.launchY, buttons.w, buttons.launchH, 16,
                              Gfx::COLOR_ACCENT);
         if (focusLaunch || hover == 0) {
-            Gfx::DrawRoundedOutline(buttons.x, buttons.launchY, buttons.w, buttons.launchH, 16,
-                                    Gfx::COLOR_WHITE, 6, Gfx::COLOR_ACCENT);
+            Gfx::DrawHighlightOutline(buttons.x, buttons.launchY, buttons.w, buttons.launchH, 16,
+                                      6, Gfx::COLOR_ACCENT);
         } else {
             Gfx::DrawRoundedOutline(buttons.x, buttons.launchY, buttons.w, buttons.launchH, 16,
                                     Gfx::COLOR_HIGHLIGHTED, 4, Gfx::COLOR_ACCENT);
         }
         Gfx::Print(buttons.x + buttons.w / 2, buttons.launchY + buttons.launchH / 2, 26,
-                   Gfx::COLOR_WHITE, "Launch", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, "Launch", Gfx::ALIGN_CENTER);
     }
 
     if (buttons.uninstall) {
         Gfx::DrawRectRounded(buttons.x, buttons.uninstallY, buttons.w, buttons.uninstallH, 16,
                              kUninstallFill);
         if (focusUninstall || hover == 2) {
-            Gfx::DrawRoundedOutline(buttons.x, buttons.uninstallY, buttons.w, buttons.uninstallH,
-                                    16, Gfx::COLOR_WHITE, 6, kUninstallFill);
+            Gfx::DrawHighlightOutline(buttons.x, buttons.uninstallY, buttons.w, buttons.uninstallH,
+                                      16, 6, kUninstallFill);
         } else {
             Gfx::DrawRoundedOutline(buttons.x, buttons.uninstallY, buttons.w, buttons.uninstallH,
                                     16, Gfx::COLOR_HIGHLIGHTED, 4, kUninstallFill);
         }
         Gfx::Print(buttons.x + buttons.w / 2, buttons.uninstallY + buttons.uninstallH / 2, 26,
-                   Gfx::COLOR_WHITE, "Uninstall", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, "Uninstall", Gfx::ALIGN_CENTER);
     }
 
     DrawStatusToast();
@@ -3430,8 +3447,8 @@ void AppStoreScreen::DrawOptions() {
         const int rowY = y + 96 + row * rowH;
         const bool selected = (row == mOptionRow);
         if (selected) {
-            Gfx::DrawRoundedOutline(x + 18, rowY, width - 36, rowH - 16, 14, Gfx::COLOR_ACCENT, 4,
-                                    Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(x + 18, rowY, width - 36, rowH - 16, 14, 4,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
         Gfx::Print(x + 44, rowY + (rowH - 16) / 2, 26, Gfx::COLOR_TEXT, labels[row],
                    Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);

@@ -348,6 +348,10 @@ void ArchiveViewerScreen::Draw() {
 
         Gfx::DrawRectFilled(0, y - 5, Gfx::SCREEN_WIDTH, ITEM_HEIGHT,
                             isSelected ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_ALT_BACKGROUND);
+        if (isSelected) {
+            Gfx::DrawHighlightOutline(0, y - 5, Gfx::SCREEN_WIDTH, ITEM_HEIGHT, 0, 4,
+                                      Gfx::COLOR_HIGHLIGHTED);
+        }
 
         SDL_Color color = isSelected ? Gfx::COLOR_WHITE : Gfx::COLOR_TEXT;
 

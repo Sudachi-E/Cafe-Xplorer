@@ -79,7 +79,7 @@ void AudioPlayerScreen::Draw() {
 
     if (mLoadError) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 100, 30,
-                   Gfx::COLOR_WHITE, "Failed to load audio", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, "Failed to load audio", Gfx::ALIGN_CENTER);
         if (!mErrorMessage.empty()) {
             Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 40, 24,
                        Gfx::COLOR_ALT_TEXT, mErrorMessage.c_str(), Gfx::ALIGN_CENTER);
@@ -93,7 +93,7 @@ void AudioPlayerScreen::Draw() {
     }
 
     Gfx::DrawMusicIcon(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 90, 180,
-                       Gfx::COLOR_WHITE, Gfx::ALIGN_CENTER);
+                       Gfx::COLOR_FIXED_WHITE, Gfx::ALIGN_CENTER);
 
     DrawPlaybackControls();
 
@@ -276,7 +276,7 @@ void AudioPlayerScreen::DrawPlaybackControls() {
     if (mIsPlaying) statusText = mIsPaused ? "Paused" : "Playing";
 
     Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 100, 30,
-               Gfx::COLOR_WHITE, statusText, Gfx::ALIGN_CENTER);
+               Gfx::COLOR_FIXED_WHITE, statusText, Gfx::ALIGN_CENTER);
 
     double currentTime = 0.0;
     if (UseFFmpeg() && mAudioDecoder) {
@@ -288,7 +288,7 @@ void AudioPlayerScreen::DrawPlaybackControls() {
     char timeStr[64];
     snprintf(timeStr, sizeof(timeStr), "%.1f / %.1f s", currentTime, mDuration);
     Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 160, 26,
-               Gfx::COLOR_WHITE, timeStr, Gfx::ALIGN_CENTER);
+               Gfx::COLOR_FIXED_WHITE, timeStr, Gfx::ALIGN_CENTER);
 
     // Progress bar
     int barWidth  = Gfx::SCREEN_WIDTH - 200;

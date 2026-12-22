@@ -43,6 +43,13 @@ int main(int argc, char const *argv[]) {
                  (unsigned long long)OSGetTitleID(), fromHbl ? 1 : 0;
 
     Settings::Initialize();
+    if (Settings::GetTheme() == ThemeSetting::White) {
+        Gfx::SetTheme(Gfx::Theme::White);
+    } else if (Settings::GetTheme() == ThemeSetting::Black) {
+        Gfx::SetTheme(Gfx::Theme::Black);
+    } else {
+        Gfx::SetTheme(Gfx::Theme::Cafe);
+    }
     
     PathConverter::AddRootDirectory("fs");
 

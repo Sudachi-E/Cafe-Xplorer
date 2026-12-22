@@ -374,6 +374,10 @@ void Screen::DrawSideArrow(int direction, bool highlighted) {
 
     Gfx::DrawRectRounded(arrowX, arrowTop, arrowW, arrowH, 18,
                          highlighted ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
+    if (highlighted) {
+        Gfx::DrawHighlightOutline(arrowX, arrowTop, arrowW, arrowH, 18, 4,
+                                  Gfx::COLOR_HIGHLIGHTED);
+    }
     Gfx::Print(arrowX + arrowW / 2, arrowY, 56, Gfx::COLOR_TEXT,
                (direction < 0) ? "<" : ">", Gfx::ALIGN_CENTER);
 }
@@ -494,6 +498,8 @@ void Screen::DrawBottomBar(const char *leftHint, const char *centerHint, const c
         if (highlightedHint < static_cast<int>(boxes.size())) {
             const HintBox &box = boxes[static_cast<size_t>(highlightedHint)];
             Gfx::DrawRectRounded(box.x - 10, box.y, box.w + 20, box.h, 8, Gfx::COLOR_HIGHLIGHTED);
+            Gfx::DrawHighlightOutline(box.x - 10, box.y, box.w + 20, box.h, 8, 3,
+                                      Gfx::COLOR_HIGHLIGHTED);
         }
     }
 

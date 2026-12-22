@@ -26,6 +26,12 @@ enum class StartPage {
     Homebrew,
 };
 
+enum class ThemeSetting {
+    Cafe,
+    Black,
+    White,
+};
+
 class Settings {
 public:
     static void Initialize();
@@ -44,6 +50,8 @@ public:
     static void SetKeyboardType(KeyboardType type);
     static StartPage GetStartPage();
     static void SetStartPage(StartPage page);
+    static ThemeSetting GetTheme();
+    static void SetTheme(ThemeSetting theme);
     static bool GetSfxEnabled();
     static void SetSfxEnabled(bool enabled);
     static bool GetVibrationEnabled();
@@ -68,6 +76,7 @@ private:
     static DateFormat sDateFormat;
     static KeyboardType sKeyboardType;
     static StartPage sStartPage;
+    static ThemeSetting sTheme;
     static bool sSfxEnabled;
     static bool sVibrationEnabled;
     static bool sBgmEnabled;

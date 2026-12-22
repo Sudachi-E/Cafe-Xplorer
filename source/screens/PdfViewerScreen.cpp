@@ -329,7 +329,7 @@ void PdfViewerScreen::Draw()
     if (mLoadError) {
         drawBars();
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 - 40, 30,
-                   Gfx::COLOR_WHITE, "Failed to load PDF", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, "Failed to load PDF", Gfx::ALIGN_CENTER);
         if (!mErrorMessage.empty())
             Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 20, 24,
                        Gfx::COLOR_ALT_TEXT, mErrorMessage.c_str(), Gfx::ALIGN_CENTER);

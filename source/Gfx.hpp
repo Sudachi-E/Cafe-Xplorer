@@ -9,17 +9,28 @@ namespace Gfx {
     constexpr uint32_t SCREEN_HEIGHT = 1080;
 
     constexpr SDL_Color COLOR_BLACK          = {0x00, 0x00, 0x00, 0xff};
-    constexpr SDL_Color COLOR_WHITE          = {0xff, 0xff, 0xff, 0xff};
-    constexpr SDL_Color COLOR_BACKGROUND     = {0xd4, 0xa5, 0x74, 0xff}; // Light brown
-    constexpr SDL_Color COLOR_ALT_BACKGROUND = {0xc9, 0x9a, 0x6a, 0xff};
-    constexpr SDL_Color COLOR_HIGHLIGHTED    = {0x8b, 0x5a, 0x3c, 0xff}; // Medium brown for highlights
-    constexpr SDL_Color COLOR_TEXT           = {0xf8, 0xf8, 0xf8, 0xff};
-    constexpr SDL_Color COLOR_ALT_TEXT       = {0xe0, 0xd0, 0xc0, 0xff};
-    constexpr SDL_Color COLOR_BARS           = {0x5c, 0x3d, 0x2e, 0xff}; // Dark brown
-    constexpr SDL_Color COLOR_ACCENT         = {0xd4, 0xa5, 0x74, 0xff};
-    constexpr SDL_Color COLOR_HIDDEN         = {0xbf, 0xbf, 0xbf, 0xff}; // Gray for hidden files
-    constexpr SDL_Color COLOR_BAR_BOTTOM_TOP = {0x3a, 0x26, 0x1a, 0xff}; // Bar gradient top
-    constexpr SDL_Color COLOR_BAR_BOTTOM_BOT = {0x28, 0x18, 0x10, 0xff}; // Bar gradient bottom
+    constexpr SDL_Color COLOR_FIXED_WHITE    = {0xff, 0xff, 0xff, 0xff};
+
+    enum class Theme {
+        Cafe,
+        Black,
+        White,
+    };
+
+    inline SDL_Color COLOR_WHITE          = {0xff, 0xff, 0xff, 0xff};
+    inline SDL_Color COLOR_BACKGROUND     = {0xd4, 0xa5, 0x74, 0xff};
+    inline SDL_Color COLOR_ALT_BACKGROUND = {0xc9, 0x9a, 0x6a, 0xff};
+    inline SDL_Color COLOR_HIGHLIGHTED    = {0x8b, 0x5a, 0x3c, 0xff};
+    inline SDL_Color COLOR_TEXT           = {0xf8, 0xf8, 0xf8, 0xff};
+    inline SDL_Color COLOR_ALT_TEXT       = {0xe0, 0xd0, 0xc0, 0xff};
+    inline SDL_Color COLOR_BARS           = {0x5c, 0x3d, 0x2e, 0xff};
+    inline SDL_Color COLOR_ACCENT         = {0xd4, 0xa5, 0x74, 0xff};
+    inline SDL_Color COLOR_HIDDEN         = {0xbf, 0xbf, 0xbf, 0xff};
+    inline SDL_Color COLOR_BAR_BOTTOM_TOP = {0x3a, 0x26, 0x1a, 0xff};
+    inline SDL_Color COLOR_BAR_BOTTOM_BOT = {0x28, 0x18, 0x10, 0xff};
+
+    void SetTheme(Theme theme);
+    Theme GetTheme();
 
     enum AlignFlags {
         ALIGN_LEFT       = 1 << 0,
@@ -47,6 +58,8 @@ namespace Gfx {
 
     void DrawRoundedOutline(int x, int y, int w, int h, int radius, SDL_Color color,
                             int thickness, SDL_Color innerColor);
+    void DrawHighlightOutline(int x, int y, int w, int h, int radius,
+                              int thickness, SDL_Color innerColor);
     void Print(int x, int y, int size, SDL_Color color, const std::string& text, AlignFlags align = ALIGN_LEFT | ALIGN_TOP);
     void PrintIcon(int x, int y, int size, SDL_Color color, const std::string& text, AlignFlags align = ALIGN_LEFT | ALIGN_TOP);
     void DrawFolderIcon(int x, int y, int size, SDL_Color color, AlignFlags align = ALIGN_LEFT | ALIGN_VERTICAL);

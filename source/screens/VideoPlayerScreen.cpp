@@ -62,7 +62,7 @@ void VideoPlayerScreen::Draw() {
         int centerX = Gfx::SCREEN_WIDTH / 2;
         int centerY = Gfx::SCREEN_HEIGHT / 2;
         
-        Gfx::Print(centerX, centerY - 30, 30, Gfx::COLOR_WHITE,
+        Gfx::Print(centerX, centerY - 30, 30, Gfx::COLOR_FIXED_WHITE,
                    "Raw Video Not Supported", Gfx::ALIGN_CENTER);
         
         Gfx::Print(centerX, centerY + 40, 24, Gfx::COLOR_ALT_TEXT,
@@ -105,7 +105,7 @@ void VideoPlayerScreen::Draw() {
         }
         
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
-                   Gfx::COLOR_WHITE, "Failed to load video", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, "Failed to load video", Gfx::ALIGN_CENTER);
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2 + 60, 28,
                    Gfx::COLOR_ALT_TEXT, errorMsg, Gfx::ALIGN_CENTER);
         DrawOverlayUI();
@@ -114,7 +114,7 @@ void VideoPlayerScreen::Draw() {
     
     if (!mVideoTexture) {
         Gfx::Print(Gfx::SCREEN_WIDTH / 2, Gfx::SCREEN_HEIGHT / 2, 30,
-                   Gfx::COLOR_WHITE, "Loading video...", Gfx::ALIGN_CENTER);
+                   Gfx::COLOR_FIXED_WHITE, "Loading video...", Gfx::ALIGN_CENTER);
         DrawOverlayUI();
         return;
     }
@@ -369,7 +369,7 @@ void VideoPlayerScreen::DrawPlaybackControls() {
     snprintf(timeStr, sizeof(timeStr), "%.1f / %.1f s",
              displayTime, mDecoder.GetDuration());
     Gfx::Print(Gfx::SCREEN_WIDTH - 40, timeY, 26,
-               Gfx::COLOR_WHITE, timeStr, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
+               Gfx::COLOR_FIXED_WHITE, timeStr, Gfx::ALIGN_RIGHT | Gfx::ALIGN_VERTICAL);
 
     int barWidth = Gfx::SCREEN_WIDTH - 80;
     int barHeight = 8;
