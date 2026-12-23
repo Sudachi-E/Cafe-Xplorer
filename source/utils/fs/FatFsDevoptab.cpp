@@ -1,4 +1,5 @@
 #include "FatFsDevoptab.hpp"
+#include "../../filemanager/FileIoLock.hpp"
 #include "../fatfs/ff.h"
 #include "../fatfs/diskio.h"
 #include <coreinit/debug.h>
@@ -97,12 +98,14 @@ static time_t fatTimestampToTimeT(WORD fdate, WORD ftime) {
 }
 
 static int fatfs_close_r(struct _reent *r, void *fd) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FRESULT fr = f_close((FIL*)fd);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
     return 0;
 }
 
 static ssize_t fatfs_write_r(struct _reent *r, void *fd, const char *ptr, size_t len) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     UINT bw;
     FRESULT fr = f_write((FIL*)fd, ptr, len, &bw);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
@@ -110,6 +113,7 @@ static ssize_t fatfs_write_r(struct _reent *r, void *fd, const char *ptr, size_t
 }
 
 static ssize_t fatfs_read_r(struct _reent *r, void *fd, char *ptr, size_t len) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     UINT br;
     FRESULT fr = f_read((FIL*)fd, ptr, len, &br);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
@@ -117,6 +121,7 @@ static ssize_t fatfs_read_r(struct _reent *r, void *fd, char *ptr, size_t len) {
 }
 
 static off_t fatfs_seek_r(struct _reent *r, void *fd, off_t pos, int dir) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FIL* fp = (FIL*)fd;
     FSIZE_t newPos;
     switch (dir) {
@@ -131,6 +136,7 @@ static off_t fatfs_seek_r(struct _reent *r, void *fd, off_t pos, int dir) {
 }
 
 static int fatfs_fstat_r(struct _reent *r, void *fd, struct stat *st) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FIL* fp = (FIL*)fd;
     memset(st, 0, sizeof(struct stat));
     st->st_mode = S_IRUSR | S_IRGRP | S_IROTH;
@@ -141,12 +147,14 @@ static int fatfs_fstat_r(struct _reent *r, void *fd, struct stat *st) {
 }
 
 static int fatfs_dirreset_r(struct _reent *r, DIR_ITER *dirState) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FRESULT fr = f_rewinddir((DIR*)dirState->dirStruct);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
     return 0;
 }
 
 static int fatfs_dirnext_r(struct _reent *r, DIR_ITER *dirState, char *filename, struct stat *filestat) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FILINFO fno;
     FRESULT fr = f_readdir((DIR*)dirState->dirStruct, &fno);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
@@ -169,12 +177,14 @@ static int fatfs_dirnext_r(struct _reent *r, DIR_ITER *dirState, char *filename,
 }
 
 static int fatfs_dirclose_r(struct _reent *r, DIR_ITER *dirState) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FRESULT fr = f_closedir((DIR*)dirState->dirStruct);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
     return 0;
 }
 
 static int fatfs_ftruncate_r(struct _reent *r, void *fd, off_t len) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FIL* fp = (FIL*)fd;
     FRESULT fr = f_lseek(fp, len);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
@@ -184,6 +194,7 @@ static int fatfs_ftruncate_r(struct _reent *r, void *fd, off_t len) {
 }
 
 static int fatfs_fsync_r(struct _reent *r, void *fd) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     FRESULT fr = f_sync((FIL*)fd);
     if (fr != FR_OK) { r->_errno = fatfs_to_errno(fr); return -1; }
     return 0;
@@ -207,6 +218,7 @@ static long fatfs_fpathconf_r(struct _reent *r, void *fd, int name) {
 
 #define GENERATE_DRIVE_FUNCTIONS(drv) \
 static int fatfs_open_r_##drv(struct _reent *r, void *fileStruct, const char *path, int flags, int mode) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     (void)mode; \
     char fatPath[256]; \
     buildFatPath(drv, fatPath, sizeof(fatPath), path); \
@@ -216,6 +228,7 @@ static int fatfs_open_r_##drv(struct _reent *r, void *fileStruct, const char *pa
     return 0; \
 } \
 static int fatfs_stat_r_##drv(struct _reent *r, const char *file, struct stat *st) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     char fatPath[256]; \
     buildFatPath(drv, fatPath, sizeof(fatPath), file); \
     FILINFO fno; \
@@ -233,6 +246,7 @@ static int fatfs_stat_r_##drv(struct _reent *r, const char *file, struct stat *s
     return 0; \
 } \
 static int fatfs_unlink_r_##drv(struct _reent *r, const char *name) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     char fatPath[256]; \
     buildFatPath(drv, fatPath, sizeof(fatPath), name); \
     FRESULT fr = f_unlink(fatPath); \
@@ -240,6 +254,7 @@ static int fatfs_unlink_r_##drv(struct _reent *r, const char *name) { \
     return 0; \
 } \
 static int fatfs_rename_r_##drv(struct _reent *r, const char *oldName, const char *newName) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     char fatOld[256], fatNew[256]; \
     buildFatPath(drv, fatOld, sizeof(fatOld), oldName); \
     buildFatPath(drv, fatNew, sizeof(fatNew), newName); \
@@ -248,6 +263,7 @@ static int fatfs_rename_r_##drv(struct _reent *r, const char *oldName, const cha
     return 0; \
 } \
 static int fatfs_mkdir_r_##drv(struct _reent *r, const char *path, int mode) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     (void)mode; \
     char fatPath[256]; \
     buildFatPath(drv, fatPath, sizeof(fatPath), path); \
@@ -256,6 +272,7 @@ static int fatfs_mkdir_r_##drv(struct _reent *r, const char *path, int mode) { \
     return 0; \
 } \
 static DIR_ITER* fatfs_diropen_r_##drv(struct _reent *r, DIR_ITER *dirState, const char *path) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     char fatPath[256]; \
     buildFatPath(drv, fatPath, sizeof(fatPath), path); \
     memset(dirState->dirStruct, 0, sizeof(DIR)); \
@@ -264,6 +281,7 @@ static DIR_ITER* fatfs_diropen_r_##drv(struct _reent *r, DIR_ITER *dirState, con
     return dirState; \
 } \
 static int fatfs_rmdir_r_##drv(struct _reent *r, const char *name) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     char fatPath[256]; \
     buildFatPath(drv, fatPath, sizeof(fatPath), name); \
     FRESULT fr = f_unlink(fatPath); \
@@ -274,6 +292,7 @@ static int fatfs_lstat_r_##drv(struct _reent *r, const char *file, struct stat *
     return fatfs_stat_r_##drv(r, file, st); \
 } \
 static int fatfs_statvfs_r_##drv(struct _reent *r, const char *path, struct statvfs *buf) { \
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex()); \
     (void)path; \
     char drvPath[4]; \
     snprintf(drvPath, sizeof(drvPath), "%d:", drv); \

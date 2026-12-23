@@ -16,6 +16,7 @@
 #include "utils/network/UpdateChecker.hpp"
 #include "utils/network/UpdateNet.hpp"
 #include "filemanager/PathConverter.hpp"
+#include "filemanager/FileWorkPool.hpp"
 #include <coreinit/title.h>
 #include <cstdio>
 #include <memory>
@@ -222,6 +223,9 @@ int main(int argc, char const *argv[]) {
 
     fileManagerScreen.reset();
     WHBLogPrintf("FileManagerScreen destroyed");
+
+    FileWorkPool::Shutdown();
+    WHBLogPrintf("File work pool stopped");
     
     Keyboard::Shutdown();
     WHBLogPrintf("Keyboard shutdown complete");

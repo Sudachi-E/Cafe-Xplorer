@@ -1,8 +1,13 @@
 #include "ArchiveExtractor.hpp"
 #include "RarExtractor.hpp"
 #include "../../filemanager/PathConverter.hpp"
+#include "../../filemanager/FileWorkPool.hpp"
+#include "../../filemanager/FileIoLock.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +23,63 @@
 namespace {
 
 constexpr size_t IO_BUFFER_SIZE = 64 * 1024;
+
+struct ParallelArchiveProgress {
+    std::mutex lock;
+    std::string name;
+    std::string error;
+    uint64_t bytesDone = 0;
+    uint64_t bytesTotal = 0;
+    std::atomic<bool> abort{false};
+    std::atomic<bool> failed{false};
+};
+
+void SetArchiveProgressName(ParallelArchiveProgress& state, const std::string& name) {
+    std::lock_guard<std::mutex> lock(state.lock);
+    state.name = name;
+}
+
+void SetArchiveError(ParallelArchiveProgress& state, const std::string& message) {
+    std::lock_guard<std::mutex> lock(state.lock);
+    if (!state.failed.load()) {
+        state.error = message;
+        state.failed.store(true);
+        state.abort.store(true);
+    }
+}
+
+void WaitForArchiveJob(const std::shared_ptr<FileWorkPool::Job>& job,
+                       const std::shared_ptr<ParallelArchiveProgress>& state,
+                       const ArchiveExtractor::ProgressCallback& progress) {
+    FileWorkPool::WaitFor(job, [state, progress]() {
+        if (!progress) {
+            return;
+        }
+        std::string name;
+        uint64_t done = 0;
+        uint64_t total = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->lock);
+            name = state->name;
+            done = state->bytesDone;
+            total = state->bytesTotal;
+        }
+        progress(name, done, total);
+    }, 16);
+    if (progress) {
+        std::string name;
+        uint64_t done = 0;
+        uint64_t total = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->lock);
+            name = state->name;
+            done = state->bytesDone;
+            total = state->bytesTotal;
+        }
+        progress(name, done, total);
+    }
+}
+
 
 uint16_t ReadU16(const uint8_t* data) {
     return static_cast<uint16_t>(data[0] | (data[1] << 8));
@@ -123,6 +185,11 @@ bool ReadExact(std::ifstream& file, uint64_t offset, void* buffer, size_t size) 
     }
     file.read(static_cast<char*>(buffer), static_cast<std::streamsize>(size));
     return static_cast<size_t>(file.gcount()) == size;
+}
+
+bool ReadExactLocked(std::ifstream& file, uint64_t offset, void* buffer, size_t size) {
+    std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+    return ReadExact(file, offset, buffer, size);
 }
 
 bool CreateDirectoryAt(const std::string& path) {
@@ -408,97 +475,93 @@ bool ParseZipDirectory(std::ifstream& file, uint64_t fileSize, std::vector<ZipEn
     return true;
 }
 
-bool ExtractZipEntry(std::ifstream& file, const ZipEntry& entry, const std::string& destination,
-                     uint64_t& bytesDone, uint64_t bytesTotal,
-                     const ArchiveExtractor::ProgressCallback& progress, std::string& error) {
-    std::vector<std::string> components;
-    if (!SplitEntryPath(entry.name, components)) {
-        error = "The archive contains an unsafe path: " + entry.name;
+bool ExtractZipEntryParallel(const std::string& archiveRealPath, const ZipEntry& entry,
+                             uint64_t dataOffset, const std::string& outputPath,
+                             const std::string& displayName, ParallelArchiveProgress& state) {
+    std::ifstream file;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        file.open(archiveRealPath.c_str(), std::ios::binary);
+    }
+    if (!file.is_open()) {
+        SetArchiveError(state, "The archive could not be opened.");
         return false;
     }
-    if (components.empty()) {
-        return true;
+    bool seekOk = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        file.clear();
+        file.seekg(static_cast<std::streamoff>(dataOffset), std::ios::beg);
+        seekOk = file.good();
     }
-
-    if (entry.isDirectory) {
-        if (!EnsureDirectoryUnder(destination, components, components.size())) {
-            error = "Could not create the folder " + components.back() + ".";
-            return false;
-        }
-        return true;
-    }
-
-    if ((entry.flags & 0x0001) != 0) {
-        error = "Password protected archives are not supported.";
-        return false;
-    }
-    if (entry.method != 0 && entry.method != 8) {
-        error = "Unsupported compression method in " + components.back() + ".";
+    if (!seekOk) {
+        SetArchiveError(state, "The archive is damaged near " + displayName + ".");
         return false;
     }
 
-    // The local header in front of the data tells how long the stored names are.
-    uint8_t localHeader[30];
-    if (!ReadExact(file, entry.localHeaderOffset, localHeader, sizeof(localHeader))
-        || ReadU32(localHeader) != 0x04034b50u) {
-        error = "The archive is damaged near " + components.back() + ".";
-        return false;
+    std::ofstream output;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        output.open(outputPath.c_str(), std::ios::binary | std::ios::trunc);
     }
-    uint64_t dataOffset = entry.localHeaderOffset + 30
-                        + ReadU16(localHeader + 26) + ReadU16(localHeader + 28);
-
-    if (!EnsureDirectoryUnder(destination, components, components.size() - 1)) {
-        error = "Could not create the folder for " + components.back() + ".";
-        return false;
-    }
-
-    const std::string displayName = components.back();
-    std::string outputPath = JoinComponents(destination, components, components.size());
-    std::ofstream output(outputPath.c_str(), std::ios::binary | std::ios::trunc);
     if (!output.is_open()) {
-        error = "Could not create " + displayName + ".";
+        SetArchiveError(state, "Could not create " + displayName + ".");
         return false;
     }
 
     std::vector<uint8_t> inputBuffer(IO_BUFFER_SIZE);
     std::vector<uint8_t> outputBuffer(IO_BUFFER_SIZE);
     bool ok = true;
+    std::string error;
     uLong actualCrc = crc32(0L, Z_NULL, 0);
-
-    file.clear();
-    file.seekg(static_cast<std::streamoff>(dataOffset), std::ios::beg);
-    if (!file.good()) {
-        error = "The archive is damaged near " + displayName + ".";
-        return false;
-    }
 
     if (entry.method == 0) {
         uint64_t remaining = entry.compressedSize;
         while (remaining > 0 && ok) {
-            size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, inputBuffer.size()));
-            file.read(reinterpret_cast<char*>(inputBuffer.data()), static_cast<std::streamsize>(chunk));
-            if (static_cast<size_t>(file.gcount()) != chunk) {
+            if (state.abort.load()) {
                 ok = false;
                 break;
             }
-            output.write(reinterpret_cast<const char*>(inputBuffer.data()),
-                         static_cast<std::streamsize>(chunk));
-            if (!output.good()) {
+            size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, inputBuffer.size()));
+            bool readOk = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                file.read(reinterpret_cast<char*>(inputBuffer.data()), static_cast<std::streamsize>(chunk));
+                readOk = static_cast<size_t>(file.gcount()) == chunk;
+            }
+            if (!readOk) {
+                ok = false;
+                break;
+            }
+            bool writeOk = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                output.write(reinterpret_cast<const char*>(inputBuffer.data()),
+                             static_cast<std::streamsize>(chunk));
+                writeOk = output.good();
+            }
+            if (!writeOk) {
                 ok = false;
                 break;
             }
             actualCrc = crc32(actualCrc, inputBuffer.data(), static_cast<uInt>(chunk));
             remaining -= chunk;
-            bytesDone += chunk;
-            if (progress) {
-                progress(displayName, bytesDone, bytesTotal);
+            {
+                std::lock_guard<std::mutex> lock(state.lock);
+                state.bytesDone += chunk;
             }
         }
     } else {
         z_stream stream;
         std::memset(&stream, 0, sizeof(stream));
         if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
-            error = "Decompression could not start.";
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                output.close();
+                file.close();
+                std::remove(outputPath.c_str());
+            }
+            SetArchiveError(state, "Decompression could not start.");
             return false;
         }
 
@@ -506,6 +569,10 @@ bool ExtractZipEntry(std::ifstream& file, const ZipEntry& entry, const std::stri
         uint64_t outputRemaining = entry.uncompressedSize;
 
         while (outputRemaining > 0 && ok) {
+            if (state.abort.load()) {
+                ok = false;
+                break;
+            }
             if (stream.avail_in == 0) {
                 size_t chunk = static_cast<size_t>(std::min<uint64_t>(inputRemaining,
                                                                      inputBuffer.size()));
@@ -513,9 +580,14 @@ bool ExtractZipEntry(std::ifstream& file, const ZipEntry& entry, const std::stri
                     ok = false;
                     break;
                 }
-                file.read(reinterpret_cast<char*>(inputBuffer.data()),
-                          static_cast<std::streamsize>(chunk));
-                if (static_cast<size_t>(file.gcount()) != chunk) {
+                bool readOk = false;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                    file.read(reinterpret_cast<char*>(inputBuffer.data()),
+                              static_cast<std::streamsize>(chunk));
+                    readOk = static_cast<size_t>(file.gcount()) == chunk;
+                }
+                if (!readOk) {
                     ok = false;
                     break;
                 }
@@ -540,25 +612,39 @@ bool ExtractZipEntry(std::ifstream& file, const ZipEntry& entry, const std::stri
                 break;
             }
 
-            output.write(reinterpret_cast<const char*>(outputBuffer.data()),
-                         static_cast<std::streamsize>(produced));
-            if (!output.good()) {
+            bool writeOk = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                output.write(reinterpret_cast<const char*>(outputBuffer.data()),
+                             static_cast<std::streamsize>(produced));
+                writeOk = output.good();
+            }
+            if (!writeOk) {
                 ok = false;
                 break;
             }
 
             actualCrc = crc32(actualCrc, outputBuffer.data(), static_cast<uInt>(produced));
             outputRemaining -= produced;
-            bytesDone += produced;
-            if (progress) {
-                progress(displayName, bytesDone, bytesTotal);
+            {
+                std::lock_guard<std::mutex> lock(state.lock);
+                state.bytesDone += produced;
             }
         }
 
         inflateEnd(&stream);
     }
 
-    output.close();
+    bool closeGood = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        output.close();
+        file.close();
+        closeGood = output.good();
+    }
+    if (ok && !closeGood) {
+        ok = false;
+    }
 
     if (ok && static_cast<uint32_t>(actualCrc) != entry.crc) {
         error = "The contents of " + displayName + " are damaged.";
@@ -566,14 +652,140 @@ bool ExtractZipEntry(std::ifstream& file, const ZipEntry& entry, const std::stri
     }
 
     if (!ok) {
-        // Do not leave a half written file behind.
-        std::remove(outputPath.c_str());
+        {
+            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+            std::remove(outputPath.c_str());
+        }
         if (error.empty()) {
             error = "Could not extract " + displayName + ".";
         }
+        SetArchiveError(state, error);
         return false;
     }
 
+    return true;
+}
+
+bool ExtractZipEntriesParallel(const std::string& archiveRealPath,
+                               const std::vector<ZipEntry>& entries,
+                               const std::string& destinationRealPath,
+                               const ArchiveExtractor::ProgressCallback& progress,
+                               std::string& error) {
+    if (entries.empty()) {
+        return true;
+    }
+
+    uint64_t totalBytes = 0;
+    for (const auto& entry : entries) {
+        if (!entry.isDirectory) {
+            totalBytes += entry.uncompressedSize;
+        }
+    }
+
+    auto state = std::make_shared<ParallelArchiveProgress>();
+    {
+        std::lock_guard<std::mutex> lock(state->lock);
+        state->bytesTotal = totalBytes;
+    }
+
+    auto job = FileWorkPool::Submit([archiveRealPath, entries, destinationRealPath, state]() {
+        for (const auto& entry : entries) {
+            std::vector<std::string> components;
+            if (!SplitEntryPath(entry.name, components)) {
+                SetArchiveError(*state, "The archive contains an unsafe path: " + entry.name);
+                return;
+            }
+            if (components.empty()) {
+                continue;
+            }
+            if (entry.isDirectory) {
+                continue;
+            }
+            if ((entry.flags & 0x0001) != 0) {
+                SetArchiveError(*state, "Password protected archives are not supported.");
+                return;
+            }
+            if (entry.method != 0 && entry.method != 8) {
+                SetArchiveError(*state, "Unsupported compression method in " + components.back() + ".");
+                return;
+            }
+        }
+
+        struct ParallelZipWork {
+            ZipEntry entry;
+            uint64_t dataOffset = 0;
+            std::string outputPath;
+            std::string displayName;
+        };
+
+        std::vector<ParallelZipWork> work;
+        {
+            std::ifstream archiveFile;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                archiveFile.open(archiveRealPath.c_str(), std::ios::binary);
+            }
+            if (!archiveFile.is_open()) {
+                SetArchiveError(*state, "The archive could not be opened.");
+                return;
+            }
+            for (const auto& entry : entries) {
+                std::vector<std::string> components;
+                if (!SplitEntryPath(entry.name, components) || components.empty()) {
+                    continue;
+                }
+                if (entry.isDirectory) {
+                    if (!EnsureDirectoryUnder(destinationRealPath, components, components.size())) {
+                        SetArchiveError(*state, "Could not create the folder " + components.back() + ".");
+                        return;
+                    }
+                    continue;
+                }
+                if (!EnsureDirectoryUnder(destinationRealPath, components, components.size() - 1)) {
+                    SetArchiveError(*state, "Could not create the folder for " + components.back() + ".");
+                    return;
+                }
+                uint8_t localHeader[30];
+                if (!ReadExactLocked(archiveFile, entry.localHeaderOffset, localHeader, sizeof(localHeader))
+                    || ReadU32(localHeader) != 0x04034b50u) {
+                    SetArchiveError(*state, "The archive is damaged near " + components.back() + ".");
+                    return;
+                }
+                ParallelZipWork item;
+                item.entry = entry;
+                item.dataOffset = entry.localHeaderOffset + 30
+                                + ReadU16(localHeader + 26) + ReadU16(localHeader + 28);
+                item.displayName = components.back();
+                item.outputPath = JoinComponents(destinationRealPath, components, components.size());
+                work.push_back(std::move(item));
+            }
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                archiveFile.close();
+            }
+        }
+
+        std::vector<std::function<void()>> tasks;
+        tasks.reserve(work.size());
+        for (const auto& item : work) {
+            tasks.emplace_back([archiveRealPath, item, state]() {
+                if (state->abort.load()) {
+                    return;
+                }
+                SetArchiveProgressName(*state, item.displayName);
+                ExtractZipEntryParallel(archiveRealPath, item.entry, item.dataOffset,
+                                        item.outputPath, item.displayName, *state);
+            });
+        }
+        FileWorkPool::RunParallel(std::move(tasks));
+    });
+
+    WaitForArchiveJob(job, state, progress);
+    if (state->failed.load()) {
+        std::lock_guard<std::mutex> lock(state->lock);
+        error = state->error;
+        return false;
+    }
     return true;
 }
 
@@ -603,9 +815,14 @@ bool ExtractZipArchive(const std::string& archiveRealPath, const std::string& de
         return false;
     }
 
+    std::vector<ZipEntry> selected;
     uint64_t totalBytes = 0;
     for (const auto& entry : entries) {
-        if (!entry.isDirectory && (!filter || filter(entry.name))) {
+        if (filter && !filter(entry.name)) {
+            continue;
+        }
+        selected.push_back(entry);
+        if (!entry.isDirectory) {
             totalBytes += entry.uncompressedSize;
         }
     }
@@ -613,18 +830,7 @@ bool ExtractZipArchive(const std::string& archiveRealPath, const std::string& de
     WHBLogPrintf("Archive: extracting %zu ZIP entries (%llu bytes)", entries.size(),
                  static_cast<unsigned long long>(totalBytes));
 
-    uint64_t bytesDone = 0;
-    for (const auto& entry : entries) {
-        if (filter && !filter(entry.name)) {
-            continue;
-        }
-        if (!ExtractZipEntry(file, entry, destinationRealPath, bytesDone, totalBytes,
-                             progress, error)) {
-            return false;
-        }
-    }
-
-    return true;
+    return ExtractZipEntriesParallel(archiveRealPath, selected, destinationRealPath, progress, error);
 }
 
 bool ListZipArchive(const std::string& archiveRealPath, std::vector<ArchiveExtractor::Entry>& entries,
@@ -702,8 +908,6 @@ bool ExtractZipSelection(const std::string& archiveRealPath, const std::string& 
         return false;
     }
 
-    // The selected item is placed directly in the destination folder, so the
-    // path it has above it inside the archive is dropped.
     size_t stripLength = selection.find_last_of('/');
     stripLength = (stripLength == std::string::npos) ? 0 : stripLength + 1;
 
@@ -737,16 +941,15 @@ bool ExtractZipSelection(const std::string& archiveRealPath, const std::string& 
                  selected.size(), static_cast<unsigned long long>(totalBytes),
                  selection.c_str());
 
-    uint64_t bytesDone = 0;
-    for (const auto& entry : selected) {
-        if (!ExtractZipEntry(file, entry, destinationRealPath, bytesDone, totalBytes,
-                             progress, error)) {
-            return false;
-        }
-    }
-
-    return true;
+    return ExtractZipEntriesParallel(archiveRealPath, selected, destinationRealPath, progress, error);
 }
+
+struct CompressedFileData {
+    bool ok = false;
+    uint32_t crc = 0;
+    uint64_t compressedSize = 0;
+    uint64_t uncompressedSize = 0;
+};
 
 struct ZipWriteEntry {
     std::string name;
@@ -824,330 +1027,9 @@ void EncodeDosDateTime(time_t modifiedTime, uint16_t& dosTime, uint16_t& dosDate
                                   | timeInfo.tm_mday);
 }
 
-bool CollectZipItems(const std::string& realDir, const std::string& archiveDir,
-                     std::vector<ZipSourceItem>& items, std::string& error) {
-    DIR* dir = opendir(realDir.c_str());
-    if (!dir) {
-        error = "Could not open the folder " + BaseName(realDir) + ".";
-        return false;
-    }
-
-    std::vector<std::string> names;
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != nullptr) {
-        if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") {
-            continue;
-        }
-        names.emplace_back(entry->d_name);
-    }
-    closedir(dir);
-    std::sort(names.begin(), names.end());
-
-    for (const std::string& name : names) {
-        std::string realChild = realDir;
-        if (realChild.empty() || realChild.back() != '/') {
-            realChild += '/';
-        }
-        realChild += name;
-
-        struct stat childStat;
-        if (stat(realChild.c_str(), &childStat) != 0) {
-            error = "Could not read " + name + ".";
-            return false;
-        }
-
-        ZipSourceItem item;
-        item.realPath = realChild;
-        item.modifiedTime = childStat.st_mtime;
-        if (S_ISDIR(childStat.st_mode)) {
-            item.name = archiveDir + name + "/";
-            item.isDirectory = true;
-            items.push_back(item);
-            if (!CollectZipItems(realChild, item.name, items, error)) {
-                return false;
-            }
-        } else {
-            item.name = archiveDir + name;
-            item.isDirectory = false;
-            item.size = childStat.st_size > 0 ? static_cast<uint64_t>(childStat.st_size) : 0;
-            items.push_back(item);
-        }
-    }
-
-    return true;
-}
-
-bool CompressZipArchive(const std::string& sourcePath, const std::string& destinationRealPath,
-                        const ArchiveExtractor::ProgressCallback& progress, std::string& error) {
-    std::string displayPath = sourcePath;
-    while (displayPath.size() > 1 && displayPath.back() == '/') {
-        displayPath.pop_back();
-    }
-    std::string sourceName = BaseName(displayPath);
-    if (sourceName.empty() || sourceName == "." || sourceName == "..") {
-        error = "This item name cannot be used in a ZIP archive.";
-        return false;
-    }
-
-    std::string realSource = PathConverter::ToRealPath(sourcePath);
-    while (realSource.size() > 1 && realSource.back() == '/') {
-        realSource.pop_back();
-    }
-
-    struct stat sourceStat;
-    if (stat(realSource.c_str(), &sourceStat) != 0) {
-        error = "The item could not be found.";
-        return false;
-    }
-
-    std::vector<ZipSourceItem> items;
-    if (S_ISDIR(sourceStat.st_mode)) {
-        ZipSourceItem root;
-        root.realPath = realSource;
-        root.name = sourceName + "/";
-        root.isDirectory = true;
-        root.modifiedTime = sourceStat.st_mtime;
-        items.push_back(root);
-        if (!CollectZipItems(realSource, root.name, items, error)) {
-            return false;
-        }
-    } else {
-        ZipSourceItem root;
-        root.realPath = realSource;
-        root.name = sourceName;
-        root.isDirectory = false;
-        root.size = sourceStat.st_size > 0 ? static_cast<uint64_t>(sourceStat.st_size) : 0;
-        root.modifiedTime = sourceStat.st_mtime;
-        items.push_back(root);
-    }
-
-    uint64_t totalBytes = 0;
-    for (const auto& item : items) {
-        if (!item.isDirectory) {
-            totalBytes += item.size;
-        }
-    }
-
-    std::ofstream output(destinationRealPath.c_str(), std::ios::binary | std::ios::trunc);
-    if (!output.is_open()) {
-        error = "The ZIP file could not be created.";
-        return false;
-    }
-
-    WHBLogPrintf("Archive: compressing %zu items (%llu bytes) into %s", items.size(),
-                 static_cast<unsigned long long>(totalBytes), destinationRealPath.c_str());
-
-    uint64_t bytesWritten = 0;
-    uint64_t bytesDone = 0;
-    uint64_t lastReportedBytes = 0;
-    ArchiveExtractor::ProgressCallback throttledProgress =
-        ThrottleProgress(progress, lastReportedBytes);
-
-    std::vector<uint8_t> inputBuffer(IO_BUFFER_SIZE);
-    std::vector<uint8_t> outputBuffer(IO_BUFFER_SIZE);
-    std::vector<ZipWriteEntry> entries;
-    entries.reserve(items.size());
-
+bool WriteZipCentralDirectory(std::ofstream& output, const std::vector<ZipWriteEntry>& entries,
+                              uint64_t& bytesWritten, std::string& error) {
     bool ok = true;
-    for (const auto& item : items) {
-        if (!ok) {
-            break;
-        }
-        if (item.name.size() > 0xFFFFu) {
-            error = "An item name is too long for a ZIP archive.";
-            ok = false;
-            break;
-        }
-
-        ZipWriteEntry zipEntry;
-        zipEntry.name = item.name;
-        zipEntry.flags = 0x0800; // UTF-8 names
-        zipEntry.method = item.isDirectory ? 0 : 8;
-        zipEntry.isDirectory = item.isDirectory;
-        zipEntry.localHeaderOffset = bytesWritten;
-        EncodeDosDateTime(item.modifiedTime, zipEntry.dosTime, zipEntry.dosDate);
-
-        // Only files near the 4 GiB limit need the ZIP64 size fields.
-        const bool zip64Sizes = !item.isDirectory && item.size >= 0xFF000000ull;
-        zipEntry.zip64Sizes = zip64Sizes;
-
-        const uint16_t nameLength = static_cast<uint16_t>(item.name.size());
-        const uint16_t extraLength = zip64Sizes ? 20 : 0;
-        const uint16_t versionNeeded = zip64Sizes ? 45 : 20;
-
-        uint8_t localHeader[30] = {};
-        PutU32(localHeader, 0x04034b50u);
-        PutU16(localHeader + 4, versionNeeded);
-        PutU16(localHeader + 6, zipEntry.flags);
-        PutU16(localHeader + 8, zipEntry.method);
-        PutU16(localHeader + 10, zipEntry.dosTime);
-        PutU16(localHeader + 12, zipEntry.dosDate);
-        PutU32(localHeader + 14, 0);
-        PutU32(localHeader + 18, zip64Sizes ? 0xFFFFFFFFu : 0);
-        PutU32(localHeader + 22, zip64Sizes ? 0xFFFFFFFFu : 0);
-        PutU16(localHeader + 26, nameLength);
-        PutU16(localHeader + 28, extraLength);
-
-        if (!WriteBytes(output, localHeader, sizeof(localHeader), bytesWritten)
-            || !WriteBytes(output, item.name.data(), item.name.size(), bytesWritten)) {
-            error = "Could not write the ZIP file.";
-            ok = false;
-            break;
-        }
-
-        if (zip64Sizes) {
-            uint8_t extra[20] = {};
-            PutU16(extra, 0x0001);
-            PutU16(extra + 2, 16);
-            PutU64(extra + 4, 0);
-            PutU64(extra + 12, 0);
-            if (!WriteBytes(output, extra, sizeof(extra), bytesWritten)) {
-                error = "Could not write the ZIP file.";
-                ok = false;
-                break;
-            }
-        }
-
-        if (!item.isDirectory) {
-            std::ifstream input(item.realPath.c_str(), std::ios::binary);
-            if (!input.is_open()) {
-                error = "Could not open " + BaseName(item.name) + ".";
-                ok = false;
-                break;
-            }
-
-            z_stream stream;
-            std::memset(&stream, 0, sizeof(stream));
-            if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8,
-                             Z_DEFAULT_STRATEGY) != Z_OK) {
-                error = "Compression could not start.";
-                ok = false;
-                break;
-            }
-
-            uLong checksum = crc32(0L, Z_NULL, 0);
-            uint64_t uncompressedSize = 0;
-            uint64_t compressedSize = 0;
-            bool fileOk = true;
-
-            while (true) {
-                input.read(reinterpret_cast<char*>(inputBuffer.data()),
-                           static_cast<std::streamsize>(inputBuffer.size()));
-                std::streamsize bytesRead = input.gcount();
-                if (bytesRead <= 0) {
-                    if (input.bad()) {
-                        fileOk = false;
-                    }
-                    break;
-                }
-
-                checksum = crc32(checksum, inputBuffer.data(), static_cast<uInt>(bytesRead));
-                uncompressedSize += static_cast<uint64_t>(bytesRead);
-                stream.next_in = inputBuffer.data();
-                stream.avail_in = static_cast<uInt>(bytesRead);
-
-                while (stream.avail_in > 0) {
-                    stream.next_out = outputBuffer.data();
-                    stream.avail_out = static_cast<uInt>(outputBuffer.size());
-                    int result = deflate(&stream, Z_NO_FLUSH);
-                    if (result != Z_OK) {
-                        fileOk = false;
-                        break;
-                    }
-                    size_t produced = outputBuffer.size() - stream.avail_out;
-                    if (produced > 0) {
-                        if (!WriteBytes(output, outputBuffer.data(), produced, bytesWritten)) {
-                            error = "Could not write the ZIP file.";
-                            fileOk = false;
-                            break;
-                        }
-                        compressedSize += produced;
-                    }
-                }
-                if (!fileOk) {
-                    break;
-                }
-
-                bytesDone += static_cast<uint64_t>(bytesRead);
-                if (throttledProgress) {
-                    throttledProgress(item.name, bytesDone, totalBytes);
-                }
-            }
-
-            if (fileOk) {
-                int result = Z_OK;
-                while (result != Z_STREAM_END) {
-                    stream.next_out = outputBuffer.data();
-                    stream.avail_out = static_cast<uInt>(outputBuffer.size());
-                    result = deflate(&stream, Z_FINISH);
-                    if (result != Z_OK && result != Z_STREAM_END) {
-                        fileOk = false;
-                        break;
-                    }
-                    size_t produced = outputBuffer.size() - stream.avail_out;
-                    if (produced > 0) {
-                        if (!WriteBytes(output, outputBuffer.data(), produced, bytesWritten)) {
-                            error = "Could not write the ZIP file.";
-                            fileOk = false;
-                            break;
-                        }
-                        compressedSize += produced;
-                    }
-                }
-            }
-
-            deflateEnd(&stream);
-
-            if (!fileOk) {
-                if (error.empty()) {
-                    error = "Could not read " + BaseName(item.name) + ".";
-                }
-                ok = false;
-                break;
-            }
-
-            zipEntry.crc = static_cast<uint32_t>(checksum);
-            zipEntry.compressedSize = compressedSize;
-            zipEntry.uncompressedSize = uncompressedSize;
-
-            // Fills in the local header now that the sizes and CRC are known.
-            output.seekp(static_cast<std::streamoff>(zipEntry.localHeaderOffset + 14),
-                         std::ios::beg);
-            uint8_t patch[12];
-            PutU32(patch, zipEntry.crc);
-            PutU32(patch + 4, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(compressedSize));
-            PutU32(patch + 8, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(uncompressedSize));
-            output.write(reinterpret_cast<const char*>(patch), sizeof(patch));
-            if (!output.good()) {
-                error = "Could not write the ZIP file.";
-                ok = false;
-                break;
-            }
-            if (zip64Sizes) {
-                output.seekp(static_cast<std::streamoff>(zipEntry.localHeaderOffset + 30
-                                                         + nameLength + 8),
-                             std::ios::beg);
-                uint8_t sizes[16];
-                PutU64(sizes, uncompressedSize);
-                PutU64(sizes + 8, compressedSize);
-                output.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
-                if (!output.good()) {
-                    error = "Could not write the ZIP file.";
-                    ok = false;
-                    break;
-                }
-            }
-            output.seekp(0, std::ios::end);
-            if (!output.good()) {
-                error = "Could not write the ZIP file.";
-                ok = false;
-                break;
-            }
-        }
-
-        entries.push_back(zipEntry);
-    }
-
     uint64_t centralOffset = 0;
     uint64_t centralSize = 0;
     if (ok) {
@@ -1191,7 +1073,7 @@ bool CompressZipArchive(const std::string& sourcePath, const std::string& destin
 
             uint8_t centralHeader[46] = {};
             PutU32(centralHeader, 0x02014b50u);
-            PutU16(centralHeader + 4, 0x031E); // Unix, version 3.0
+            PutU16(centralHeader + 4, 0x031E);
             PutU16(centralHeader + 6, zip64Central ? 45 : 20);
             PutU16(centralHeader + 8, entry.flags);
             PutU16(centralHeader + 10, entry.method);
@@ -1272,18 +1154,780 @@ bool CompressZipArchive(const std::string& sourcePath, const std::string& destin
             }
         }
     }
+    return ok;
+}
 
-    output.close();
-    if (!output.good()) {
+bool CollectZipItems(const std::string& realDir, const std::string& archiveDir,
+                     std::vector<ZipSourceItem>& items, std::string& error) {
+    DIR* dir = opendir(realDir.c_str());
+    if (!dir) {
+        error = "Could not open the folder " + BaseName(realDir) + ".";
+        return false;
+    }
+
+    std::vector<std::string> names;
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") {
+            continue;
+        }
+        names.emplace_back(entry->d_name);
+    }
+    closedir(dir);
+    std::sort(names.begin(), names.end());
+
+    for (const std::string& name : names) {
+        std::string realChild = realDir;
+        if (realChild.empty() || realChild.back() != '/') {
+            realChild += '/';
+        }
+        realChild += name;
+
+        struct stat childStat;
+        if (stat(realChild.c_str(), &childStat) != 0) {
+            error = "Could not read " + name + ".";
+            return false;
+        }
+
+        ZipSourceItem item;
+        item.realPath = realChild;
+        item.modifiedTime = childStat.st_mtime;
+        if (S_ISDIR(childStat.st_mode)) {
+            item.name = archiveDir + name + "/";
+            item.isDirectory = true;
+            items.push_back(item);
+            if (!CollectZipItems(realChild, item.name, items, error)) {
+                return false;
+            }
+        } else {
+            item.name = archiveDir + name;
+            item.isDirectory = false;
+            item.size = childStat.st_size > 0 ? static_cast<uint64_t>(childStat.st_size) : 0;
+            items.push_back(item);
+        }
+    }
+
+    return true;
+}
+
+bool CompressFileToTemp(const ZipSourceItem& item, const std::string& tempPath,
+                        ParallelArchiveProgress& state, CompressedFileData& result,
+                        std::string& error) {
+    std::ifstream input;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        input.open(item.realPath.c_str(), std::ios::binary);
+    }
+    if (!input.is_open()) {
+        error = "Could not open " + BaseName(item.name) + ".";
+        return false;
+    }
+
+    std::ofstream temp;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        temp.open(tempPath.c_str(), std::ios::binary | std::ios::trunc);
+    }
+    if (!temp.is_open()) {
+        error = "Could not write the ZIP file.";
+        return false;
+    }
+
+    z_stream stream;
+    std::memset(&stream, 0, sizeof(stream));
+    if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8,
+                     Z_DEFAULT_STRATEGY) != Z_OK) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+            input.close();
+            temp.close();
+            std::remove(tempPath.c_str());
+        }
+        error = "Compression could not start.";
+        return false;
+    }
+
+    std::vector<uint8_t> inputBuffer(IO_BUFFER_SIZE);
+    std::vector<uint8_t> outputBuffer(IO_BUFFER_SIZE);
+    uLong checksum = crc32(0L, Z_NULL, 0);
+    uint64_t uncompressedSize = 0;
+    uint64_t compressedSize = 0;
+    bool fileOk = true;
+
+    while (true) {
+        if (state.abort.load()) {
+            fileOk = false;
+            break;
+        }
+        std::streamsize bytesRead = 0;
+        bool readBad = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+            input.read(reinterpret_cast<char*>(inputBuffer.data()),
+                       static_cast<std::streamsize>(inputBuffer.size()));
+            bytesRead = input.gcount();
+            readBad = input.bad();
+        }
+        if (bytesRead <= 0) {
+            if (readBad) {
+                fileOk = false;
+            }
+            break;
+        }
+
+        checksum = crc32(checksum, inputBuffer.data(), static_cast<uInt>(bytesRead));
+        uncompressedSize += static_cast<uint64_t>(bytesRead);
+        stream.next_in = inputBuffer.data();
+        stream.avail_in = static_cast<uInt>(bytesRead);
+
+        while (stream.avail_in > 0) {
+            if (state.abort.load()) {
+                fileOk = false;
+                break;
+            }
+            stream.next_out = outputBuffer.data();
+            stream.avail_out = static_cast<uInt>(outputBuffer.size());
+            int resultCode = deflate(&stream, Z_NO_FLUSH);
+            if (resultCode != Z_OK) {
+                error = "Could not write the ZIP file.";
+                fileOk = false;
+                break;
+            }
+            size_t produced = outputBuffer.size() - stream.avail_out;
+            if (produced > 0) {
+                bool writeGood = true;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                    temp.write(reinterpret_cast<const char*>(outputBuffer.data()),
+                               static_cast<std::streamsize>(produced));
+                    writeGood = temp.good();
+                }
+                if (!writeGood) {
+                    error = "Could not write the ZIP file.";
+                    fileOk = false;
+                    break;
+                }
+                compressedSize += produced;
+            }
+        }
+        if (!fileOk) {
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state.lock);
+            state.bytesDone += static_cast<uint64_t>(bytesRead);
+        }
+    }
+
+    if (fileOk) {
+        int resultCode = Z_OK;
+        while (resultCode != Z_STREAM_END) {
+            stream.next_out = outputBuffer.data();
+            stream.avail_out = static_cast<uInt>(outputBuffer.size());
+            resultCode = deflate(&stream, Z_FINISH);
+            if (resultCode != Z_OK && resultCode != Z_STREAM_END) {
+                error = "Could not write the ZIP file.";
+                fileOk = false;
+                break;
+            }
+            size_t produced = outputBuffer.size() - stream.avail_out;
+            if (produced > 0) {
+                bool writeGood = true;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                    temp.write(reinterpret_cast<const char*>(outputBuffer.data()),
+                               static_cast<std::streamsize>(produced));
+                    writeGood = temp.good();
+                }
+                if (!writeGood) {
+                    error = "Could not write the ZIP file.";
+                    fileOk = false;
+                    break;
+                }
+                compressedSize += produced;
+            }
+        }
+    }
+
+    deflateEnd(&stream);
+
+    bool closeGood = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        input.close();
+        temp.close();
+        closeGood = temp.good();
+    }
+    if (fileOk && !closeGood) {
+        error = "Could not write the ZIP file.";
+        fileOk = false;
+    }
+
+    if (!fileOk) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+            std::remove(tempPath.c_str());
+        }
+        if (error.empty()) {
+            error = "Could not read " + BaseName(item.name) + ".";
+        }
+        return false;
+    }
+
+    result.ok = true;
+    result.crc = static_cast<uint32_t>(checksum);
+    result.compressedSize = compressedSize;
+    result.uncompressedSize = uncompressedSize;
+    return true;
+}
+
+bool CompressZipArchiveSequential(const std::vector<ZipSourceItem>& items,
+                                  const std::string& destinationRealPath,
+                                  uint64_t totalBytes,
+                                  ParallelArchiveProgress& state) {
+    std::string error;
+    std::ofstream output;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        output.open(destinationRealPath.c_str(), std::ios::binary | std::ios::trunc);
+    }
+    if (!output.is_open()) {
+        SetArchiveError(state, "The ZIP file could not be created.");
+        return false;
+    }
+
+    WHBLogPrintf("Archive: compressing %zu items (%llu bytes) into %s", items.size(),
+                 static_cast<unsigned long long>(totalBytes), destinationRealPath.c_str());
+
+    uint64_t bytesWritten = 0;
+    uint64_t bytesDone = 0;
+    std::vector<uint8_t> inputBuffer(IO_BUFFER_SIZE);
+    std::vector<uint8_t> outputBuffer(IO_BUFFER_SIZE);
+    std::vector<ZipWriteEntry> entries;
+    entries.reserve(items.size());
+
+    bool ok = true;
+    for (const auto& item : items) {
+        if (!ok) {
+            break;
+        }
+        if (item.name.size() > 0xFFFFu) {
+            error = "An item name is too long for a ZIP archive.";
+            ok = false;
+            break;
+        }
+
+        ZipWriteEntry zipEntry;
+        zipEntry.name = item.name;
+        zipEntry.flags = 0x0800;
+        zipEntry.method = item.isDirectory ? 0 : 8;
+        zipEntry.isDirectory = item.isDirectory;
+        zipEntry.localHeaderOffset = bytesWritten;
+        EncodeDosDateTime(item.modifiedTime, zipEntry.dosTime, zipEntry.dosDate);
+
+        const bool zip64Sizes = !item.isDirectory && item.size >= 0xFF000000ull;
+        zipEntry.zip64Sizes = zip64Sizes;
+
+        const uint16_t nameLength = static_cast<uint16_t>(item.name.size());
+        const uint16_t extraLength = zip64Sizes ? 20 : 0;
+        const uint16_t versionNeeded = zip64Sizes ? 45 : 20;
+
+        uint8_t localHeader[30] = {};
+        PutU32(localHeader, 0x04034b50u);
+        PutU16(localHeader + 4, versionNeeded);
+        PutU16(localHeader + 6, zipEntry.flags);
+        PutU16(localHeader + 8, zipEntry.method);
+        PutU16(localHeader + 10, zipEntry.dosTime);
+        PutU16(localHeader + 12, zipEntry.dosDate);
+        PutU32(localHeader + 14, 0);
+        PutU32(localHeader + 18, zip64Sizes ? 0xFFFFFFFFu : 0);
+        PutU32(localHeader + 22, zip64Sizes ? 0xFFFFFFFFu : 0);
+        PutU16(localHeader + 26, nameLength);
+        PutU16(localHeader + 28, extraLength);
+
+        if (!WriteBytes(output, localHeader, sizeof(localHeader), bytesWritten)
+            || !WriteBytes(output, item.name.data(), item.name.size(), bytesWritten)) {
+            error = "Could not write the ZIP file.";
+            ok = false;
+            break;
+        }
+
+        if (zip64Sizes) {
+            uint8_t extra[20] = {};
+            PutU16(extra, 0x0001);
+            PutU16(extra + 2, 16);
+            PutU64(extra + 4, 0);
+            PutU64(extra + 12, 0);
+            if (!WriteBytes(output, extra, sizeof(extra), bytesWritten)) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+        }
+
+        if (!item.isDirectory) {
+            SetArchiveProgressName(state, item.name);
+            std::ifstream input;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                input.open(item.realPath.c_str(), std::ios::binary);
+            }
+            if (!input.is_open()) {
+                error = "Could not open " + BaseName(item.name) + ".";
+                ok = false;
+                break;
+            }
+
+            z_stream stream;
+            std::memset(&stream, 0, sizeof(stream));
+            if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8,
+                             Z_DEFAULT_STRATEGY) != Z_OK) {
+                error = "Compression could not start.";
+                ok = false;
+                break;
+            }
+
+            uLong checksum = crc32(0L, Z_NULL, 0);
+            uint64_t uncompressedSize = 0;
+            uint64_t compressedSize = 0;
+            bool fileOk = true;
+
+            while (true) {
+                std::streamsize bytesRead = 0;
+                bool readBad = false;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                    input.read(reinterpret_cast<char*>(inputBuffer.data()),
+                               static_cast<std::streamsize>(inputBuffer.size()));
+                    bytesRead = input.gcount();
+                    readBad = input.bad();
+                }
+                if (bytesRead <= 0) {
+                    if (readBad) {
+                        fileOk = false;
+                    }
+                    break;
+                }
+
+                checksum = crc32(checksum, inputBuffer.data(), static_cast<uInt>(bytesRead));
+                uncompressedSize += static_cast<uint64_t>(bytesRead);
+                stream.next_in = inputBuffer.data();
+                stream.avail_in = static_cast<uInt>(bytesRead);
+
+                while (stream.avail_in > 0) {
+                    stream.next_out = outputBuffer.data();
+                    stream.avail_out = static_cast<uInt>(outputBuffer.size());
+                    int resultCode = deflate(&stream, Z_NO_FLUSH);
+                    if (resultCode != Z_OK) {
+                        fileOk = false;
+                        break;
+                    }
+                    size_t produced = outputBuffer.size() - stream.avail_out;
+                    if (produced > 0) {
+                        if (!WriteBytes(output, outputBuffer.data(), produced, bytesWritten)) {
+                            error = "Could not write the ZIP file.";
+                            fileOk = false;
+                            break;
+                        }
+                        compressedSize += produced;
+                    }
+                }
+                if (!fileOk) {
+                    break;
+                }
+
+                bytesDone += static_cast<uint64_t>(bytesRead);
+                {
+                    std::lock_guard<std::mutex> lock(state.lock);
+                    state.bytesDone = bytesDone;
+                }
+            }
+
+            if (fileOk) {
+                int resultCode = Z_OK;
+                while (resultCode != Z_STREAM_END) {
+                    stream.next_out = outputBuffer.data();
+                    stream.avail_out = static_cast<uInt>(outputBuffer.size());
+                    resultCode = deflate(&stream, Z_FINISH);
+                    if (resultCode != Z_OK && resultCode != Z_STREAM_END) {
+                        fileOk = false;
+                        break;
+                    }
+                    size_t produced = outputBuffer.size() - stream.avail_out;
+                    if (produced > 0) {
+                        if (!WriteBytes(output, outputBuffer.data(), produced, bytesWritten)) {
+                            error = "Could not write the ZIP file.";
+                            fileOk = false;
+                            break;
+                        }
+                        compressedSize += produced;
+                    }
+                }
+            }
+
+            deflateEnd(&stream);
+
+            if (!fileOk) {
+                if (error.empty()) {
+                    error = "Could not read " + BaseName(item.name) + ".";
+                }
+                ok = false;
+                break;
+            }
+
+            zipEntry.crc = static_cast<uint32_t>(checksum);
+            zipEntry.compressedSize = compressedSize;
+            zipEntry.uncompressedSize = uncompressedSize;
+
+            output.seekp(static_cast<std::streamoff>(zipEntry.localHeaderOffset + 14),
+                         std::ios::beg);
+            uint8_t patch[12];
+            PutU32(patch, zipEntry.crc);
+            PutU32(patch + 4, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(compressedSize));
+            PutU32(patch + 8, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(uncompressedSize));
+            output.write(reinterpret_cast<const char*>(patch), sizeof(patch));
+            if (!output.good()) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+            if (zip64Sizes) {
+                output.seekp(static_cast<std::streamoff>(zipEntry.localHeaderOffset + 30
+                                                         + nameLength + 8),
+                             std::ios::beg);
+                uint8_t sizes[16];
+                PutU64(sizes, uncompressedSize);
+                PutU64(sizes + 8, compressedSize);
+                output.write(reinterpret_cast<const char*>(sizes), sizeof(sizes));
+                if (!output.good()) {
+                    error = "Could not write the ZIP file.";
+                    ok = false;
+                    break;
+                }
+            }
+            output.seekp(0, std::ios::end);
+            if (!output.good()) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+        }
+
+        entries.push_back(zipEntry);
+    }
+
+    if (ok) {
+        ok = WriteZipCentralDirectory(output, entries, bytesWritten, error);
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        output.close();
+    }
+    if (ok && !output.good()) {
         error = "Could not write the ZIP file.";
         ok = false;
     }
 
     if (!ok) {
-        std::remove(destinationRealPath.c_str());
+        {
+            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+            std::remove(destinationRealPath.c_str());
+        }
+        SetArchiveError(state, error.empty() ? "Could not write the ZIP file." : error);
+        return false;
+    }
+    return true;
+}
+
+bool CompressZipArchiveParallel(const std::vector<ZipSourceItem>& items,
+                                const std::string& destinationRealPath,
+                                uint64_t totalBytes,
+                                ParallelArchiveProgress& state) {
+    std::vector<std::string> tempPaths(items.size());
+    std::vector<CompressedFileData> compressed(items.size());
+    std::vector<std::function<void()>> tasks;
+
+    for (size_t i = 0; i < items.size(); i++) {
+        if (items[i].isDirectory) {
+            continue;
+        }
+        std::string candidate = destinationRealPath + ".part" + std::to_string(i);
+        int suffix = 0;
+        while (true) {
+            bool exists = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                struct stat existing{};
+                exists = stat(candidate.c_str(), &existing) == 0;
+            }
+            if (!exists) {
+                break;
+            }
+            suffix++;
+            candidate = destinationRealPath + ".part" + std::to_string(i) + "_" + std::to_string(suffix);
+        }
+        tempPaths[i] = candidate;
+        tasks.emplace_back([&items, &compressed, &tempPaths, i, &state]() {
+            if (state.abort.load()) {
+                return;
+            }
+            SetArchiveProgressName(state, items[i].name);
+            std::string taskError;
+            if (!CompressFileToTemp(items[i], tempPaths[i], state, compressed[i], taskError)) {
+                SetArchiveError(state, taskError);
+            }
+        });
+    }
+
+    FileWorkPool::RunParallel(std::move(tasks));
+
+    auto removeTemps = [&tempPaths]() {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        for (const auto& path : tempPaths) {
+            if (!path.empty()) {
+                std::remove(path.c_str());
+            }
+        }
+    };
+
+    if (state.failed.load()) {
+        removeTemps();
         return false;
     }
 
+    std::ofstream output;
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        output.open(destinationRealPath.c_str(), std::ios::binary | std::ios::trunc);
+    }
+    if (!output.is_open()) {
+        removeTemps();
+        SetArchiveError(state, "The ZIP file could not be created.");
+        return false;
+    }
+
+    WHBLogPrintf("Archive: compressing %zu items (%llu bytes) into %s", items.size(),
+                 static_cast<unsigned long long>(totalBytes), destinationRealPath.c_str());
+
+    uint64_t bytesWritten = 0;
+    std::vector<ZipWriteEntry> entries;
+    entries.reserve(items.size());
+    std::string error;
+    bool ok = true;
+
+    for (size_t i = 0; i < items.size(); i++) {
+        const auto& item = items[i];
+        if (!ok) {
+            break;
+        }
+        if (item.name.size() > 0xFFFFu) {
+            error = "An item name is too long for a ZIP archive.";
+            ok = false;
+            break;
+        }
+
+        ZipWriteEntry zipEntry;
+        zipEntry.name = item.name;
+        zipEntry.flags = 0x0800;
+        zipEntry.method = item.isDirectory ? 0 : 8;
+        zipEntry.isDirectory = item.isDirectory;
+        zipEntry.localHeaderOffset = bytesWritten;
+        EncodeDosDateTime(item.modifiedTime, zipEntry.dosTime, zipEntry.dosDate);
+        if (!item.isDirectory) {
+            zipEntry.crc = compressed[i].crc;
+            zipEntry.compressedSize = compressed[i].compressedSize;
+            zipEntry.uncompressedSize = compressed[i].uncompressedSize;
+        }
+
+        const bool zip64Sizes = !item.isDirectory && item.size >= 0xFF000000ull;
+        zipEntry.zip64Sizes = zip64Sizes;
+
+        const uint16_t nameLength = static_cast<uint16_t>(item.name.size());
+        const uint16_t extraLength = zip64Sizes ? 20 : 0;
+        const uint16_t versionNeeded = zip64Sizes ? 45 : 20;
+
+        uint8_t localHeader[30] = {};
+        PutU32(localHeader, 0x04034b50u);
+        PutU16(localHeader + 4, versionNeeded);
+        PutU16(localHeader + 6, zipEntry.flags);
+        PutU16(localHeader + 8, zipEntry.method);
+        PutU16(localHeader + 10, zipEntry.dosTime);
+        PutU16(localHeader + 12, zipEntry.dosDate);
+        PutU32(localHeader + 14, zipEntry.crc);
+        PutU32(localHeader + 18, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(zipEntry.compressedSize));
+        PutU32(localHeader + 22, zip64Sizes ? 0xFFFFFFFFu : static_cast<uint32_t>(zipEntry.uncompressedSize));
+        PutU16(localHeader + 26, nameLength);
+        PutU16(localHeader + 28, extraLength);
+
+        if (!WriteBytes(output, localHeader, sizeof(localHeader), bytesWritten)
+            || !WriteBytes(output, item.name.data(), item.name.size(), bytesWritten)) {
+            error = "Could not write the ZIP file.";
+            ok = false;
+            break;
+        }
+
+        if (zip64Sizes) {
+            uint8_t extra[20] = {};
+            PutU16(extra, 0x0001);
+            PutU16(extra + 2, 16);
+            PutU64(extra + 4, zipEntry.uncompressedSize);
+            PutU64(extra + 12, zipEntry.compressedSize);
+            if (!WriteBytes(output, extra, sizeof(extra), bytesWritten)) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+        }
+
+        if (!item.isDirectory) {
+            std::ifstream input;
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                input.open(tempPaths[i].c_str(), std::ios::binary);
+            }
+            if (!input.is_open()) {
+                error = "Could not write the ZIP file.";
+                ok = false;
+                break;
+            }
+            std::vector<uint8_t> copyBuffer(IO_BUFFER_SIZE);
+            while (true) {
+                std::streamsize bytesRead = 0;
+                bool readBad = false;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                    input.read(reinterpret_cast<char*>(copyBuffer.data()),
+                               static_cast<std::streamsize>(copyBuffer.size()));
+                    bytesRead = input.gcount();
+                    readBad = input.bad();
+                }
+                if (bytesRead <= 0) {
+                    if (readBad) {
+                        error = "Could not write the ZIP file.";
+                        ok = false;
+                    }
+                    break;
+                }
+                if (!WriteBytes(output, copyBuffer.data(), static_cast<size_t>(bytesRead), bytesWritten)) {
+                    error = "Could not write the ZIP file.";
+                    ok = false;
+                    break;
+                }
+            }
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                input.close();
+                std::remove(tempPaths[i].c_str());
+            }
+            tempPaths[i].clear();
+            if (!ok) {
+                break;
+            }
+        }
+
+        entries.push_back(zipEntry);
+    }
+
+    if (ok) {
+        ok = WriteZipCentralDirectory(output, entries, bytesWritten, error);
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+        output.close();
+    }
+    if (ok && !output.good()) {
+        error = "Could not write the ZIP file.";
+        ok = false;
+    }
+
+    removeTemps();
+
+    if (!ok) {
+        {
+            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+            std::remove(destinationRealPath.c_str());
+        }
+        SetArchiveError(state, error.empty() ? "Could not write the ZIP file." : error);
+        return false;
+    }
+    return true;
+}
+
+bool CompressZipArchive(const std::string& sourcePath, const std::string& destinationRealPath,
+                        const ArchiveExtractor::ProgressCallback& progress, std::string& error) {
+    std::string displayPath = sourcePath;
+    while (displayPath.size() > 1 && displayPath.back() == '/') {
+        displayPath.pop_back();
+    }
+    std::string sourceName = BaseName(displayPath);
+    if (sourceName.empty() || sourceName == "." || sourceName == "..") {
+        error = "This item name cannot be used in a ZIP archive.";
+        return false;
+    }
+
+    std::string realSource = PathConverter::ToRealPath(sourcePath);
+    while (realSource.size() > 1 && realSource.back() == '/') {
+        realSource.pop_back();
+    }
+
+    struct stat sourceStat;
+    if (stat(realSource.c_str(), &sourceStat) != 0) {
+        error = "The item could not be found.";
+        return false;
+    }
+
+    std::vector<ZipSourceItem> items;
+    if (S_ISDIR(sourceStat.st_mode)) {
+        ZipSourceItem root;
+        root.realPath = realSource;
+        root.name = sourceName + "/";
+        root.isDirectory = true;
+        root.modifiedTime = sourceStat.st_mtime;
+        items.push_back(root);
+        if (!CollectZipItems(realSource, root.name, items, error)) {
+            return false;
+        }
+    } else {
+        ZipSourceItem root;
+        root.realPath = realSource;
+        root.name = sourceName;
+        root.isDirectory = false;
+        root.size = sourceStat.st_size > 0 ? static_cast<uint64_t>(sourceStat.st_size) : 0;
+        root.modifiedTime = sourceStat.st_mtime;
+        items.push_back(root);
+    }
+
+    uint64_t totalBytes = 0;
+    size_t fileCount = 0;
+    for (const auto& item : items) {
+        if (!item.isDirectory) {
+            totalBytes += item.size;
+            fileCount++;
+        }
+    }
+
+    auto state = std::make_shared<ParallelArchiveProgress>();
+    {
+        std::lock_guard<std::mutex> lock(state->lock);
+        state->bytesTotal = totalBytes;
+    }
+
+    auto job = FileWorkPool::Submit([items, destinationRealPath, totalBytes, fileCount, state]() {
+        if (fileCount > 1) {
+            CompressZipArchiveParallel(items, destinationRealPath, totalBytes, *state);
+        } else {
+            CompressZipArchiveSequential(items, destinationRealPath, totalBytes, *state);
+        }
+    });
+
+    WaitForArchiveJob(job, state, progress);
+    if (state->failed.load()) {
+        std::lock_guard<std::mutex> lock(state->lock);
+        error = state->error;
+        return false;
+    }
     return true;
 }
 
@@ -1348,7 +1992,26 @@ bool Extract(const std::string& archivePath, const std::string& destinationDir,
     ProgressCallback throttledProgress = ThrottleProgress(progress, lastReportedBytes);
 
     if (format == Format::Rar) {
-        return ExtractRarArchive(archiveRealPath, destinationRealPath, throttledProgress, error);
+        auto state = std::make_shared<ParallelArchiveProgress>();
+        auto job = FileWorkPool::Submit([archiveRealPath, destinationRealPath, state]() {
+            auto report = [state](const std::string& currentFile, uint64_t bytesDone, uint64_t bytesTotal) {
+                std::lock_guard<std::mutex> lock(state->lock);
+                state->name = currentFile;
+                state->bytesDone = bytesDone;
+                state->bytesTotal = bytesTotal;
+            };
+            std::string jobError;
+            if (!ExtractRarArchive(archiveRealPath, destinationRealPath, report, jobError)) {
+                SetArchiveError(*state, jobError.empty() ? "The archive could not be extracted." : jobError);
+            }
+        });
+        WaitForArchiveJob(job, state, throttledProgress);
+        if (state->failed.load()) {
+            std::lock_guard<std::mutex> lock(state->lock);
+            error = state->error;
+            return false;
+        }
+        return true;
     }
     return ExtractZipArchive(archiveRealPath, destinationRealPath, throttledProgress, error,
                              filter);
@@ -1382,8 +2045,26 @@ bool ExtractEntry(const std::string& archivePath, const std::string& entryPath,
     ProgressCallback throttledProgress = ThrottleProgress(progress, lastReportedBytes);
 
     if (format == Format::Rar) {
-        return ExtractRarEntry(archiveRealPath, selection, destinationRealPath,
-                               throttledProgress, error);
+        auto state = std::make_shared<ParallelArchiveProgress>();
+        auto job = FileWorkPool::Submit([archiveRealPath, selection, destinationRealPath, state]() {
+            auto report = [state](const std::string& currentFile, uint64_t bytesDone, uint64_t bytesTotal) {
+                std::lock_guard<std::mutex> lock(state->lock);
+                state->name = currentFile;
+                state->bytesDone = bytesDone;
+                state->bytesTotal = bytesTotal;
+            };
+            std::string jobError;
+            if (!ExtractRarEntry(archiveRealPath, selection, destinationRealPath, report, jobError)) {
+                SetArchiveError(*state, jobError.empty() ? "The archive could not be extracted." : jobError);
+            }
+        });
+        WaitForArchiveJob(job, state, throttledProgress);
+        if (state->failed.load()) {
+            std::lock_guard<std::mutex> lock(state->lock);
+            error = state->error;
+            return false;
+        }
+        return true;
     }
     return ExtractZipSelection(archiveRealPath, selection, destinationRealPath,
                                throttledProgress, error);
@@ -1396,7 +2077,9 @@ bool Compress(const std::string& sourcePath,
     error.clear();
 
     std::string destinationRealPath = PathConverter::ToRealPath(destinationZipPath);
-    return CompressZipArchive(sourcePath, destinationRealPath, progress, error);
+    uint64_t lastReportedBytes = 0;
+    ProgressCallback throttledProgress = ThrottleProgress(progress, lastReportedBytes);
+    return CompressZipArchive(sourcePath, destinationRealPath, throttledProgress, error);
 }
 
 }

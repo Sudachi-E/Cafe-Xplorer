@@ -7,6 +7,7 @@
 #include "../utils/wup/TitleInstaller.hpp"
 #include <memory>
 #include <set>
+#include <coreinit/mcp.h>
 
 class TextEditorScreen;
 class ImageViewerScreen;
@@ -77,6 +78,8 @@ private:
     std::string mLaunchFileName;
     std::string mLaunchFilePath;
     int mLaunchModalSelection;
+    bool mLaunchConfirmIsGame = false;
+    uint64_t mLaunchConfirmTitleId = 0;
     bool mShowForwarderTargetModal;
     int mForwarderTargetSelection;
     std::string mForwarderSourcePath;
@@ -217,10 +220,44 @@ private:
         bool iconTried = false;
     };
 
+    struct GameEntry {
+        uint64_t titleId = 0;
+        uint32_t appType = 0;
+        MCPTitleListType titleInfo{};
+        std::string name;
+        std::string publisher;
+        std::string device;
+        SDL_Texture* iconTexture = nullptr;
+        bool iconTried = false;
+        bool metaPending = false;
+    };
+
     bool mHomebrewView = false;
     std::vector<HomebrewEntry> mHomebrewItems;
     size_t mHomebrewSelected = 0;
     int mHomebrewScrollRow = 0;
+    enum GameOptionRow { GAME_OPT_FILTER, GAME_OPT_SORT, GAME_OPT_ORDER, GAME_OPT_SEARCH,
+                         GAME_OPT_COUNT };
+    enum GameFilterType { GAME_FILTER_ALL, GAME_FILTER_WIIU, GAME_FILTER_WII,
+                          GAME_FILTER_NAND, GAME_FILTER_USB, GAME_FILTER_MAX };
+    enum GameSortType   { GAME_SORT_NAME, GAME_SORT_PUBLISHER, GAME_SORT_DEVICE,
+                          GAME_SORT_ID, GAME_SORT_MAX };
+    enum GameOrderType  { GAME_ORDER_DESCENDING, GAME_ORDER_ASCENDING, GAME_ORDER_MAX };
+
+    bool mGamesView = false;
+    std::vector<GameEntry> mHomebrewGames;
+    std::vector<size_t> mGameVisible;
+    size_t mGameSelected = 0;
+    int mGameScroll = 0;
+    bool mGameOptionsOpen = false;
+    int mGameOptionRow = GAME_OPT_FILTER;
+    int mGameFilter = GAME_FILTER_ALL;
+    int mGameSort = GAME_SORT_NAME;
+    int mGameOrder = GAME_ORDER_ASCENDING;
+    std::string mGameQuery;
+    std::vector<size_t> mPendingGameMeta;
+    bool mGameAcpOwned = false;
+    bool mGameCacheDirty = false;
 
     void OpenHomebrewView();
     void CloseHomebrewView();
@@ -232,6 +269,22 @@ private:
     void ApplyHomebrewTouch(Input& input);
     void DrawHomebrewGrid();
     SDL_Texture* HomebrewIconTexture(HomebrewEntry& entry);
+    void OpenGamesView();
+    void CloseGamesView();
+    void RefreshHomebrewGames();
+    void ProcessGameMetadata();
+    void RebuildGamesVisible(uint64_t keepTitleId = 0);
+    void DrawGamesOptions();
+    void OpenGameSearchKeyboard();
+    void SaveGameCache();
+    void EnsureGameVisible();
+    void GameScrollBy(int rows);
+    void MoveGameSelection(int dx, int dy);
+    void GamesHover(int x, int y);
+    void ApplyGamesTouch(Input& input);
+    void DrawGamesGrid();
+    SDL_Texture* GameIconTexture(GameEntry& entry);
+    void LaunchHomebrewGame(const GameEntry& entry);
 
     static bool IsTextFile(const std::string& filename);
     static bool IsImageFile(const std::string& filename);

@@ -22,6 +22,11 @@
 #include <sys/statvfs.h>
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
+#include <atomic>
+#include <functional>
+#include <memory>
+#include "FileWorkPool.hpp"
+#include "FileIoLock.hpp"
 
 static std::string FormatSizeText(uint64_t bytes) {
     const char* units[] = {"B", "KB", "MB", "GB", "TB"};
@@ -89,6 +94,48 @@ static void PopulateVolumeSpace(FileEntry& fileEntry) {
         return;
     }
     QueueVolumeSpace(fileEntry.path);
+}
+
+struct PasteProgress {
+    std::mutex lock;
+    std::string name;
+    uint64_t bytesDone = 0;
+    uint64_t bytesTotal = 0;
+    std::atomic<bool> failed{false};
+    std::atomic<bool> abort{false};
+};
+
+static void SortVectorByMode(std::vector<FileEntry>& entries, FileManager::SortMode mode) {
+    auto compareByMode = [mode](const FileEntry& a, const FileEntry& b) {
+        switch (mode) {
+            case FileManager::SortMode::NameDescending:
+                if (a.name != b.name) return a.name > b.name;
+                break;
+            case FileManager::SortMode::SizeDescending:
+                if (a.size != b.size) return a.size > b.size;
+                break;
+            case FileManager::SortMode::SizeAscending:
+                if (a.size != b.size) return a.size < b.size;
+                break;
+            case FileManager::SortMode::DateDescending:
+                if (a.modifiedTime != b.modifiedTime) return a.modifiedTime > b.modifiedTime;
+                break;
+            case FileManager::SortMode::DateAscending:
+                if (a.modifiedTime != b.modifiedTime) return a.modifiedTime < b.modifiedTime;
+                break;
+            case FileManager::SortMode::NameAscending:
+            default:
+                if (a.name != b.name) return a.name < b.name;
+                break;
+        }
+        return a.name < b.name;
+    };
+    std::sort(entries.begin(), entries.end(), [&compareByMode](const FileEntry& a, const FileEntry& b) {
+        if (a.isDirectory != b.isDirectory) {
+            return a.isDirectory;
+        }
+        return compareByMode(a, b);
+    });
 }
 
 namespace {
@@ -378,12 +425,11 @@ FileManager::FileManager() : mCurrentPath("/") {
 
 bool FileManager::ScanDirectory(const std::string& path) {
     mEntries.clear();
-    
-    
+
     if (path == "/" || path.empty()) {
         if (PathConverter::IsVirtualDirectory("/")) {
             mCurrentPath = "/";
-            
+
             auto subdirs = PathConverter::GetVirtualSubdirs("/");
             for (const auto& subdir : subdirs) {
                 FileEntry fileEntry;
@@ -395,21 +441,21 @@ bool FileManager::ScanDirectory(const std::string& path) {
                 PopulateVolumeSpace(fileEntry);
                 mEntries.push_back(fileEntry);
             }
-            
+
             return true;
         }
     }
-    
+
     std::string realPath = PathConverter::ToRealPath(path);
 
     DIR* dir = opendir(realPath.c_str());
-    
+
     if (!dir) {
         WHBLogPrintf("Failed to open real directory: %s (errno %d)", realPath.c_str(), errno);
-        
+
         if (PathConverter::IsVirtualDirectory(path)) {
             mCurrentPath = path;
-            
+
             auto subdirs = PathConverter::GetVirtualSubdirs(path);
             for (const auto& subdir : subdirs) {
                 FileEntry fileEntry;
@@ -425,74 +471,118 @@ bool FileManager::ScanDirectory(const std::string& path) {
                 PopulateVolumeSpace(fileEntry);
                 mEntries.push_back(fileEntry);
             }
-            
+
             return true;
         }
-        
+
         WHBLogPrintf("Not a virtual directory either, giving up");
         return false;
     }
 
-    
-    mCurrentPath = path;
-    
     std::string realDir = realPath;
     if (!realDir.empty() && realDir.back() != '/') {
         realDir += '/';
     }
 
-    struct dirent* entry;
-    bool showHidden = Settings::GetShowHiddenFiles();
-    while ((entry = readdir(dir)) != nullptr) {
-        if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") {
-            continue;
-        }
-        if (!showHidden && entry->d_name[0] == '.') {
-            continue;
-        }
-        
-        FileEntry fileEntry;
-        fileEntry.name = entry->d_name;
-        
-        if (path.back() == '/') {
-            fileEntry.path = path + entry->d_name;
-        } else {
-            fileEntry.path = path + "/" + entry->d_name;
-        }
-        
+    struct RawEntry {
+        std::string name;
+        std::string displayPath;
         struct stat st;
-        bool gotStat = false;
-        if (entry->d_stat.st_mode != 0) {
-            st = entry->d_stat;
-            gotStat = true;
-        } else if (stat((realDir + entry->d_name).c_str(), &st) == 0) {
-            gotStat = true;
-        }
-        if (gotStat) {
-            fileEntry.isDirectory = S_ISDIR(st.st_mode);
-            fileEntry.size = st.st_size;
-            fileEntry.modifiedTime = st.st_mtime;
-        } else {
-            fileEntry.isDirectory = false;
-            fileEntry.size = 0;
-        }
+        bool hasStat = false;
+    };
+    struct ScanState {
+        std::string path;
+        std::string realDir;
+        bool showHidden = false;
+        SortMode sortMode = SortMode::NameAscending;
+        std::vector<RawEntry> raw;
+        std::vector<FileEntry> entries;
+    };
 
-        PopulateVolumeSpace(fileEntry);
+    auto state = std::make_shared<ScanState>();
+    state->path = path;
+    state->realDir = realDir;
+    state->showHidden = Settings::GetShowHiddenFiles();
+    state->sortMode = mSortMode;
 
-        mEntries.push_back(fileEntry);
-        if (mProgressCallback && (mEntries.size() % 16) == 0) {
-            mProgressCallback();
+    auto job = FileWorkPool::Submit([state, dir]() {
+        struct dirent* entry;
+        while ((entry = readdir(dir)) != nullptr) {
+            if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") {
+                continue;
+            }
+            if (!state->showHidden && entry->d_name[0] == '.') {
+                continue;
+            }
+            RawEntry raw;
+            raw.name = entry->d_name;
+            if (state->path.back() == '/') {
+                raw.displayPath = state->path + entry->d_name;
+            } else {
+                raw.displayPath = state->path + "/" + entry->d_name;
+            }
+            if (entry->d_stat.st_mode != 0) {
+                raw.st = entry->d_stat;
+                raw.hasStat = true;
+            }
+            state->raw.push_back(std::move(raw));
         }
+        closedir(dir);
+
+        state->entries.resize(state->raw.size());
+        const size_t count = state->raw.size();
+        const size_t chunkSize = 64;
+        std::vector<std::function<void()>> tasks;
+        for (size_t start = 0; start < count; start += chunkSize) {
+            size_t end = std::min(count, start + chunkSize);
+            tasks.emplace_back([state, start, end]() {
+                for (size_t i = start; i < end; i++) {
+                    const RawEntry& raw = state->raw[i];
+                    FileEntry fe{};
+                    fe.name = raw.name;
+                    fe.path = raw.displayPath;
+                    fe.isDirectory = false;
+                    fe.size = 0;
+                    struct stat st{};
+                    bool gotStat = raw.hasStat;
+                    if (gotStat) {
+                        st = raw.st;
+                    } else {
+                        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                        if (stat((state->realDir + raw.name).c_str(), &st) == 0) {
+                            gotStat = true;
+                        }
+                    }
+                    if (gotStat) {
+                        fe.isDirectory = S_ISDIR(st.st_mode);
+                        fe.size = st.st_size;
+                        fe.modifiedTime = st.st_mtime;
+                    }
+                    state->entries[i] = std::move(fe);
+                }
+            });
+        }
+        FileWorkPool::RunParallel(std::move(tasks));
+
+        for (auto& fe : state->entries) {
+            PopulateVolumeSpace(fe);
+            PopulateFileEntryDisplay(fe);
+        }
+        SortVectorByMode(state->entries, state->sortMode);
+    });
+
+    if (mProgressCallback) {
+        FileWorkPool::WaitFor(job, [this]() {
+            if (mProgressCallback) {
+                mProgressCallback();
+            }
+        }, 16);
+    } else {
+        FileWorkPool::WaitFor(job, nullptr, 1);
     }
-    closedir(dir);
-    
-    SortEntries();
 
-    for (auto& entry : mEntries) {
-        PopulateFileEntryDisplay(entry);
-    }
-    
-
+    mEntries = std::move(state->entries);
+    mCurrentPath = path;
     return true;
 }
 
@@ -540,37 +630,7 @@ FileManager::SortMode FileManager::CycleSortMode(bool reverse) {
 }
 
 void FileManager::SortEntries() {
-    const SortMode mode = mSortMode;
-    auto compareByMode = [mode](const FileEntry& a, const FileEntry& b) {
-        switch (mode) {
-            case SortMode::NameDescending:
-                if (a.name != b.name) return a.name > b.name;
-                break;
-            case SortMode::SizeDescending:
-                if (a.size != b.size) return a.size > b.size;
-                break;
-            case SortMode::SizeAscending:
-                if (a.size != b.size) return a.size < b.size;
-                break;
-            case SortMode::DateDescending:
-                if (a.modifiedTime != b.modifiedTime) return a.modifiedTime > b.modifiedTime;
-                break;
-            case SortMode::DateAscending:
-                if (a.modifiedTime != b.modifiedTime) return a.modifiedTime < b.modifiedTime;
-                break;
-            case SortMode::NameAscending:
-            default:
-                if (a.name != b.name) return a.name < b.name;
-                break;
-        }
-        return a.name < b.name;
-    };
-    std::sort(mEntries.begin(), mEntries.end(), [&compareByMode](const FileEntry& a, const FileEntry& b) {
-        if (a.isDirectory != b.isDirectory) {
-            return a.isDirectory;
-        }
-        return compareByMode(a, b);
-    });
+    SortVectorByMode(mEntries, mSortMode);
 }
 
 bool FileManager::NavigateUp() {
@@ -1059,6 +1119,296 @@ FileManager::OpResult FileManager::MoveEntry(const std::string& sourcePath, cons
 
     WHBLogPrintf("Failed to delete source after copy: %s", sourcePath.c_str());
     return OpResult::Failed;
+}
+
+std::vector<FileManager::OpResult> FileManager::PasteEntries(
+    const std::vector<std::string>& sourcePaths,
+    const std::vector<bool>& isDirectories,
+    const std::string& destDir,
+    bool isMove,
+    const BatchCopyProgressCallback& progress) {
+    const size_t count = std::min(sourcePaths.size(), isDirectories.size());
+    std::vector<OpResult> results(sourcePaths.size(), OpResult::Failed);
+    auto state = std::make_shared<PasteProgress>();
+
+    auto job = FileWorkPool::Submit([this, sourcePaths, isDirectories, destDir, isMove, count, state, &results]() {
+        struct PendingCopyTask {
+            std::string realSource;
+            std::string realDest;
+        };
+        using TaskList = std::vector<PendingCopyTask>;
+
+        auto runCopyTasks = [this, &state](const TaskList& tasks, uint64_t totalBytes) -> bool {
+            {
+                std::lock_guard<std::mutex> lock(state->lock);
+                state->bytesDone = 0;
+                state->bytesTotal = totalBytes;
+            }
+            state->failed.store(false);
+            state->abort.store(false);
+            if (tasks.empty()) {
+                return true;
+            }
+            std::vector<std::function<void()>> runners;
+            runners.reserve(tasks.size());
+            for (size_t t = 0; t < tasks.size(); t++) {
+                runners.emplace_back([this, &state, &tasks, t]() {
+                    if (state->abort.load()) {
+                        return;
+                    }
+                    const PendingCopyTask& task = tasks[t];
+                    static const size_t CHUNK_SIZE = 256 * 1024;
+                    std::vector<char> buffer(CHUNK_SIZE);
+                    std::ifstream src;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                        src.open(task.realSource.c_str(), std::ios::binary);
+                    }
+                    if (!src.is_open()) {
+                        WHBLogPrintf("Failed to open source file: %s", task.realSource.c_str());
+                        state->failed.store(true);
+                        state->abort.store(true);
+                        return;
+                    }
+                    std::ofstream dst;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                        dst.open(task.realDest.c_str(), std::ios::binary | std::ios::trunc);
+                    }
+                    if (!dst.is_open()) {
+                        WHBLogPrintf("Failed to create destination file: %s", task.realDest.c_str());
+                        state->failed.store(true);
+                        state->abort.store(true);
+                        return;
+                    }
+                    bool ok = true;
+                    while (true) {
+                        if (state->abort.load()) {
+                            ok = false;
+                            break;
+                        }
+                        std::streamsize bytesRead = 0;
+                        bool readBad = false;
+                        {
+                            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                            src.read(buffer.data(), static_cast<std::streamsize>(CHUNK_SIZE));
+                            bytesRead = src.gcount();
+                            readBad = src.bad();
+                        }
+                        if (bytesRead <= 0) {
+                            if (readBad) {
+                                ok = false;
+                            }
+                            break;
+                        }
+                        bool writeGood = true;
+                        {
+                            std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                            dst.write(buffer.data(), bytesRead);
+                            writeGood = dst.good();
+                        }
+                        if (!writeGood) {
+                            WHBLogPrintf("Error writing to destination file: %s", task.realDest.c_str());
+                            ok = false;
+                            break;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(state->lock);
+                            state->bytesDone += static_cast<uint64_t>(bytesRead);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                        src.close();
+                        dst.close();
+                    }
+                    if (!ok || !dst.good()) {
+                        state->failed.store(true);
+                        state->abort.store(true);
+                    }
+                });
+            }
+            FileWorkPool::RunParallel(std::move(runners));
+            return !state->failed.load();
+        };
+
+        std::function<OpResult(const std::string&, const std::string&, bool, TaskList&, uint64_t&)> buildEntry;
+        buildEntry = [this, &buildEntry](const std::string& sourcePath, const std::string& parentDestDir,
+                                         bool isDirectory, TaskList& tasks, uint64_t& totalBytes) -> OpResult {
+            if (isDirectory && IsSameOrInsideDirectory(parentDestDir, sourcePath)) {
+                WHBLogPrintf("Refusing to copy a folder into itself: %s", sourcePath.c_str());
+                return OpResult::Failed;
+            }
+            std::string filename = GetFileName(sourcePath);
+            std::string destPath = ResolveDestinationPath(sourcePath, parentDestDir);
+            if (sourcePath == destPath) {
+                WHBLogPrintf("Source and destination are the same, skipping");
+                return OpResult::Failed;
+            }
+            std::string realSourcePath = PathConverter::ToRealPath(sourcePath);
+            std::string realDestPath = PathConverter::ToRealPath(destPath);
+            if (isDirectory) {
+                bool destIsDirectory = false;
+                bool destExists = PathExists(destPath, &destIsDirectory);
+                if (destExists && !destIsDirectory) {
+                    OpResult conflict = ResolveDestinationConflict(destPath, filename);
+                    if (conflict != OpResult::Success) {
+                        return conflict;
+                    }
+                    destExists = false;
+                }
+                if (!destExists) {
+                    bool created = false;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                        created = mkdir(realDestPath.c_str(), 0777) == 0;
+                    }
+                    if (!created) {
+                        WHBLogPrintf("Failed to create destination directory: %s", realDestPath.c_str());
+                        return OpResult::Failed;
+                    }
+                }
+                DIR* dir = opendir(realSourcePath.c_str());
+                if (!dir) {
+                    WHBLogPrintf("Failed to open source directory: %s", realSourcePath.c_str());
+                    return OpResult::Failed;
+                }
+                struct dirent* entry;
+                while ((entry = readdir(dir)) != nullptr) {
+                    if (std::string(entry->d_name) == "." || std::string(entry->d_name) == "..") {
+                        continue;
+                    }
+                    std::string entrySourcePath = JoinPath(sourcePath, entry->d_name);
+                    std::string realEntryPath = PathConverter::ToRealPath(entrySourcePath);
+                    struct stat st{};
+                    bool entryIsDir = false;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                        if (stat(realEntryPath.c_str(), &st) == 0) {
+                            entryIsDir = S_ISDIR(st.st_mode);
+                        }
+                    }
+                    OpResult result = buildEntry(entrySourcePath, destPath, entryIsDir, tasks, totalBytes);
+                    if (result != OpResult::Success) {
+                        closedir(dir);
+                        return result;
+                    }
+                }
+                closedir(dir);
+                return OpResult::Success;
+            }
+
+            OpResult conflict = ResolveDestinationConflict(destPath, filename);
+            if (conflict != OpResult::Success) {
+                return conflict;
+            }
+            uint64_t size = 0;
+            struct stat st{};
+            {
+                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                if (stat(realSourcePath.c_str(), &st) == 0 && st.st_size > 0) {
+                    size = static_cast<uint64_t>(st.st_size);
+                }
+            }
+            tasks.push_back(PendingCopyTask{realSourcePath, realDestPath});
+            totalBytes += size;
+            return OpResult::Success;
+        };
+
+        for (size_t i = 0; i < count; i++) {
+            const std::string& srcPath = sourcePaths[i];
+            bool isDirectory = isDirectories[i];
+            {
+                std::lock_guard<std::mutex> lock(state->lock);
+                state->name = GetFileName(srcPath);
+                state->bytesDone = 0;
+                state->bytesTotal = 0;
+            }
+            state->failed.store(false);
+            state->abort.store(false);
+
+            TaskList tasks;
+            uint64_t totalBytes = 0;
+            OpResult result = OpResult::Success;
+
+            if (isMove) {
+                if (isDirectory && IsSameOrInsideDirectory(destDir, srcPath)) {
+                    WHBLogPrintf("Refusing to move a folder into itself: %s", srcPath.c_str());
+                    result = OpResult::Failed;
+                } else {
+                    std::string filename = GetFileName(srcPath);
+                    std::string destPath = JoinPath(destDir, filename);
+                    if (srcPath == destPath) {
+                        WHBLogPrintf("Source and destination are the same, skipping");
+                        result = OpResult::Failed;
+                    } else if (GetParentPath(srcPath) == GetDirectoryPath(destDir)) {
+                        WHBLogPrintf("Source and destination folder are the same, skipping move");
+                        result = OpResult::Failed;
+                    } else {
+                        bool destIsDirectory = false;
+                        if (PathExists(destPath, &destIsDirectory)) {
+                            if (!isDirectory || !destIsDirectory) {
+                                result = ResolveDestinationConflict(destPath, filename);
+                            }
+                        }
+                        if (result == OpResult::Success) {
+                            std::string realSourcePath = PathConverter::ToRealPath(srcPath);
+                            std::string realDestPath = PathConverter::ToRealPath(destPath);
+                            bool renamed = false;
+                            {
+                                std::lock_guard<std::recursive_mutex> lock(FileIoMutex());
+                                renamed = rename(realSourcePath.c_str(), realDestPath.c_str()) == 0;
+                            }
+                            if (!renamed) {
+                                WHBLogPrintf("Rename failed, falling back to copy+delete");
+                                result = buildEntry(srcPath, destDir, isDirectory, tasks, totalBytes);
+                                if (result == OpResult::Success) {
+                                    if (!runCopyTasks(tasks, totalBytes)) {
+                                        result = OpResult::Failed;
+                                    } else if (DeleteEntry(srcPath, isDirectory)) {
+                                        result = OpResult::Success;
+                                    } else {
+                                        WHBLogPrintf("Failed to delete source after copy: %s", srcPath.c_str());
+                                        result = OpResult::Failed;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                result = buildEntry(srcPath, destDir, isDirectory, tasks, totalBytes);
+                if (result == OpResult::Success) {
+                    if (!runCopyTasks(tasks, totalBytes)) {
+                        result = OpResult::Failed;
+                    }
+                }
+            }
+
+            results[i] = result;
+            if (result == OpResult::Cancelled) {
+                break;
+            }
+        }
+    });
+
+    FileWorkPool::WaitFor(job, [state, progress]() {
+        if (!progress) {
+            return;
+        }
+        std::string name;
+        uint64_t done = 0;
+        uint64_t total = 0;
+        {
+            std::lock_guard<std::mutex> lock(state->lock);
+            name = state->name;
+            done = state->bytesDone;
+            total = state->bytesTotal;
+        }
+        progress(name, done, total);
+    }, 16);
+
+    return results;
 }
 
 bool FileManager::RenameEntry(const std::string& oldPath, const std::string& newName) {

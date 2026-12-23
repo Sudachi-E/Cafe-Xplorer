@@ -4,6 +4,7 @@
 #include "../fatfs/ff.h"
 #include "../fatfs/diskio.h"
 #include "../../filemanager/PathConverter.hpp"
+#include "../../filemanager/FileIoLock.hpp"
 #include <whb/log.h>
 #include <mocha/mocha.h>
 #include <cstring>
@@ -22,6 +23,7 @@ bool FatUsbManager::MountSdCard() {
 }
 
 bool FatUsbManager::MountDrive(int driveIndex, const char* devName) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     if (sDriveMounted[driveIndex]) {
         PathConverter::AddRootDirectory(devName);
         return true;
@@ -87,6 +89,7 @@ bool FatUsbManager::MountDrive(int driveIndex, const char* devName) {
 }
 
 void FatUsbManager::UnmountUSBDrive(int driveIndex) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     if (!sDriveMounted[driveIndex]) {
         WHBLogPrintf("FAT32 drive %d not mounted, skipping unmount", driveIndex);
         return;
@@ -122,19 +125,23 @@ bool FatUsbManager::IsMounted(int driveIndex) {
 }
 
 bool FatUsbManager::IsDriveAlive(int driveIndex) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     if (!sDriveMounted[driveIndex]) return false;
     return disk_isalive((BYTE)driveIndex);
 }
 
 bool FatUsbManager::ProbeDrive(int driveIndex) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     return disk_probe((BYTE)driveIndex);
 }
 
 bool FatUsbManager::HasMedia(int driveIndex) {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     return disk_has_media((BYTE)driveIndex);
 }
 
 void FatUsbManager::Shutdown() {
+    std::lock_guard<std::recursive_mutex> fileIoLock(FileIoMutex());
     for (int i = 0; i < 3; i++) {
         if (sDriveMounted[i]) {
             UnmountUSBDrive(i);

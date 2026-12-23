@@ -52,6 +52,13 @@ public:
     bool CreateDirectory(const std::string& path);
     OpResult PasteEntry(const std::string& sourcePath, const std::string& destDir, bool isDirectory);
     OpResult MoveEntry(const std::string& sourcePath, const std::string& destDir, bool isDirectory);
+
+    using BatchCopyProgressCallback = std::function<void(const std::string&, uint64_t, uint64_t)>;
+    std::vector<OpResult> PasteEntries(const std::vector<std::string>& sourcePaths,
+                                       const std::vector<bool>& isDirectories,
+                                       const std::string& destDir,
+                                       bool isMove,
+                                       const BatchCopyProgressCallback& progress);
     bool RenameEntry(const std::string& oldPath, const std::string& newName);
 
     void CollectPasteConflicts(const std::string& sourcePath, const std::string& destDir, bool isDirectory,

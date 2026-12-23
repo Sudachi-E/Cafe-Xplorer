@@ -348,6 +348,10 @@ static int sHomebrewHintX = 0;
 static int sHomebrewHintW = 0;
 static int sFileManagerHintX = 0;
 static int sFileManagerHintW = 0;
+static int sHomebrewGamesHintX = 0;
+static int sHomebrewGamesHintW = 0;
+static int sGamesHomebrewHintX = 0;
+static int sGamesHomebrewHintW = 0;
 
 static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Select" || label == "Toggle") return Input::BUTTON_A;
@@ -355,9 +359,12 @@ static uint32_t HintButtonForLabel(const std::string &label) {
     if (label == "Settings")                     return Input::BUTTON_Y;
     if (label == "Back")                         return Input::BUTTON_B;
     if (label == "Open")                         return Input::BUTTON_A;
+    if (label == "Launch")                       return Input::BUTTON_A;
     if (label == "Forwarder")                    return Input::BUTTON_Y;
     if (label == "Delete")                       return Input::BUTTON_X;
     if (label == "Sort" || label.rfind("Sort (", 0) == 0) return Input::BUTTON_ZR;
+    if (label == "Options")                       return Input::BUTTON_X;
+    if (label == "Clear")                         return Input::BUTTON_Y;
     if (label == "File manager")                  return Input::BUTTON_R;
     if (label == "Homebrew")                      return Input::BUTTON_L;
     return 0;
@@ -409,6 +416,7 @@ FileManagerScreen::FileManagerScreen() : mSelectedIndex(0), mScrollOffset(0),
 
 FileManagerScreen::~FileManagerScreen() {
     CloseHomebrewView();
+    CloseGamesView();
 }
 
 void FileManagerScreen::Draw() {
@@ -459,7 +467,41 @@ void FileManagerScreen::Draw() {
     
     Gfx::Clear(Gfx::COLOR_BACKGROUND);
     
-    if (mHomebrewView) {
+    if (mGamesView) {
+        std::string info;
+        if (!mGameVisible.empty()) {
+            info = std::to_string(mGameSelected + 1) + " / " +
+                   std::to_string(mGameVisible.size());
+        }
+        if (!mGameQuery.empty()) {
+            info = "\"" + Gfx::TruncateToWidth(mGameQuery, 30, 420) + "\"   " + info;
+        }
+        static constexpr const char *kHomebrewLeaveLabel = "Homebrew";
+        static constexpr const char *kHomebrewLeaveGlyph = "\xee\x80\x85";
+        const int leaveLabelWidth = Gfx::GetTextWidth(26, kHomebrewLeaveLabel);
+        const int leaveGlyphWidth = Gfx::GetIconTextWidth(26, kHomebrewLeaveGlyph);
+        DrawTopBar("Games", info.c_str(), 30 + leaveGlyphWidth + 8 + leaveLabelWidth);
+        {
+            const int rightX = sTopBarClockLeft - 30;
+            const int glyphX = rightX - leaveLabelWidth - 8 - leaveGlyphWidth;
+            Gfx::PrintIcon(glyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kHomebrewLeaveGlyph,
+                           Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            Gfx::Print(glyphX + leaveGlyphWidth + 8, 40, 26, Gfx::COLOR_TEXT,
+                       kHomebrewLeaveLabel, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            sGamesHomebrewHintX = glyphX - 10;
+            sGamesHomebrewHintW = leaveGlyphWidth + 8 + leaveLabelWidth + 20;
+        }
+        DrawGamesGrid();
+        if (mGameOptionsOpen) {
+            DrawGamesOptions();
+        }
+        DrawBottomBar(BottomBarLeftHint().c_str(), "B: Back", nullptr, mPointerHint,
+                      info.empty() ? nullptr : info.c_str(), true);
+        sStoreHintW = 0;
+        sHomebrewHintW = 0;
+        sFileManagerHintW = 0;
+        sHomebrewGamesHintW = 0;
+    } else if (mHomebrewView) {
         std::string info;
         if (!mHomebrewItems.empty()) {
             info = std::to_string(mHomebrewSelected + 1) + " / " +
@@ -469,7 +511,13 @@ void FileManagerScreen::Draw() {
         static constexpr const char *kFileManagerHintGlyph = "\xee\x80\x85"; // R
         const int fmLabelWidth = Gfx::GetTextWidth(26, kFileManagerHintLabel);
         const int fmGlyphWidth = Gfx::GetIconTextWidth(26, kFileManagerHintGlyph);
-        DrawTopBar("Homebrew", info.c_str(), 30 + fmGlyphWidth + 8 + fmLabelWidth);
+        static constexpr const char *kGamesHintLabel = "Games";
+        static constexpr const char *kGamesHintGlyph = "\xee\x80\x84";
+        const int gamesLabelWidth = Gfx::GetTextWidth(26, kGamesHintLabel);
+        const int gamesGlyphWidth = Gfx::GetIconTextWidth(26, kGamesHintGlyph);
+        DrawTopBar("Homebrew", info.c_str(),
+                   30 + (fmGlyphWidth + 8 + fmLabelWidth) + 28 +
+                       (gamesGlyphWidth + 8 + gamesLabelWidth));
         {
             const int fmRightX     = sTopBarClockLeft - 30;
             const int fmGlyphX     = fmRightX - fmLabelWidth - 8 - fmGlyphWidth;
@@ -479,12 +527,22 @@ void FileManagerScreen::Draw() {
                        kFileManagerHintLabel, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
             sFileManagerHintX = fmGlyphX - 10;
             sFileManagerHintW = fmGlyphWidth + 8 + fmLabelWidth + 20;
+
+            const int gamesRightX = fmGlyphX - 28;
+            const int gamesGlyphX = gamesRightX - gamesLabelWidth - 8 - gamesGlyphWidth;
+            Gfx::PrintIcon(gamesGlyphX, 40, 26, Gfx::COLOR_ALT_TEXT, kGamesHintGlyph,
+                           Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            Gfx::Print(gamesGlyphX + gamesGlyphWidth + 8, 40, 26, Gfx::COLOR_TEXT,
+                       kGamesHintLabel, Gfx::ALIGN_LEFT | Gfx::ALIGN_VERTICAL);
+            sHomebrewGamesHintX = gamesGlyphX - 10;
+            sHomebrewGamesHintW = gamesGlyphWidth + 8 + gamesLabelWidth + 20;
         }
         DrawHomebrewGrid();
         DrawBottomBar(BottomBarLeftHint().c_str(), "B: Back", nullptr, mPointerHint,
                       info.empty() ? nullptr : info.c_str(), true);
         sStoreHintW = 0;
         sHomebrewHintW = 0;
+        sGamesHomebrewHintW = 0;
     } else {
     const bool ftpTopBar = mFtpConnected && mSplitActive && mSplitPane == 1;
     const std::string topBarPath = ftpTopBar ? ("FTP  " + mFtpClient.Host())
@@ -852,6 +910,29 @@ void FileManagerScreen::ApplyTouch(Input &input) {
     if (!(mShowLaunchConfirmModal || mShowBrickWarningModal || mShowDeleteConfirmModal ||
           mShowOverwriteModal || mShowContextMenu || mShowForwarderTargetModal ||
           mShowForwarderProgressModal)) {
+        if (mGamesView) {
+            if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint().c_str(),
+                             "B: Back", "",
+                             mPointerHint, mPointerHintButton)) {
+                mTouchTracking = false;
+                return;
+            }
+            const bool homeHintTap = input.data.touchPressed
+                                || (input.data.touched && !mTouchTracking);
+            if (sGamesHomebrewHintW > 0 && homeHintTap && !Keyboard::IsActive()
+                && !mGameOptionsOpen
+                && input.data.touchY < TOP_BAR_HEIGHT
+                && input.data.touchX >= sGamesHomebrewHintX
+                && input.data.touchX < sGamesHomebrewHintX + sGamesHomebrewHintW) {
+                mTouchTracking = false;
+                sfx::play(sfx::Id::Select);
+                CloseGamesView();
+                OpenHomebrewView();
+                return;
+            }
+            ApplyGamesTouch(input);
+            return;
+        }
         if (mHomebrewView) {
             if (ApplyHintTap(input, HintButtonForLabel, BottomBarLeftHint().c_str(),
                              "B: Back", "",
@@ -861,6 +942,16 @@ void FileManagerScreen::ApplyTouch(Input &input) {
             }
             const bool fmHintTap = input.data.touchPressed
                                 || (input.data.touched && !mTouchTracking);
+            if (sHomebrewGamesHintW > 0 && fmHintTap && !Keyboard::IsActive()
+                && input.data.touchY < TOP_BAR_HEIGHT
+                && input.data.touchX >= sHomebrewGamesHintX
+                && input.data.touchX < sHomebrewGamesHintX + sHomebrewGamesHintW) {
+                mTouchTracking = false;
+                sfx::play(sfx::Id::Select);
+                CloseHomebrewView();
+                OpenGamesView();
+                return;
+            }
             if (sFileManagerHintW > 0 && fmHintTap && !Keyboard::IsActive()
                 && input.data.touchY < TOP_BAR_HEIGHT
                 && input.data.touchX >= sFileManagerHintX
@@ -1225,6 +1316,12 @@ void FileManagerScreen::ScrollFtpListBy(int rows) {
 }
 
 std::string FileManagerScreen::BottomBarLeftHint() const {
+    if (mGamesView) {
+        if (!mGameQuery.empty()) {
+            return "A: Launch  Y: Clear  X: Options";
+        }
+        return "A: Launch  X: Options";
+    }
     if (mHomebrewView) {
         if (mHomebrewSelected < mHomebrewItems.size() && mHomebrewItems[mHomebrewSelected].isWuhb) {
             return "A: Open  Y: Forwarder  X: Delete";
@@ -1322,6 +1419,12 @@ void FileManagerScreen::ApplyPointer(Input &input) {
         return;
     }
 
+    if (mGamesView) {
+        if (!mGameOptionsOpen) {
+            GamesHover(mPointerX, mPointerY);
+        }
+        return;
+    }
     if (mHomebrewView) {
         HomebrewHover(mPointerX, mPointerY);
         return;
@@ -1735,15 +1838,23 @@ bool FileManagerScreen::Update(Input &input) {
         
         if (input.data.buttons_d & Input::BUTTON_A) {
             if (mLaunchModalSelection == 0) {
-                LaunchHomebrew(mLaunchFilePath);
+                if (mLaunchConfirmIsGame) {
+                    _SYSLaunchTitleWithStdArgsInNoSplash(mLaunchConfirmTitleId, nullptr);
+                } else {
+                    LaunchHomebrew(mLaunchFilePath);
+                }
             }
             mShowLaunchConfirmModal = false;
             mLaunchModalSelection = 0;
+            mLaunchConfirmIsGame = false;
+            mLaunchConfirmTitleId = 0;
         }
         
         if (input.data.buttons_d & Input::BUTTON_B) {
             mShowLaunchConfirmModal = false;
             mLaunchModalSelection = 0;
+            mLaunchConfirmIsGame = false;
+            mLaunchConfirmTitleId = 0;
         }
         
         return true;
@@ -1848,10 +1959,160 @@ bool FileManagerScreen::Update(Input &input) {
         return true;
     }
     
+    if (mGamesView) {
+        const uint32_t gameButtons = input.data.buttons_d;
+        if (mGameOptionsOpen) {
+            if (gameButtons & (Input::BUTTON_B | Input::BUTTON_X | Input::BUTTON_PLUS)) {
+                mGameOptionsOpen = false;
+                mPointerHint = -1;
+                mPointerHintButton = 0;
+                sfx::play(sfx::Id::Back);
+                return true;
+            }
+            if (gameButtons & (Input::BUTTON_DOWN | Input::BUTTON_UP)) {
+                const int step = (gameButtons & Input::BUTTON_DOWN) ? 1 : GAME_OPT_COUNT - 1;
+                mGameOptionRow = (mGameOptionRow + step) % GAME_OPT_COUNT;
+                sfx::play(sfx::Id::Move);
+                return true;
+            }
+            if (mGameOptionRow == GAME_OPT_SEARCH) {
+                if (gameButtons & (Input::BUTTON_A | Input::BUTTON_PLUS)) {
+                    sfx::play(sfx::Id::Select);
+                    OpenGameSearchKeyboard();
+                    return true;
+                }
+                if (gameButtons & Input::BUTTON_Y) {
+                    mGameQuery.clear();
+                    mGameSelected = 0;
+                    mGameScroll = 0;
+                    RebuildGamesVisible();
+                    sfx::play(sfx::Id::Back);
+                }
+                return true;
+            }
+            int change = 0;
+            int limit = 1;
+            if (mGameOptionRow == GAME_OPT_FILTER) limit = GAME_FILTER_MAX;
+            if (mGameOptionRow == GAME_OPT_SORT) limit = GAME_SORT_MAX;
+            if (mGameOptionRow == GAME_OPT_ORDER) limit = GAME_ORDER_MAX;
+            if (gameButtons & (Input::BUTTON_RIGHT | Input::BUTTON_A)) {
+                change = 1;
+            } else if (gameButtons & Input::BUTTON_LEFT) {
+                change = -1;
+            }
+            if (change != 0) {
+                int value = 0;
+                if (mGameOptionRow == GAME_OPT_FILTER) value = mGameFilter;
+                if (mGameOptionRow == GAME_OPT_SORT) value = mGameSort;
+                if (mGameOptionRow == GAME_OPT_ORDER) value = mGameOrder;
+                value = (value + change + limit) % limit;
+                if (mGameOptionRow == GAME_OPT_FILTER) mGameFilter = value;
+                if (mGameOptionRow == GAME_OPT_SORT) mGameSort = value;
+                if (mGameOptionRow == GAME_OPT_ORDER) mGameOrder = value;
+                mGameSelected = 0;
+                mGameScroll = 0;
+                RebuildGamesVisible();
+                sfx::play(sfx::Id::Select);
+            }
+            return true;
+        }
+        if (gameButtons & Input::BUTTON_B) {
+            sfx::play(sfx::Id::Back);
+            CloseGamesView();
+            return true;
+        }
+        if (gameButtons & Input::BUTTON_R) {
+            sfx::play(sfx::Id::Select);
+            CloseGamesView();
+            OpenHomebrewView();
+            return true;
+        }
+        if (!mGameQuery.empty() && (gameButtons & Input::BUTTON_Y)) {
+            mGameQuery.clear();
+            mGameSelected = 0;
+            mGameScroll = 0;
+            RebuildGamesVisible();
+            sfx::play(sfx::Id::Back);
+            return true;
+        }
+        if (gameButtons & (Input::BUTTON_X | Input::BUTTON_PLUS)) {
+            mGameOptionsOpen = true;
+            mGameOptionRow = GAME_OPT_FILTER;
+            mPointerHint = -1;
+            mPointerHintButton = 0;
+            sfx::play(sfx::Id::Select);
+            return true;
+        }
+        ProcessGameMetadata();
+        uint32_t now = SDL_GetTicks();
+        float dt = (mLastUpdateTick > 0) ? (now - mLastUpdateTick) / 1000.0f : 0.016f;
+        if (dt > 0.1f) {
+            dt = 0.1f;
+        }
+        mLastUpdateTick = now;
+
+        constexpr uint32_t kGameDirections = Input::BUTTON_LEFT | Input::BUTTON_RIGHT |
+                                             Input::BUTTON_UP | Input::BUTTON_DOWN;
+        const uint32_t pressed = input.data.buttons_d & kGameDirections;
+        const uint32_t held    = input.data.buttons_h & kGameDirections;
+        int moveX = 0;
+        int moveY = 0;
+        if (pressed != 0) {
+            if (pressed & Input::BUTTON_LEFT)       moveX = -1;
+            else if (pressed & Input::BUTTON_RIGHT) moveX = 1;
+            else if (pressed & Input::BUTTON_UP)    moveY = -1;
+            else if (pressed & Input::BUTTON_DOWN)  moveY = 1;
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+        } else if (held != 0) {
+            mHoldTimer += dt;
+            if (mHoldTimer >= 0.3f) {
+                const float interval = (mHoldTimer < 1.5f) ? 0.12f : 0.04f;
+                mRepeatAccum += dt;
+                if (mRepeatAccum >= interval) {
+                    mRepeatAccum -= interval;
+                    if (held & Input::BUTTON_LEFT)       moveX = -1;
+                    else if (held & Input::BUTTON_RIGHT) moveX = 1;
+                    else if (held & Input::BUTTON_UP)    moveY = -1;
+                    else if (held & Input::BUTTON_DOWN)  moveY = 1;
+                }
+            }
+        } else {
+            mHoldTimer   = 0.0f;
+            mRepeatAccum = 0.0f;
+        }
+        if (moveX != 0) {
+            MoveGameSelection(moveX, 0);
+        } else if (moveY != 0) {
+            MoveGameSelection(0, moveY);
+        }
+        if (input.data.buttons_d & Input::BUTTON_A) {
+            if (mGameSelected < mGameVisible.size() &&
+                mGameVisible[mGameSelected] < mHomebrewGames.size()) {
+                sfx::play(sfx::Id::Select);
+                const GameEntry& game = mHomebrewGames[mGameVisible[mGameSelected]];
+                mLaunchFileName = game.name;
+                mLaunchFilePath.clear();
+                mLaunchConfirmIsGame = true;
+                mLaunchConfirmTitleId = game.titleId;
+                mLaunchModalSelection = 0;
+                mShowLaunchConfirmModal = true;
+            }
+            return true;
+        }
+        return true;
+    }
+
     if (mHomebrewView) {
         if (input.data.buttons_d & (Input::BUTTON_B | Input::BUTTON_R)) {
             sfx::play(sfx::Id::Back);
             CloseHomebrewView();
+            return true;
+        }
+        if (input.data.buttons_d & Input::BUTTON_L) {
+            sfx::play(sfx::Id::Select);
+            CloseHomebrewView();
+            OpenGamesView();
             return true;
         }
         uint32_t now = SDL_GetTicks();
@@ -2468,6 +2729,8 @@ bool FileManagerScreen::Update(Input &input) {
                     else if (IsRPXFile(entry.name) || IsWUHBFile(entry.name)) {
                         mLaunchFileName = entry.name;
                         mLaunchFilePath = entry.path;
+                        mLaunchConfirmIsGame = false;
+                        mLaunchConfirmTitleId = 0;
                         mShowLaunchConfirmModal = true;
                         mLaunchModalSelection = 0;
                     }
@@ -3535,45 +3798,46 @@ bool FileManagerScreen::PerformPaste() {
     bool cancelled = false;
     bool anySucceeded = false;
     std::string destDir = CurrentManager().GetCurrentPath();
-    
-    for (size_t i = 0; i < mPendingPastePaths.size(); i++) {
-        const std::string& srcPath = mPendingPastePaths[i];
-        bool isDir = mPendingPasteIsDirectories[i];
-        
-        mCopyProgressName = BaseName(srcPath);
+
+    if (!mPendingPastePaths.empty()) {
+        mCopyProgressName = BaseName(mPendingPastePaths[0]);
         mCopyProgressBytes = 0;
         mCopyProgressTotal = 0;
         mCopyProgressIsMove = mPendingPasteIsMove;
         mShowCopyProgressModal = true;
         Draw();
         Gfx::Render();
-        
-        CurrentManager().SetCopyProgressCallback([this](uint64_t copied, uint64_t total) {
-            mCopyProgressBytes = copied; mCopyProgressTotal = total;
-            Draw(); Gfx::Render();
-        });
-        
-        FileManager::OpResult result;
-        if (mPendingPasteIsMove) {
-            result = CurrentManager().MoveEntry(srcPath, destDir, isDir);
-        } else {
-            result = CurrentManager().PasteEntry(srcPath, destDir, isDir);
-        }
-        
-        CurrentManager().SetCopyProgressCallback(nullptr);
+
+        auto results = CurrentManager().PasteEntries(
+            mPendingPastePaths, mPendingPasteIsDirectories, destDir, mPendingPasteIsMove,
+            [this](const std::string& name, uint64_t copied, uint64_t total) {
+                if (!name.empty()) {
+                    mCopyProgressName = name;
+                }
+                mCopyProgressBytes = copied;
+                mCopyProgressTotal = total;
+                Draw();
+                Gfx::Render();
+            });
+
         mShowCopyProgressModal = false;
-        
-        if (result == FileManager::OpResult::Success) {
-            anySucceeded = true;
-        } else if (result == FileManager::OpResult::Cancelled) {
-            WHBLogPrintf("Paste cancelled while writing: %s", srcPath.c_str());
-            cancelled = true;
-            break;
-        } else {
-            WHBLogPrintf("Paste failed: %s", srcPath.c_str());
+
+        for (size_t i = 0; i < mPendingPastePaths.size() && i < results.size(); i++) {
+            FileManager::OpResult result = results[i];
+            if (result == FileManager::OpResult::Success) {
+                anySucceeded = true;
+            } else if (result == FileManager::OpResult::Cancelled) {
+                WHBLogPrintf("Paste cancelled while writing: %s", mPendingPastePaths[i].c_str());
+                cancelled = true;
+                break;
+            } else {
+                WHBLogPrintf("Paste failed: %s", mPendingPastePaths[i].c_str());
+            }
         }
+    } else {
+        mShowCopyProgressModal = false;
     }
-    
+
     // Keep the clipboard when nothing was pasted so the paste can be retried
     if (anySucceeded) {
         mMultiClipboardPaths.clear();
@@ -4028,20 +4292,23 @@ void FileManagerScreen::DrawLaunchConfirmModal() {
     
     Gfx::DrawPanel(modalX, modalY, modalWidth, modalHeight);
     
-    std::string message = "Are you sure you want to open";
+    const std::string message = mLaunchConfirmIsGame
+                                    ? "Do you want to launch"
+                                    : "Are you sure you want to open";
+    const std::string subject = mLaunchConfirmIsGame
+                                    ? Gfx::TruncateToWidth(mLaunchFileName, 30, modalWidth - 100)
+                                    : (mLaunchFileName + "?");
     Gfx::Print(modalX + modalWidth / 2, modalY + 60, 28,
                Gfx::COLOR_WHITE, message, Gfx::ALIGN_CENTER);
 
     Gfx::Print(modalX + modalWidth / 2, modalY + 110, 30,
-               Gfx::COLOR_WHITE, mLaunchFileName + "?", Gfx::ALIGN_CENTER);
+               Gfx::COLOR_WHITE, subject, Gfx::ALIGN_CENTER);
     
     const ButtonRect yesButton = ModalButtonRect(modalX, modalWidth, modalY + 190, 200, 50, 0);
     const ButtonRect noButton  = ModalButtonRect(modalX, modalWidth, modalY + 190, 200, 50, 1);
     
     Gfx::DrawRectFilled(yesButton.x, yesButton.y, yesButton.w, yesButton.h,
                         mLaunchModalSelection == 0 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
-    Gfx::Print(yesButton.x + yesButton.w / 2, yesButton.y + yesButton.h / 2 + 5, 28,
-               Gfx::COLOR_WHITE, "Yes!", Gfx::ALIGN_CENTER);
 
     Gfx::DrawRectFilled(noButton.x, noButton.y, noButton.w, noButton.h,
                         mLaunchModalSelection == 1 ? Gfx::COLOR_HIGHLIGHTED : Gfx::COLOR_BARS);
@@ -4050,6 +4317,8 @@ void FileManagerScreen::DrawLaunchConfirmModal() {
         Gfx::DrawHighlightOutline(chosen.x, chosen.y, chosen.w, chosen.h, 0, 3,
                                   Gfx::COLOR_HIGHLIGHTED);
     }
+    Gfx::Print(yesButton.x + yesButton.w / 2, yesButton.y + yesButton.h / 2 + 5, 28,
+               Gfx::COLOR_WHITE, "Yes!", Gfx::ALIGN_CENTER);
     Gfx::Print(noButton.x + noButton.w / 2, noButton.y + noButton.h / 2 + 5, 28,
                Gfx::COLOR_WHITE, "Never mind", Gfx::ALIGN_CENTER);
 }
